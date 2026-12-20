@@ -677,7 +677,7 @@
       "maintainer": "OpenHarmony PC Developer community",
       "summary": "Appium server with HarmonyOS Driver for HarmonyOS PC",
       "versions": {
-        "all/vv1.0.0": {
+        "all/v1.0.0": {
           "activate": {
             "steps": [
               {
@@ -848,7 +848,7 @@
       "maintainer": "OpenHarmony PC Developer community",
       "summary": "mitmproxy for HarmonyOS PC",
       "versions": {
-        "all/vv1.0.0": {
+        "all/v1.0.0": {
           "arch": "aarch64",
           "changelog": [
             {

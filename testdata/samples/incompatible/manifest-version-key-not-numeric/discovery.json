@@ -7,7 +7,7 @@
       "tool",
       "image"
     ],
-    "manifest": "https://raw.atomgit.com/OpenHarmonyPCDeveloper/distro/blobs/4bb0f125a5c27980397c212e2eb30e2fc58ace45/manifest.json",
+    "manifest": "https://raw.atomgit.com/OpenHarmonyPCDeveloper/distro/blobs/2752d0bf4d360bda18bb009511095ead7ec2c693/manifest.json",
     "manifest_schema": 1
   },
   "catalog_fingerprints": {
@@ -16,8 +16,8 @@
       "bytes": 487
     },
     "manifest.json": {
-      "blob_sha": "4bb0f125a5c27980397c212e2eb30e2fc58ace45",
-      "bytes": 30436
+      "blob_sha": "2752d0bf4d360bda18bb009511095ead7ec2c693",
+      "bytes": 30434
     },
     "npm-packages.json.gz": {
       "blob_sha": "9854dda5aa159b5a6308d344b5d58c4a4a91dbf2",

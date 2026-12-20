@@ -9,23 +9,49 @@ import (
 // 读方结果的对照规则：同一个条目在新旧两批文件里内容相同时，读方读到的内容必须相同；
 // 条目的内容变了（数据更新）时，读方读到的内容只允许跟着变，不允许从读得到变成读不到。
 
-// InputGroups 把一份文件里的条目按名字分组：名字 → 这一组条目的规范化文本（保持原来的顺序）。
-// 清单文件按 packages 里每个条目的 name 分组；manifest.json 按 packages 对象的键分组。
-func InputGroups(file string, doc map[string]any) map[string]string {
-	groups := map[string][]string{}
-	if file == "manifest.json" {
-		for name, pkg := range obj(doc["packages"]) {
-			groups[name] = append(groups[name], Canon(pkg))
+// InputEntry 是文件里的一个条目和它的名字。
+type InputEntry struct {
+	Name  string
+	Value any
+}
+
+// InputEntries 按原来的顺序列出一份文件里的条目：清单文件是 packages 里的每个条目（名字取条目的 name），
+// brew 的签名清单是 payload 里的每个配方（名字取配方的 name），manifest.json 是 packages 对象里
+// 每个键对应的值（名字就是键，按字典序）。
+func InputEntries(file string, doc map[string]any) []InputEntry {
+	var out []InputEntry
+	switch file {
+	case "manifest.json":
+		packages := obj(doc["packages"])
+		for _, name := range sortedKeys(packages) {
+			out = append(out, InputEntry{name, packages[name]})
 		}
-	} else {
+	case BrewFile:
+		for _, e := range BrewPayload(doc) {
+			p := obj(e)
+			if p == nil {
+				continue
+			}
+			out = append(out, InputEntry{str(p["name"]), p})
+		}
+	default:
 		for _, e := range arr(doc["packages"]) {
 			p := obj(e)
 			if p == nil {
 				continue
 			}
-			name := str(p["name"])
-			groups[name] = append(groups[name], Canon(p))
+			out = append(out, InputEntry{str(p["name"]), p})
 		}
+	}
+	return out
+}
+
+// InputGroups 把一份文件里的条目按名字分组：名字 → 这一组条目的规范化文本（保持原来的顺序）。
+// 清单文件与 brew 的签名清单按条目的 name 分组；manifest.json 按 packages 对象的键分组。
+func InputGroups(file string, doc map[string]any) map[string]string {
+	groups := map[string][]string{}
+	for _, e := range InputEntries(file, doc) {
+		groups[e.Name] = append(groups[e.Name], Canon(e.Value))
 	}
 	out := make(map[string]string, len(groups))
 	for name, list := range groups {
@@ -34,40 +60,45 @@ func InputGroups(file string, doc map[string]any) map[string]string {
 	return out
 }
 
-// RowsPart 从「带 name 的记录数组」里取出 name 相同的记录；没有时返回 nil。
-func RowsPart(out any, name string) any {
-	raw, err := json.Marshal(out)
-	if err != nil {
-		return nil
-	}
+// RowsIndex 把读方结果里「带 name 的记录数组」按 name 归组：name → 这几条记录。没有的 name 不在结果里。
+// 读方结果不是记录数组时返回空表。
+func RowsIndex(out any) map[string]any {
 	var rows []any
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec := json.NewDecoder(bytes.NewReader(mustJSON(out)))
 	dec.UseNumber()
 	if err := dec.Decode(&rows); err != nil {
-		return nil
+		return map[string]any{}
 	}
-	var found []any
+	groups := map[string][]any{}
 	for _, r := range rows {
-		if m := obj(r); m != nil && str(m["name"]) == name {
-			found = append(found, r)
+		if m := obj(r); m != nil {
+			groups[str(m["name"])] = append(groups[str(m["name"])], r)
 		}
 	}
-	return found
+	index := make(map[string]any, len(groups))
+	for name, list := range groups {
+		index[name] = list
+	}
+	return index
 }
 
-// KeyPart 从「以名字为键的对象」里取出一个名字对应的值；没有这个键时返回 nil。
-func KeyPart(out any, name string) any {
-	raw, err := json.Marshal(out)
-	if err != nil {
-		return nil
-	}
+// KeysIndex 把读方结果里「以名字为键的对象」整理成 name → 值的表。读方结果不是对象时返回空表。
+func KeysIndex(out any) map[string]any {
 	var m map[string]any
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec := json.NewDecoder(bytes.NewReader(mustJSON(out)))
 	dec.UseNumber()
 	if err := dec.Decode(&m); err != nil {
-		return nil
+		return map[string]any{}
 	}
-	return m[name]
+	return m
+}
+
+func mustJSON(v any) []byte {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return []byte("null")
+	}
+	return raw
 }
 
 // Emptified 在形态相同的两个结果里找「旧的有内容、新的成了空串」的字符串，找到时返回它的路径。

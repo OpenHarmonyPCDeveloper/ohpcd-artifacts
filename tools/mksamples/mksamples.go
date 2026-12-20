@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/contract"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/readers"
 )
 
 const (
@@ -471,12 +472,17 @@ func negatives() []negative {
 		{"manifest-version-key-not-numeric", "版本键的最后一段不以数字开头（DevBox 会跳过这一版）", contract.StateIncompatible,
 			[]string{"DevBox 清单"}, func(s *sample) {
 				for _, p := range obj(s.docs["manifest.json"]["packages"]) {
-					versions := obj(p)["versions"]
-					for key, ver := range obj(versions) {
+					versions := obj(obj(p)["versions"])
+					keys := make([]string, 0, len(versions))
+					for key := range versions {
+						keys = append(keys, key)
+					}
+					sort.Strings(keys)
+					for _, key := range keys {
 						parts := strings.SplitN(key, "/", 2)
 						if len(parts) == 2 {
-							obj(versions)[parts[0]+"/v"+parts[1]] = ver
-							delete(obj(versions), key)
+							versions[parts[0]+"/v"+parts[1]] = versions[key]
+							delete(versions, key)
 						}
 					}
 				}
@@ -488,6 +494,17 @@ func negatives() []negative {
 						obj(ver)["url"] = "https://downloads.example.invalid/pkg.tar.gz"
 					}
 				}
+			}},
+		{"brew-payload-becomes-object", "brew 签名清单的 payload 从数组改成对象（DevBox 一条配方都读不到）", contract.StateIncompatible,
+			[]string{"payload", "DevBox brew 目录", "一条都读不到"}, func(s *sample) {
+				s.docs[readers.BrewFile]["payload"] = `{"formulas":[]}`
+			}},
+		{"brew-formula-name-blank", "brew 签名清单里配方的 name 为空（DevBox 跳过这一条）", contract.StateIncompatible,
+			[]string{"DevBox brew 目录", "读不到它了"}, func(s *sample) {
+				var formulas []any
+				_ = json.Unmarshal([]byte(str(s.docs[readers.BrewFile]["payload"])), &formulas)
+				obj(formulas[0])["name"] = ""
+				s.docs[readers.BrewFile]["payload"] = string(compact(formulas))
 			}},
 		{"discovery-protocol-version-lowered", "发现文档的 protocol_version 从 2 降到 1（三个客户端都拒收）", contract.StateIncompatible,
 			[]string{"protocol_version", "DevBox 发现文档", "PolarisTerm 发现文档"}, func(s *sample) {

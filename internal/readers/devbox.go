@@ -316,6 +316,49 @@ func DevBoxManifest(doc map[string]any) map[string]any {
 	return out
 }
 
+// BrewFile 是 brew 的签名清单文件在发布集里的文件名。
+const BrewFile = "ohpcd-brew-formula.jws.json"
+
+// BrewPayload 解析 brew 签名清单文件外层的 payload（一段 JSON 文本，内容是配方数组）。
+// 解析不了时返回 nil。
+func BrewPayload(doc map[string]any) []any {
+	var list []any
+	dec := json.NewDecoder(strings.NewReader(str(doc["payload"])))
+	dec.UseNumber()
+	if err := dec.Decode(&list); err != nil {
+		return nil
+	}
+	return list
+}
+
+// DevBoxBrewFormulas 转写 BrewCatalogService 里 CatalogStore.parse（utils/BrewCatalogService.ets 第 147–180 行）。
+// DevBox 从网关的 /api/ohpcd-brew/formula.jws.json 取这个文件（网关转到 data 分支上的文件）。
+// name 为空的配方跳过；其余字段原样取出，executables 与 dependencies 不是数组时按空数组处理。
+// 解析失败与一条配方都没有时 DevBox 都得到空列表，这里返回空列表。
+func DevBoxBrewFormulas(doc map[string]any) []map[string]any {
+	out := []map[string]any{}
+	for _, e := range BrewPayload(doc) {
+		f := obj(e)
+		if f == nil {
+			continue
+		}
+		name := str(f["name"])
+		if name == "" {
+			continue
+		}
+		versions := obj(f["versions"])
+		out = append(out, map[string]any{
+			"name": name, "desc": str(f["desc"]), "version": str(versions["stable"]), "tap": str(f["tap"]),
+			"homepage": str(f["homepage"]), "license": str(f["license"]),
+			"executables": jsJSON(f["executables"], []any{}), "dependencies": jsJSON(f["dependencies"], []any{}),
+			"caveats":    str(f["caveats"]),
+			"kegOnly":    f["keg_only"] == true,
+			"deprecated": f["deprecated"] == true,
+		})
+	}
+	return out
+}
+
 // jsJSON 转写 JSON.stringify(x || fallback)：x 是假值（不存在、空数组、空串等）时用 fallback。
 func jsJSON(v, fallback any) string {
 	if !truthy(v) {

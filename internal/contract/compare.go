@@ -169,6 +169,10 @@ func compareFile(name, baselineDir, candidateDir string) FileCompare {
 	fc.Added, fc.Removed, fc.TypeChanged = d.list("added"), d.list("removed"), d.list("type_changed")
 	fc.ValueChanged, fc.LengthChanged = d.list("value_changed"), d.list("length_changed")
 	fc.TimeVarying, fc.URLs = d.list("time_varying"), d.list("urls")
+	if name == readers.BrewFile && str(b.Doc["payload"]) != str(c.Doc["payload"]) {
+		// payload 是一段文本，里面配方的增减不会表现为键的变化；按数据不同处理，配方一级的对照由读方比较给出
+		fc.LengthChanged = append(fc.LengthChanged, "payload")
+	}
 	switch {
 	case len(fc.Removed) > 0 || len(fc.TypeChanged) > 0:
 		fc.State = StateIncompatible
@@ -257,10 +261,11 @@ func diffJSON(name string, b, c any, path string, d *diffOut) {
 	}
 }
 
-// noteURL 记下新增或改动取值的地址里，客户端白名单不接受的主机。
+// noteURL 记下新增或改动取值的地址里，客户端白名单不接受的主机。只看以 http:// 或 https:// 开头的取值
+// （两个客户端只接受这样的地址）；内容是地址的文本（例如 brew 签名清单的 payload）不在这里看。
 func noteURL(v any, path string, d *diffOut) {
 	s, ok := v.(string)
-	if !ok || !strings.Contains(s, "://") || strings.HasPrefix(s, "{") {
+	if !ok || !(strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")) {
 		return
 	}
 	host := readers.HostOf(s)
@@ -283,6 +288,9 @@ func timeVarying(name, path string) bool {
 		return path == "updated_at" || path == "artifact_repo.manifest" || strings.HasPrefix(path, "catalog_fingerprints.")
 	case "manifest.json":
 		return path == "updated"
+	case readers.BrewFile:
+		// 每次签名得到的签名字节都不同（PS512 的填充带随机数），与数据无关
+		return strings.HasPrefix(path, "signatures")
 	default:
 		return path == "generated_at"
 	}
@@ -299,13 +307,13 @@ func collapse(path string) string {
 	return indexInPath.ReplaceAllString(path, "[*]")
 }
 
-// readerSpec 是一个读方模型在一类文件上的用法。part 为 nil 的读方（发现文档的读方）整体比较；
-// 其余读方按条目比较。
+// readerSpec 是一个读方模型在一类文件上的用法。index 为 nil 的读方（发现文档的读方）整体比较；
+// 其余读方按条目比较：index 把读方的结果整理成「名字 → 这一个条目读到的内容」的表。
 type readerSpec struct {
-	name string
-	file string
-	run  func(doc map[string]any) any
-	part func(out any, name string) any
+	name  string
+	file  string
+	run   func(doc map[string]any) any
+	index func(out any) map[string]any
 }
 
 // asAny 把读方模型的结果类型统一成 any。
@@ -317,25 +325,27 @@ func readerSpecs(name string) []readerSpec {
 	switch name {
 	case "manifest.json":
 		return []readerSpec{
-			{"DevBox 清单（EnvStore.applyManifest）", name, asAny(readers.DevBoxManifest), readers.KeyPart},
+			{"DevBox 清单（EnvStore.applyManifest）", name, asAny(readers.DevBoxManifest), readers.KeysIndex},
 			{"网关目录接口（runtimes._normalize）", name, asAny(readers.GatewayNormalize),
-				func(out any, name string) any { return readers.RowsPart(obj(out)["packages"], name) }},
+				func(out any) map[string]any { return readers.RowsIndex(obj(out)["packages"]) }},
 			{"门户清单读取（load.ts loadManifest）", name, func(doc map[string]any) any { return readers.PortalManifestUsable(doc) }, nil},
 		}
 	case "python-status.json.gz":
 		return []readerSpec{
-			{"DevBox 状态目录（PyCatalogService.parse）", name, asAny(readers.DevBoxPyStatus), readers.RowsPart},
-			{"PolarisTerm 状态索引（dvCatalogLoad）", name, func(doc map[string]any) any { return readers.PolarisCatalog(doc, nil)["status"] }, readers.KeyPart},
+			{"DevBox 状态目录（PyCatalogService.parse）", name, asAny(readers.DevBoxPyStatus), readers.RowsIndex},
+			{"PolarisTerm 状态索引（dvCatalogLoad）", name, func(doc map[string]any) any { return readers.PolarisCatalog(doc, nil)["status"] }, readers.KeysIndex},
 		}
 	case "python-packages.json.gz":
 		return []readerSpec{
-			{"DevBox 版本目录（PyVersionsService.parse）", name, asAny(readers.DevBoxPyVersions), readers.KeyPart},
-			{"PolarisTerm 版本索引（dvCatalogLoad）", name, func(doc map[string]any) any { return readers.PolarisCatalog(nil, doc)["versions"] }, readers.KeyPart},
+			{"DevBox 版本目录（PyVersionsService.parse）", name, asAny(readers.DevBoxPyVersions), readers.KeysIndex},
+			{"PolarisTerm 版本索引（dvCatalogLoad）", name, func(doc map[string]any) any { return readers.PolarisCatalog(nil, doc)["versions"] }, readers.KeysIndex},
 		}
 	case "npm-packages.json.gz":
-		return []readerSpec{{"DevBox npm 目录（NpmCatalogService.parse）", name, asAny(readers.DevBoxNpm), readers.RowsPart}}
+		return []readerSpec{{"DevBox npm 目录（NpmCatalogService.parse）", name, asAny(readers.DevBoxNpm), readers.RowsIndex}}
 	case "conan-packages.json.gz":
-		return []readerSpec{{"DevBox Conan 目录（ConanCatalogService.parse）", name, asAny(readers.DevBoxConan), readers.RowsPart}}
+		return []readerSpec{{"DevBox Conan 目录（ConanCatalogService.parse）", name, asAny(readers.DevBoxConan), readers.RowsIndex}}
+	case readers.BrewFile:
+		return []readerSpec{{"DevBox brew 目录（BrewCatalogService 的 CatalogStore.parse）", name, asAny(readers.DevBoxBrewFormulas), readers.RowsIndex}}
 	case DiscoveryFile:
 		return []readerSpec{
 			{"DevBox 发现文档（DiscoveryService.parse）", name, asAny(readers.DevBoxParseDiscovery), nil},
@@ -376,19 +386,24 @@ func readerCompare(s readerSpec, b, c Document) ReaderCompare {
 		}
 		return rc
 	}
-	if s.part == nil {
+	if s.index == nil {
 		if lost := missingInNew(ob, oc, ""); len(lost) > 0 {
 			rc.Same, rc.Note = false, "新的一批里读不到或不相同："+strings.Join(lost, "、")
 		}
 		return rc
 	}
 	gb, gc := readers.InputGroups(s.file, b.Doc), readers.InputGroups(s.file, c.Doc)
+	if len(gb) > 0 && len(gc) == 0 {
+		rc.Same, rc.Note = false, "新的一批里读方一条都读不到"
+		return rc
+	}
+	ib, ic := s.index(ob), s.index(oc)
 	for _, n := range sortedNames(gb) {
 		in, ok := gc[n]
 		if !ok {
 			continue
 		}
-		pb, pc := readers.StableCanon(s.part(ob, n)), readers.StableCanon(s.part(oc, n))
+		pb, pc := readers.StableCanon(ib[n]), readers.StableCanon(ic[n])
 		if in == gb[n] {
 			if pb != pc {
 				rc.Same, rc.Note = false, "条目 "+n+" 的内容没有变，读到的内容变了"
@@ -396,7 +411,7 @@ func readerCompare(s readerSpec, b, c Document) ReaderCompare {
 			}
 			continue
 		}
-		sb, sc := readers.Canon(readers.Shape(s.part(ob, n))), readers.Canon(readers.Shape(s.part(oc, n)))
+		sb, sc := readers.Canon(readers.Shape(ib[n])), readers.Canon(readers.Shape(ic[n]))
 		if sb != sc {
 			switch {
 			case sc == "null":
@@ -408,12 +423,40 @@ func readerCompare(s readerSpec, b, c Document) ReaderCompare {
 			}
 			return rc
 		}
-		if p, yes := readers.Emptified(s.part(ob, n), s.part(oc, n)); yes {
+		if p, yes := readers.Emptified(ib[n], ic[n]); yes {
 			rc.Same, rc.Note = false, "条目 "+n+" 的内容变了以后，读方把 "+p+" 置成了空串"
 			return rc
 		}
 	}
+	rc.checkRenamed(s, b, c, gc, ib, ic)
 	return rc
+}
+
+// checkRenamed 处理改名的条目：两批条目数相同时，同一个位置上名字不同的条目算同一条。
+// 旧名字读得到、新名字读不到（包括新名字为空）时判为读方读不到这一条。
+func (rc *ReaderCompare) checkRenamed(s readerSpec, b, c Document, gc map[string]string, ib, ic map[string]any) {
+	eb, ec := readers.InputEntries(s.file, b.Doc), readers.InputEntries(s.file, c.Doc)
+	if len(eb) != len(ec) {
+		return
+	}
+	for i := range eb {
+		oldName, newName := eb[i].Name, ec[i].Name
+		_, kept := gc[oldName]
+		oldRead, newRead := !emptyPart(ib[oldName]), newName != "" && !emptyPart(ic[newName])
+		if kept || oldName == newName || !oldRead || newRead {
+			continue
+		}
+		rc.Same, rc.Note = false, "条目 "+oldName+" 改名成「"+newName+"」以后，读方读不到它了"
+		return
+	}
+}
+
+// emptyPart 判断读方结果里某个名字对应的部分是不是没有内容。
+func emptyPart(v any) bool {
+	if list, ok := v.([]any); ok {
+		return len(list) == 0
+	}
+	return v == nil
 }
 
 // missingInNew 列出 b 里有而 c 里没有或不相同的内容（数组的下标对齐比较，多出来的不算）。

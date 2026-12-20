@@ -12,8 +12,9 @@
 | `internal/schema` | JSON Schema 子集的解释器（只支持三份模式文件用到的关键字） |
 | `internal/schemas` | distro 仓库 `schema/` 下三份模式文件的副本；来源的提交号、git blob 编号与 SHA-256 记在 `sources.json` |
 | `internal/contract` | 格式核对、发布集一致性核对、基线核对、两批文件的比较 |
-| `internal/readers` | 各读方解析规则的 Go 转写（DevBox、PolarisTerm、门户网页、网关） |
+| `internal/readers` | 各读方解析规则的 Go 转写（DevBox 的六个目录服务与清单读取、PolarisTerm、门户网页、网关） |
 | `testdata/published/data-b6cfe75` | 固定下来的一批发布文件（6 个），以及它的 `baseline.json` 与 `fingerprints.json` |
+| `testdata/published/data-b6cfe75-prev` | 数据分支上固定下来那一批的前一批（6 个文件），用来测试相邻两批的比较 |
 | `testdata/samples` | 样例：`valid`（有效样例）、`extended`（加了字段）、`incompatible/`（不兼容的反例）与 `incompatible.json`（每个反例应当得出的结论） |
 | `tools/mksamples` | 从固定下来的那一批生成样例的程序 |
 
@@ -45,7 +46,7 @@ go build -o contractcheck ./cmd/contractcheck
 
 | 结论 | 含义 |
 |---|---|
-| 没有变化 | 解开压缩之后内容相同（每次生成都会变的时间与指纹除外） |
+| 没有变化 | 解开压缩之后内容相同（每次生成都会变的时间、指纹与签名除外） |
 | 只增 | 只多了键，没有少键、改类型，读方读到的内容也不变 |
 | 新增文件 | 旧的一批没有这个文件；新文件通过了格式核对 |
 | 取值有改动 | 已有的键取值变了，需要人看 |
@@ -65,8 +66,9 @@ go run ./tools/mksamples   # 重新生成 testdata/samples
 - 固定下来的一批与基线逐字节相同，并通过格式核对与发布集一致性核对（`TestPublishedBatchMatchesBaseline`、`TestBaselinePinsRecordedValues`、`TestPublishedSetPassesCheckSet`）。
 - 每个读方模型在固定下来的一批上读到的条数，与按读方源码的字符规则另外数出来的结果相同（`TestReaderModelsOnPublishedBatch`）。
 - 加了字段的样例里，已有的文件都判为「只增」，新文件判为「新增文件」，每个读方读到的内容不变（`TestExtendedSampleIsAdditive`）。
-- 16 个不兼容的反例都被拦下（`TestIncompatibleSamplesAreRejected`）。
+- 18 个不兼容的反例都被拦下（`TestIncompatibleSamplesAreRejected`）。
 - 只是数据更新时判为「数据不同」或「取值有改动」，不判为不兼容（`TestDataChangesAreNotIncompatible`）。
+- 数据分支上相邻的两批真实文件：六个文件的字节都不同，没有不兼容的改动；数据没有变的文件判为「没有变化」（`TestTwoHourlyBatchesAreCompatible`）。
 - 三份模式文件只用到解释器支持的关键字（`TestSchemasUseOnlySupportedKeywords`、`TestSchemaRefNodesHaveNoSiblingRules`）。
 
 ## 约定

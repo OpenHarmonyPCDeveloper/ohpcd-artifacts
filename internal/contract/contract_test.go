@@ -110,6 +110,44 @@ func TestReaderModelsOnPublishedBatch(t *testing.T) {
 	if n := len(readers.GatewayNormalize(manifest.Doc)["packages"].([]any)); n != 82 {
 		t.Errorf("网关目录接口应当整理出 82 个包，实际 %d", n)
 	}
+	if n := len(readers.DevBoxBrewFormulas(Load(publishedDir, readers.BrewFile).Doc)); n != 35 {
+		t.Errorf("DevBox brew 目录应当读到 35 条配方，实际 %d", n)
+	}
+}
+
+// 相邻两批真实文件（数据分支上前后各一小时）：六个文件的字节都不同，没有不兼容的改动；
+// 数据没有变的文件判为没有变化，数据变了的文件判为数据不同。
+func TestTwoHourlyBatchesAreCompatible(t *testing.T) {
+	r := Compare(publishedDir+"-prev", publishedDir)
+	if !r.Compatible {
+		t.Fatalf("相邻两批应当没有不兼容的改动，实际 %+v", r.Files)
+	}
+	want := map[string]string{
+		"manifest.json": StateUnchanged, "python-status.json.gz": StateUnchanged,
+		"python-packages.json.gz": StateDataDiffers, "npm-packages.json.gz": StateUnchanged,
+		"conan-packages.json.gz": StateUnchanged, readers.BrewFile: StateUnchanged,
+	}
+	seen := map[string]bool{}
+	for _, f := range r.Files {
+		if _, wanted := want[f.Name]; !wanted {
+			continue
+		}
+		seen[f.Name] = true
+		if f.State != want[f.Name] {
+			t.Errorf("%s 应当判为「%s」，实际「%s」：%+v", f.Name, want[f.Name], f.State, f)
+		}
+		for _, rc := range f.Readers {
+			if !rc.Same {
+				t.Errorf("%s：读方 %s 读到的内容变了：%s", f.Name, rc.Name, rc.Note)
+			}
+		}
+	}
+	if len(seen) != len(want) {
+		t.Errorf("应当核对 %d 个文件，实际 %d", len(want), len(seen))
+	}
+	if r.OK {
+		t.Errorf("有数据不同的文件时，结论不应当是只增")
+	}
 }
 
 // ──────────────────────────────────────────────────────────────────
@@ -284,8 +322,8 @@ func TestIncompatibleSamplesAreRejected(t *testing.T) {
 	if err := json.Unmarshal(raw, &exps); err != nil {
 		t.Fatal(err)
 	}
-	if len(exps) != 16 {
-		t.Fatalf("应当有 16 个反例，实际 %d", len(exps))
+	if len(exps) != 18 {
+		t.Fatalf("应当有 18 个反例，实际 %d", len(exps))
 	}
 	for name, e := range exps {
 		t.Run(name, func(t *testing.T) {

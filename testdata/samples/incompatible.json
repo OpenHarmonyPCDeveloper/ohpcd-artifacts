@@ -1,4 +1,21 @@
 {
+  "brew-formula-name-blank": {
+    "about": "brew 签名清单里配方的 name 为空（DevBox 跳过这一条）",
+    "keywords": [
+      "DevBox brew 目录",
+      "读不到它了"
+    ],
+    "state": "不兼容"
+  },
+  "brew-payload-becomes-object": {
+    "about": "brew 签名清单的 payload 从数组改成对象（DevBox 一条配方都读不到）",
+    "keywords": [
+      "payload",
+      "DevBox brew 目录",
+      "一条都读不到"
+    ],
+    "state": "不兼容"
+  },
   "catalog-file-not-gzip": {
     "about": "文件名仍是 .json.gz，内容却是不压缩的 JSON",
     "keywords": [
