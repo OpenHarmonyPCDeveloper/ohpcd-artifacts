@@ -4,8 +4,9 @@
 //
 // 模型假定输入符合各自模式文件里的类型（例如 name 是字符串）。读方源码里对非字符串值的隐式转换没有转写。
 //
-// 行号对应的源码版本：DevBox 仓库提交 3f4f2e7；PolarisTerm 的 src/main/devenv.ts 取 2026-12-20 的
-// 工作副本（该文件最近一次提交是 796961cb）；平台仓库 ECS/web 与 ECS/backend 取 2026-12-20 的 main。
+// 行号对应的源码版本：DevBox 仓库提交 3f4f2e7；PolarisTerm 仓库提交 d3de62f 的 src/main/devenv.ts
+// （核对时用的 2026-12-20 工作副本与它只差第 62、95、148 行的类型写法，行号相同）；平台仓库 ECS/web 与
+// ECS/backend 取 2026-12-20 的 main。
 package readers
 
 import (
