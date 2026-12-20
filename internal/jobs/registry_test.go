@@ -200,6 +200,18 @@ func TestRunRegistryEndToEnd(t *testing.T) {
 		WHERE p.name = 'gsd'`).Scan(&files); err != nil || files != 1 {
 		t.Errorf("gsd 的文件应当还在库里：%v %d", err, files)
 	}
+
+	// 平台表的映像：pypi 在删除名单里，gsd 下架以后它在 python_packages 的映像里的行也删掉；
+	// 写进去的行分类是 utilities、状态是 adapted。
+	var pk int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM py_packages`).Scan(&pk); err != nil || pk != 4 {
+		t.Errorf("python_packages 的映像应当剩 4 行：%v %d", err, pk)
+	}
+	var cat, stt string
+	if err := st.DB().QueryRow(`SELECT category, status FROM py_packages WHERE name = 'numpy' AND version = '2.2.6'`).Scan(&cat, &stt); err != nil ||
+		cat != "utilities" || stt != "adapted" {
+		t.Errorf("映像里的固定值不对：%v %s %s", err, cat, stt)
+	}
 }
 
 func TestRunRegistryFailures(t *testing.T) {

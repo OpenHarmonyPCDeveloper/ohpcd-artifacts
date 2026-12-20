@@ -44,6 +44,7 @@ type RegistryDetails struct {
 	Counts          *WheelCounts `json:"counts,omitempty"`
 	UnnamedVersions int          `json:"unnamed_versions"` // 标签没有名字、没有写成行的个数
 	PythonRows      int          `json:"python_rows"`      // 将要写进 python_packages 的行数
+	PurgedRows      int          `json:"purged_rows"`      // 按保护规则从平台表的映像里删掉的旧行数
 }
 
 // RunRegistry 做一次 registry 这件事：同步制品仓的各个仓库，再取 pypi 包的文件列表页。只写组件自己的库。
@@ -99,6 +100,19 @@ func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *st
 			}
 		}
 		out.Result.Written = written
+		// 平台表的映像：写入的规则与删除前的保护都照现行的做法。
+		purge := false
+		for _, p := range cfg.PurgeRegistries(sec) {
+			purge = purge || p == slug
+		}
+		if len(out.Packages) > 0 && out.Result.Error == "" {
+			deleted, err := WriteRegistryImage(ctx, st, ccfg, slug, out, purge, now)
+			if err != nil {
+				out.Result.Error = "db write failed: " + err.Error()
+			} else {
+				out.Result.Purged, details.PurgedRows = deleted, details.PurgedRows+deleted
+			}
+		}
 		if cnb.TableOfType(out.Result.Type) == "python_packages" {
 			details.UnnamedVersions += unnamed
 			details.PythonRows += written
@@ -173,6 +187,11 @@ func storeRegistry(ctx context.Context, st *store.Store, slug string, out cnb.Ou
 	    (package_id, name, push_at, pull_count, pusher, description, first_seen, last_seen)
 	    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 
+	// 先把这个仓库里的包都记成「现在不在制品仓里」，下面写到的包再改回来。
+	// 这样不依赖时间：两次运行落在同一秒里也不会把已经下架的包当成还在。
+	if _, err := tx.ExecContext(ctx, `UPDATE registry_packages SET listed = 0 WHERE registry = ?`, slug); err != nil {
+		return 0, 0, err
+	}
 	for _, p := range out.Packages {
 		if p.Name == "" {
 			continue
@@ -211,10 +230,6 @@ func storeRegistry(ctx context.Context, st *store.Store, slug string, out cnb.Ou
 				return 0, 0, fmt.Errorf("写入 %s 的版本标签: %w", p.Name, err)
 			}
 		}
-	}
-	// 这一轮没有出现在列包接口结果里的包记成「现在不在制品仓里」。
-	if _, err := tx.ExecContext(ctx, `UPDATE registry_packages SET listed = 0 WHERE registry = ? AND last_seen <> ?`, slug, now); err != nil {
-		return 0, 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err

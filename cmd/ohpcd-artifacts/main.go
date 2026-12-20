@@ -2,6 +2,8 @@
 //
 //	ohpcd-artifacts registry [--only pypi,conan] [--skip-files] [--refetch-files]
 //	    同步制品仓的各个仓库，并取 pypi 包的文件列表页。只写组件自己的库。
+//	ohpcd-artifacts support [--only python|npm]
+//	    上游适配清单、npm 清单、每日快照与热门制品统计。只写组件自己的库。
 //
 // 每个子命令都接受：
 //
@@ -45,7 +47,9 @@ func main() {
 		fs.StringVar(&only, "only", "", "只同步这些仓库名，逗号分隔")
 		fs.BoolVar(&skipFiles, "skip-files", false, "不取文件列表页")
 		fs.BoolVar(&refetchFiles, "refetch-files", false, "标签没有变的包也重新取文件列表页")
-	case "support", "conan", "brew", "export", "serve", "compare", "help", "-h", "--help":
+	case "support":
+		fs.StringVar(&only, "only", "", "只做其中一个源：python 或 npm")
+	case "conan", "brew", "export", "serve", "compare", "help", "-h", "--help":
 	default:
 		fmt.Fprintf(os.Stderr, "不认识的子命令：%s\n\n", job)
 		usage()
@@ -83,6 +87,19 @@ func main() {
 			fmt.Fprintln(os.Stderr, "registry 出错:", err)
 		}
 		os.Exit(jobs.ExitCode(err))
+	case "support":
+		only = strings.TrimSpace(strings.ToLower(only))
+		if only != "" && only != "python" && only != "npm" {
+			fmt.Fprintln(os.Stderr, "support 的 --only 只能是 python 或 npm")
+			os.Exit(2)
+		}
+		started := time.Now()
+		report, err := jobs.RunSupport(ctx, cfg, sec, paths, jobs.SupportOptions{Only: only}, log)
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "support 出错:", err)
+		}
+		os.Exit(jobs.ExitCode(err))
 	default:
 		fmt.Fprintf(os.Stderr, "%s 这件事还没有做\n", job)
 		os.Exit(2)
@@ -104,7 +121,7 @@ func usage() {
 
 子命令：
   registry   同步制品仓的各个仓库，并取 pypi 包的文件列表页
-  support    支持列表、npm 清单、每日快照、热门制品
+  support    上游适配清单、npm 清单、每日快照、热门制品（--only python 或 npm）
   conan      Conan 采集
   brew       brew 配方同步
   export     生成发布集，有变化才推送，写指纹文件

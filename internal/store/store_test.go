@@ -22,7 +22,7 @@ func TestOpenTwiceAndRuns(t *testing.T) {
 	}
 	defer s.Close()
 	var version int
-	if err := s.DB().QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 1 {
+	if err := s.DB().QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
 		t.Fatalf("表结构版本：%v，%d", err, version)
 	}
 

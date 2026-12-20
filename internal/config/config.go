@@ -15,6 +15,7 @@ import (
 type Config struct {
 	Registry Registry `yaml:"registry"`
 	Files    Files    `yaml:"files"`
+	Support  Support  `yaml:"support"`
 }
 
 // Registry 是制品仓接口的设置，默认值与平台后端现在的相同。
@@ -38,6 +39,17 @@ type Files struct {
 	RefetchUnchangedHours int    `yaml:"refetch_unchanged_hours"` // 标签没有变的包隔多少小时重新取一次页面
 }
 
+// Support 是支持列表同步用到的几个公开地址，默认值与平台后端现在的相同。
+type Support struct {
+	ListURL          string `yaml:"list_url"`           // 上游适配清单（Markdown）
+	CategoryBase     string `yaml:"category_base"`      // 8 个分类文件的基地址
+	NpmSearchURL     string `yaml:"npm_search_url"`     // npm 搜索接口
+	GhContentsURL    string `yaml:"gh_contents_url"`    // 无需适配清单的目录列表
+	GhRawBase        string `yaml:"gh_raw_base"`        // 无需适配清单的原始文件基地址
+	NpmDownloadsBase string `yaml:"npm_downloads_base"` // npm 下载量接口的基地址
+	TimeoutSeconds   int    `yaml:"timeout_seconds"`    // 单个请求的超时
+}
+
 // Default 是各项的默认值。
 func Default() Config {
 	return Config{
@@ -57,6 +69,15 @@ func Default() Config {
 			Threads:               4,
 			TimeoutSeconds:        30,
 			RefetchUnchangedHours: 168,
+		},
+		Support: Support{
+			ListURL:          "https://ohos-python.github.io/ohos-python-support-list/support_list.md",
+			CategoryBase:     "https://raw.githubusercontent.com/ohos-python/ohos-python-support-list/main/data/categories",
+			NpmSearchURL:     "https://registry.npmjs.org/-/v1/search",
+			GhContentsURL:    "https://api.github.com/repos/ohos-ports/ohos-compatible-packages/contents/data",
+			GhRawBase:        "https://raw.githubusercontent.com/ohos-ports/ohos-compatible-packages/main/data",
+			NpmDownloadsBase: "https://api.npmjs.org/downloads/point/last-month",
+			TimeoutSeconds:   30,
 		},
 	}
 }
@@ -94,6 +115,9 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.Files.RefetchUnchangedHours < 0 {
 		cfg.Files.RefetchUnchangedHours = Default().Files.RefetchUnchangedHours
+	}
+	if cfg.Support.TimeoutSeconds <= 0 {
+		cfg.Support.TimeoutSeconds = Default().Support.TimeoutSeconds
 	}
 	return cfg, nil
 }
