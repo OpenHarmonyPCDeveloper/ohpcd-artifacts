@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "kind": "schema-sources",
+  "source_repo": "OpenHarmonyPCDeveloper/distro",
+  "source_branch": "main",
+  "source_commit": "f03176f",
+  "source_path": "schema/",
+  "files": [
+    {
+      "file": "catalog.schema.json",
+      "bytes": 1978,
+      "git_blob_sha1": "1600036b934fd87892ff25cae4cf08720830e92b",
+      "sha256": "9d1d4e0df755756a70a5125a64da49081341a75bb063c4a2dea00f700a6bea08"
+    },
+    {
+      "file": "discovery.schema.json",
+      "bytes": 9683,
+      "git_blob_sha1": "ae844781e2beacb23d83a81e0e213e95af2a052f",
+      "sha256": "1301e73129296d168be1523dae18ec170ce1a36b7847aecd37f0a4d203a55f34",
+      "source_sha256": "cb15429eb0571c8222d967eae291083efb96c4a7d8373bace3aa075dfd502bff",
+      "differs_from_source": "$id 里的门户主机名换成 portal.example，其余与来源文件相同；git_blob_sha1 是来源文件的"
+    },
+    {
+      "file": "manifest.schema.json",
+      "bytes": 12510,
+      "git_blob_sha1": "8913215e21c231a402a171a8e406669e76deea06",
+      "sha256": "c3d780c5c9ad8cefd53577298cc10d9bb93de33a498765d3a557c388c814a4e2"
+    }
+  ],
+  "note": "门户的地址不进本仓库：discovery.schema.json 的 $id 是一个带门户主机名的地址，副本里换成了 portal.example。"
+}

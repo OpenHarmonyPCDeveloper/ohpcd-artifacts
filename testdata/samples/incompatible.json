@@ -1,0 +1,120 @@
+{
+  "catalog-file-not-gzip": {
+    "about": "文件名仍是 .json.gz，内容却是不压缩的 JSON",
+    "keywords": [
+      "不是 gzip"
+    ],
+    "state": "不兼容"
+  },
+  "catalog-packages-key-renamed": {
+    "about": "清单文件里的 packages 改名为 items",
+    "keywords": [
+      "packages"
+    ],
+    "state": "不兼容"
+  },
+  "catalog-rows-total-as-string": {
+    "about": "rows_total 从数字改成字符串",
+    "keywords": [
+      "rows_total"
+    ],
+    "state": "不兼容"
+  },
+  "catalog-schema-version-bumped": {
+    "about": "清单文件的 schema_version 从 1 改成 2",
+    "keywords": [
+      "schema_version"
+    ],
+    "state": "不兼容"
+  },
+  "catalog-status-value-unknown": {
+    "about": "状态清单里出现约定之外的 status 取值",
+    "keywords": [
+      "status"
+    ],
+    "state": "不兼容"
+  },
+  "catalog-timestamp-with-offset": {
+    "about": "generated_at 不再是 UTC 的「年-月-日T时:分:秒Z」",
+    "keywords": [
+      "generated_at"
+    ],
+    "state": "不兼容"
+  },
+  "catalog-version-holds-many-values": {
+    "about": "把「已适配的 Python 版本」多个值写进现有的 version 字段（DevBox 会把全部适配包丢掉）",
+    "keywords": [
+      "DevBox 状态目录"
+    ],
+    "state": "不兼容"
+  },
+  "discovery-catalogs-python-status-removed": {
+    "about": "发现文档里去掉 catalogs.python_status（PolarisTerm 就不再加载两份 Python 清单）",
+    "keywords": [
+      "python_status",
+      "PolarisTerm 清单加载条件"
+    ],
+    "state": "不兼容"
+  },
+  "discovery-fingerprint-bytes-wrong": {
+    "about": "发现文档里 manifest.json 的字节数与文件对不上（只有「发布集一致性」核对能发现）",
+    "keywords": [
+      "bytes"
+    ],
+    "state": "指纹不一致"
+  },
+  "discovery-fingerprint-key-renamed": {
+    "about": "发现文档里 python-status.json.gz 的指纹改了键名（DevBox 按原来的键名找不到下载地址）",
+    "keywords": [
+      "catalog_fingerprints",
+      "DevBox 发现文档"
+    ],
+    "state": "不兼容"
+  },
+  "discovery-oversize": {
+    "about": "发现文档超过网关 8192 字节的上限",
+    "keywords": [
+      "上限"
+    ],
+    "state": "不兼容"
+  },
+  "discovery-protocol-version-lowered": {
+    "about": "发现文档的 protocol_version 从 2 降到 1（三个客户端都拒收）",
+    "keywords": [
+      "protocol_version",
+      "DevBox 发现文档",
+      "PolarisTerm 发现文档"
+    ],
+    "state": "不兼容"
+  },
+  "discovery-repository-url-not-https": {
+    "about": "仓库条目里的地址改成 http（PolarisTerm 会把整个条目剥掉）",
+    "keywords": [
+      "https",
+      "PolarisTerm 发现文档"
+    ],
+    "state": "不兼容"
+  },
+  "manifest-download-host-changed": {
+    "about": "下载地址换到客户端白名单之外的主机",
+    "keywords": [
+      "DevBox 清单",
+      "不接受这个主机"
+    ],
+    "state": "不兼容"
+  },
+  "manifest-packages-becomes-array": {
+    "about": "manifest.json 的 packages 从对象改成数组",
+    "keywords": [
+      "实际是 array"
+    ],
+    "state": "不兼容"
+  },
+  "manifest-version-key-not-numeric": {
+    "about": "版本键的最后一段不以数字开头（DevBox 会跳过这一版）",
+    "keywords": [
+      "DevBox 清单"
+    ],
+    "state": "不兼容"
+  }
+}

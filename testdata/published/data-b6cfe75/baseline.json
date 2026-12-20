@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "source": {
+    "branch": "data",
+    "commit": "b6cfe75a3cf0a25ef0858b36f26eff9b7fd38fb5",
+    "repo": "OpenHarmonyPCDeveloper/distro"
+  },
+  "files": [
+    {
+      "name": "manifest.json",
+      "bytes": 549952,
+      "git_blob_sha1": "24cb868574777f49f308af9177524057fc53ad06",
+      "sha256": "82d4d2fc1075f2d6faed27eb50d69128c1785e6452c012dd167bba1b2c7176b9"
+    },
+    {
+      "name": "python-status.json.gz",
+      "bytes": 522842,
+      "git_blob_sha1": "eae581815210999a1d045e61fc98b43d90edfda2",
+      "sha256": "3c7e28bab697cdc9a7aab6b0612676c7ab2369a99c45540799460af43f66dc6d"
+    },
+    {
+      "name": "python-packages.json.gz",
+      "bytes": 79358,
+      "git_blob_sha1": "f12965f31b935c8bfc05f81f6ba74beef0f771d9",
+      "sha256": "f056c60cfd723d1e229f86df1133834f5e5fa34e721001fc64d21b0b4e6f7a33"
+    },
+    {
+      "name": "npm-packages.json.gz",
+      "bytes": 822158,
+      "git_blob_sha1": "051b410fdcea4827bfcf15e4119949285e40d372",
+      "sha256": "31f84bec8aaccfce60603f3d892d639494d3a2d22061e3fae582e3357ee5000d"
+    },
+    {
+      "name": "conan-packages.json.gz",
+      "bytes": 81801,
+      "git_blob_sha1": "906e59cf4828664e26590adc05f4ffd0b8aeef4b",
+      "sha256": "bfc09696e6adf4d70e6a926b5c01f5ff5967e5a5034606fc87ce8af8dd15b0e6"
+    },
+    {
+      "name": "ohpcd-brew-formula.jws.json",
+      "bytes": 65273,
+      "git_blob_sha1": "5ca04bbae33f202ebda6880b8bb7453c8ad643d3",
+      "sha256": "07fa9a62f269cbf120dc30b3fb5642a3251fc285dbcaaa13094f80dfcfed451a"
+    }
+  ]
+}

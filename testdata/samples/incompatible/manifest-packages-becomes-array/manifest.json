@@ -1,0 +1,877 @@
+{
+  "packages": [
+    {
+      "BiShengJDK": {
+        "category": "runtime",
+        "homepage": "https://gitcode.com/OpenHarmonyPCDeveloper/bishengjdk-17",
+        "license": "GPL-2.0-with-classpath-exception",
+        "maintainer": "OpenHarmony PC Developer community",
+        "summary": "BiSheng JDK 17 for HarmonyOS PC (aarch64)",
+        "versions": {
+          "kernel-1.13.0/17.0.13": {
+            "activate": {
+              "steps": [
+                {
+                  "action": "symlink",
+                  "id": "relink",
+                  "params": {
+                    "condition": "always",
+                    "link": "{home}/usr/local/BiShengJDK/current",
+                    "relative": true,
+                    "to": "{version}"
+                  },
+                  "title": "切换活跃版本"
+                },
+                {
+                  "action": "link_bin",
+                  "id": "heal",
+                  "params": {
+                    "links": [
+                      {
+                        "from": "../BiShengJDK/current/bin/java",
+                        "to": "{home}/usr/local/bin/java"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/javac",
+                        "to": "{home}/usr/local/bin/javac"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/jar",
+                        "to": "{home}/usr/local/bin/jar"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/javadoc",
+                        "to": "{home}/usr/local/bin/javadoc"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/jshell",
+                        "to": "{home}/usr/local/bin/jshell"
+                      }
+                    ]
+                  },
+                  "title": "修复命令链接"
+                }
+              ]
+            },
+            "arch": "aarch64",
+            "changelog": [
+              {
+                "date": "2025-12-29",
+                "note": "First BiSheng JDK for HarmonyOS PC.",
+                "version": "17.0.13"
+              },
+              {
+                "date": "2026-11-17",
+                "note": "Artifact migrated to bishengjdk-17.0.13 repo Release (HNP b11/06 build, re-signed: all ELF self-signed, java/javac verified on device). Packaging layout unchanged (BiShengJDK-17.0.13-ohos-aarch64 top dir).",
+                "version": "17.0.13"
+              },
+              {
+                "date": "2026-11-17",
+                "note": "hnp.json (HNP package-manager metadata) removed from artifact; re-uploaded.",
+                "version": "17.0.13"
+              },
+              {
+                "date": "2026-11-20",
+                "note": "Recipe upgraded to standard layout (usr/local/BiShengJDK/{version} + current symlink + JAVA_HOME follows current; legacy ~/bishengjdk* auto-cleaned on uninstall). Users with old installs should reinstall to migrate.",
+                "version": "17.0.13"
+              },
+              {
+                "date": "2026-11-20",
+                "note": "Recipe upgraded to standard layout (usr/local/BiShengJDK/{version} + current symlink + JAVA_HOME follows current; legacy ~/bishengjdk* auto-cleaned on uninstall). Users with old installs should reinstall to migrate.",
+                "version": "17.0.13"
+              }
+            ],
+            "conflicts": [],
+            "install": {
+              "prefix": "{home}/usr/local/BiShengJDK/{version}",
+              "steps": [
+                {
+                  "action": "download",
+                  "id": "download",
+                  "title": "下载制品",
+                  "weight": 30
+                },
+                {
+                  "action": "verify_sha256",
+                  "id": "verify",
+                  "title": "校验完整性",
+                  "weight": 5
+                },
+                {
+                  "action": "extract",
+                  "id": "extract",
+                  "params": {
+                    "dest": "{prefix}"
+                  },
+                  "title": "解压部署",
+                  "weight": 25
+                },
+                {
+                  "action": "chmod_bin",
+                  "id": "chmod",
+                  "params": {
+                    "dir": "{prefix}/bin"
+                  },
+                  "title": "执行权限",
+                  "weight": 5
+                },
+                {
+                  "action": "symlink",
+                  "id": "current",
+                  "params": {
+                    "condition": "if_no_valid",
+                    "link": "{home}/usr/local/BiShengJDK/current",
+                    "relative": true,
+                    "to": "{version}"
+                  },
+                  "title": "版本切换链接",
+                  "weight": 3
+                },
+                {
+                  "action": "link_bin",
+                  "id": "linkbin",
+                  "params": {
+                    "links": [
+                      {
+                        "from": "{prefix}/bin/java",
+                        "to": "{home}/usr/local/bin/java"
+                      },
+                      {
+                        "from": "{prefix}/bin/javac",
+                        "to": "{home}/usr/local/bin/javac"
+                      },
+                      {
+                        "from": "{prefix}/bin/jar",
+                        "to": "{home}/usr/local/bin/jar"
+                      },
+                      {
+                        "from": "{prefix}/bin/javadoc",
+                        "to": "{home}/usr/local/bin/javadoc"
+                      },
+                      {
+                        "from": "{prefix}/bin/jshell",
+                        "to": "{home}/usr/local/bin/jshell"
+                      }
+                    ]
+                  },
+                  "title": "链接全局命令",
+                  "weight": 10
+                },
+                {
+                  "action": "shell_rc",
+                  "id": "env",
+                  "params": {
+                    "block_id": "ohpcd devenv",
+                    "lines": [
+                      "export JAVA_HOME=$HOME/usr/local/BiShengJDK/current",
+                      "export PATH=$JAVA_HOME/bin:$HOME/usr/local/bin:$PATH"
+                    ]
+                  },
+                  "title": "配置环境变量",
+                  "weight": 5
+                },
+                {
+                  "action": "exec_check",
+                  "id": "check",
+                  "params": {
+                    "cmd": "{prefix}/bin/java -version",
+                    "expect_rc": 0
+                  },
+                  "title": "验证安装",
+                  "weight": 5
+                }
+              ]
+            },
+            "kernel": "1.13.0",
+            "min_os_api": 26,
+            "os": "ohos",
+            "path": "pkg/kernel-1.13.0/BiShengJDK/17.0.13/BiShengJDK-17.0.13-ohos-aarch64.tar.gz",
+            "provides": [
+              "java",
+              "javac",
+              "jar",
+              "javadoc",
+              "jshell"
+            ],
+            "requires": [],
+            "sha256": "4ccb06979df8e160f5fff6476c22775e49c7ee13ceb7bcce9ad391aa5fe63172",
+            "size": 183768269,
+            "source_trace": {
+              "branch": "harmonyos-17.0.13",
+              "url": "https://gitcode.com/OpenHarmonyPCDeveloper/bishengjdk-17"
+            },
+            "uninstall": {
+              "auto_activate": "highest_remaining",
+              "on_last_removed": "clear_current_and_block",
+              "steps": [
+                {
+                  "action": "remove_dir",
+                  "id": "rm",
+                  "params": {
+                    "target": "{prefix}"
+                  },
+                  "title": "移除安装目录",
+                  "weight": 10
+                },
+                {
+                  "action": "remove_dir",
+                  "id": "rm-legacy",
+                  "optional": true,
+                  "params": {
+                    "target": "{home}/bishengjdk17"
+                  },
+                  "title": "清理旧版目录",
+                  "weight": 2
+                }
+              ]
+            },
+            "url": "https://atomgit.com/OpenHarmonyPCDeveloper/bishengjdk-17/releases/download/jdk-17.0.13-ga-oh-b015/BiShengJDK-17.0.13-ohos-aarch64.tar.gz"
+          },
+          "kernel-1.13.0/21.0.11": {
+            "activate": {
+              "steps": [
+                {
+                  "action": "symlink",
+                  "id": "relink",
+                  "params": {
+                    "condition": "always",
+                    "link": "{home}/usr/local/BiShengJDK/current",
+                    "relative": true,
+                    "to": "{version}"
+                  },
+                  "title": "切换活跃版本"
+                },
+                {
+                  "action": "link_bin",
+                  "id": "heal",
+                  "params": {
+                    "links": [
+                      {
+                        "from": "../BiShengJDK/current/bin/java",
+                        "to": "{home}/usr/local/bin/java"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/javac",
+                        "to": "{home}/usr/local/bin/javac"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/jar",
+                        "to": "{home}/usr/local/bin/jar"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/javadoc",
+                        "to": "{home}/usr/local/bin/javadoc"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/jshell",
+                        "to": "{home}/usr/local/bin/jshell"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/jmod",
+                        "to": "{home}/usr/local/bin/jmod"
+                      }
+                    ]
+                  },
+                  "title": "修复命令链接"
+                }
+              ]
+            },
+            "arch": "aarch64",
+            "changelog": [
+              {
+                "date": "2026-04-21",
+                "note": "BiSheng JDK 21 for HarmonyOS PC (record, pattern matching, virtual threads).",
+                "version": "21.0.11"
+              },
+              {
+                "date": "2026-11-17",
+                "note": "Artifact migrated from ophcd volces repo to bishengjdk-21 repo Release (byte-identical, pre-signed).",
+                "version": "21.0.11"
+              },
+              {
+                "date": "2026-11-20",
+                "note": "Recipe upgraded to standard layout (usr/local/BiShengJDK/{version} + current symlink + JAVA_HOME follows current; legacy ~/bishengjdk* auto-cleaned on uninstall). Users with old installs should reinstall to migrate.",
+                "version": "21.0.11"
+              },
+              {
+                "date": "2026-11-20",
+                "note": "Recipe upgraded to standard layout (usr/local/BiShengJDK/{version} + current symlink + JAVA_HOME follows current; legacy ~/bishengjdk* auto-cleaned on uninstall). Users with old installs should reinstall to migrate.",
+                "version": "21.0.11"
+              }
+            ],
+            "conflicts": [],
+            "install": {
+              "prefix": "{home}/usr/local/BiShengJDK/{version}",
+              "steps": [
+                {
+                  "action": "download",
+                  "id": "download",
+                  "title": "下载制品",
+                  "weight": 30
+                },
+                {
+                  "action": "verify_sha256",
+                  "id": "verify",
+                  "title": "校验完整性",
+                  "weight": 5
+                },
+                {
+                  "action": "extract",
+                  "id": "extract",
+                  "params": {
+                    "dest": "{prefix}"
+                  },
+                  "title": "解压部署",
+                  "weight": 25
+                },
+                {
+                  "action": "chmod_bin",
+                  "id": "chmod",
+                  "params": {
+                    "dir": "{prefix}/bin"
+                  },
+                  "title": "执行权限",
+                  "weight": 5
+                },
+                {
+                  "action": "symlink",
+                  "id": "current",
+                  "params": {
+                    "condition": "if_no_valid",
+                    "link": "{home}/usr/local/BiShengJDK/current",
+                    "relative": true,
+                    "to": "{version}"
+                  },
+                  "title": "版本切换链接",
+                  "weight": 3
+                },
+                {
+                  "action": "link_bin",
+                  "id": "linkbin",
+                  "params": {
+                    "links": [
+                      {
+                        "from": "{prefix}/bin/java",
+                        "to": "{home}/usr/local/bin/java"
+                      },
+                      {
+                        "from": "{prefix}/bin/javac",
+                        "to": "{home}/usr/local/bin/javac"
+                      },
+                      {
+                        "from": "{prefix}/bin/jar",
+                        "to": "{home}/usr/local/bin/jar"
+                      },
+                      {
+                        "from": "{prefix}/bin/javadoc",
+                        "to": "{home}/usr/local/bin/javadoc"
+                      },
+                      {
+                        "from": "{prefix}/bin/jshell",
+                        "to": "{home}/usr/local/bin/jshell"
+                      },
+                      {
+                        "from": "{prefix}/bin/jmod",
+                        "to": "{home}/usr/local/bin/jmod"
+                      }
+                    ]
+                  },
+                  "title": "链接全局命令",
+                  "weight": 10
+                },
+                {
+                  "action": "shell_rc",
+                  "id": "env",
+                  "params": {
+                    "block_id": "ohpcd devenv",
+                    "lines": [
+                      "export JAVA_HOME=$HOME/usr/local/BiShengJDK/current",
+                      "export PATH=$JAVA_HOME/bin:$HOME/usr/local/bin:$PATH"
+                    ]
+                  },
+                  "title": "配置环境变量",
+                  "weight": 5
+                },
+                {
+                  "action": "exec_check",
+                  "id": "check",
+                  "params": {
+                    "cmd": "{prefix}/bin/java -version",
+                    "expect_rc": 0
+                  },
+                  "title": "验证安装",
+                  "weight": 5
+                }
+              ]
+            },
+            "kernel": "1.13.0",
+            "min_os_api": 26,
+            "os": "ohos",
+            "path": "pkg/kernel-1.13.0/BiShengJDK/21.0.11/BiShengJDK-21.0.11-ohos-aarch64.tar.gz",
+            "provides": [
+              "java",
+              "javac",
+              "jar",
+              "javadoc",
+              "jshell",
+              "jmod"
+            ],
+            "requires": [],
+            "sha256": "70805400fc30a9512ea92d19bb849674c6dca5f0a8455df48cf6b369a2b10d30",
+            "size": 197501992,
+            "source_trace": {
+              "branch": "jdk-21.0.11",
+              "url": "https://gitcode.com/OpenHarmonyPCDeveloper/bishengjdk-21"
+            },
+            "uninstall": {
+              "auto_activate": "highest_remaining",
+              "on_last_removed": "clear_current_and_block",
+              "steps": [
+                {
+                  "action": "remove_dir",
+                  "id": "rm",
+                  "params": {
+                    "target": "{prefix}"
+                  },
+                  "title": "移除安装目录",
+                  "weight": 10
+                },
+                {
+                  "action": "remove_dir",
+                  "id": "rm-legacy",
+                  "optional": true,
+                  "params": {
+                    "target": "{home}/bishengjdk21"
+                  },
+                  "title": "清理旧版目录",
+                  "weight": 2
+                }
+              ]
+            },
+            "url": "https://atomgit.com/OpenHarmonyPCDeveloper/bishengjdk-21/releases/download/jdk-21.0.11-ga-oh-b015/BiShengJDK-21.0.11-ohos-aarch64.tar.gz"
+          },
+          "kernel-1.13.0/8u432": {
+            "activate": {
+              "steps": [
+                {
+                  "action": "symlink",
+                  "id": "relink",
+                  "params": {
+                    "condition": "always",
+                    "link": "{home}/usr/local/BiShengJDK/current",
+                    "relative": true,
+                    "to": "{version}"
+                  },
+                  "title": "切换活跃版本"
+                },
+                {
+                  "action": "link_bin",
+                  "id": "heal",
+                  "params": {
+                    "links": [
+                      {
+                        "from": "../BiShengJDK/current/bin/java",
+                        "to": "{home}/usr/local/bin/java"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/javac",
+                        "to": "{home}/usr/local/bin/javac"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/jar",
+                        "to": "{home}/usr/local/bin/jar"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/javadoc",
+                        "to": "{home}/usr/local/bin/javadoc"
+                      },
+                      {
+                        "from": "../BiShengJDK/current/bin/keytool",
+                        "to": "{home}/usr/local/bin/keytool"
+                      }
+                    ]
+                  },
+                  "title": "修复命令链接"
+                }
+              ]
+            },
+            "arch": "aarch64",
+            "changelog": [
+              {
+                "date": "2025-12-29",
+                "note": "BiSheng JDK 8 for HarmonyOS PC.",
+                "version": "8u432"
+              },
+              {
+                "date": "2026-11-17",
+                "note": "Artifact migrated to bishengjdk-8 repo Release (HNP b11/06 build, re-signed: all ELF self-signed, java/javac verified on device). Packaging layout unchanged (BiShengJDK-8u432-ohos-aarch64 top dir).",
+                "version": "8u432"
+              },
+              {
+                "date": "2026-11-17",
+                "note": "hnp.json (HNP package-manager metadata) removed from artifact; re-uploaded.",
+                "version": "8u432"
+              },
+              {
+                "date": "2026-11-20",
+                "note": "Recipe upgraded to standard layout (usr/local/BiShengJDK/{version} + current symlink + JAVA_HOME follows current; legacy ~/bishengjdk* auto-cleaned on uninstall). Users with old installs should reinstall to migrate.",
+                "version": "8u432"
+              },
+              {
+                "date": "2026-11-20",
+                "note": "Recipe upgraded to standard layout (usr/local/BiShengJDK/{version} + current symlink + JAVA_HOME follows current; legacy ~/bishengjdk* auto-cleaned on uninstall). Users with old installs should reinstall to migrate.",
+                "version": "8u432"
+              }
+            ],
+            "conflicts": [],
+            "install": {
+              "prefix": "{home}/usr/local/BiShengJDK/{version}",
+              "steps": [
+                {
+                  "action": "download",
+                  "id": "download",
+                  "title": "下载制品",
+                  "weight": 30
+                },
+                {
+                  "action": "verify_sha256",
+                  "id": "verify",
+                  "title": "校验完整性",
+                  "weight": 5
+                },
+                {
+                  "action": "extract",
+                  "id": "extract",
+                  "params": {
+                    "dest": "{prefix}"
+                  },
+                  "title": "解压部署",
+                  "weight": 25
+                },
+                {
+                  "action": "chmod_bin",
+                  "id": "chmod",
+                  "params": {
+                    "dir": "{prefix}/bin"
+                  },
+                  "title": "执行权限",
+                  "weight": 5
+                },
+                {
+                  "action": "symlink",
+                  "id": "current",
+                  "params": {
+                    "condition": "if_no_valid",
+                    "link": "{home}/usr/local/BiShengJDK/current",
+                    "relative": true,
+                    "to": "{version}"
+                  },
+                  "title": "版本切换链接",
+                  "weight": 3
+                },
+                {
+                  "action": "link_bin",
+                  "id": "linkbin",
+                  "params": {
+                    "links": [
+                      {
+                        "from": "{prefix}/bin/java",
+                        "to": "{home}/usr/local/bin/java"
+                      },
+                      {
+                        "from": "{prefix}/bin/javac",
+                        "to": "{home}/usr/local/bin/javac"
+                      },
+                      {
+                        "from": "{prefix}/bin/jar",
+                        "to": "{home}/usr/local/bin/jar"
+                      },
+                      {
+                        "from": "{prefix}/bin/javadoc",
+                        "to": "{home}/usr/local/bin/javadoc"
+                      },
+                      {
+                        "from": "{prefix}/bin/keytool",
+                        "to": "{home}/usr/local/bin/keytool"
+                      }
+                    ]
+                  },
+                  "title": "链接全局命令",
+                  "weight": 10
+                },
+                {
+                  "action": "shell_rc",
+                  "id": "env",
+                  "params": {
+                    "block_id": "ohpcd devenv",
+                    "lines": [
+                      "export JAVA_HOME=$HOME/usr/local/BiShengJDK/current",
+                      "export PATH=$JAVA_HOME/bin:$HOME/usr/local/bin:$PATH"
+                    ]
+                  },
+                  "title": "配置环境变量",
+                  "weight": 5
+                },
+                {
+                  "action": "exec_check",
+                  "id": "check",
+                  "params": {
+                    "cmd": "{prefix}/bin/java -version",
+                    "expect_rc": 0
+                  },
+                  "title": "验证安装",
+                  "weight": 5
+                }
+              ]
+            },
+            "kernel": "1.13.0",
+            "min_os_api": 26,
+            "os": "ohos",
+            "path": "pkg/kernel-1.13.0/BiShengJDK/8u432/BiShengJDK-8u432-ohos-aarch64.tar.gz",
+            "provides": [
+              "java",
+              "javac",
+              "jar",
+              "javadoc",
+              "keytool"
+            ],
+            "requires": [],
+            "sha256": "a8fa8fe354cff7a16a642d62fe0a41b2d58a790d7350df87a4277ee85453d444",
+            "size": 106840348,
+            "source_trace": {
+              "branch": "harmonyos-8u432",
+              "url": "https://gitcode.com/OpenHarmonyPCDeveloper/bishengjdk-8"
+            },
+            "uninstall": {
+              "auto_activate": "highest_remaining",
+              "on_last_removed": "clear_current_and_block",
+              "steps": [
+                {
+                  "action": "remove_dir",
+                  "id": "rm",
+                  "params": {
+                    "target": "{prefix}"
+                  },
+                  "title": "移除安装目录",
+                  "weight": 10
+                },
+                {
+                  "action": "remove_dir",
+                  "id": "rm-legacy",
+                  "optional": true,
+                  "params": {
+                    "target": "{home}/bishengjdk8"
+                  },
+                  "title": "清理旧版目录",
+                  "weight": 2
+                }
+              ]
+            },
+            "url": "https://atomgit.com/OpenHarmonyPCDeveloper/bishengjdk-8/releases/download/jdk8u432-ga-oh-b015/BiShengJDK-8u432-ohos-aarch64.tar.gz"
+          }
+        }
+      },
+      "appium": {
+        "category": "tool",
+        "homepage": "https://gitcode.com/OpenHarmonyPCDeveloper/ohos_appium",
+        "license": "Apache-2.0",
+        "maintainer": "OpenHarmony PC Developer community",
+        "summary": "Appium server with HarmonyOS Driver for HarmonyOS PC",
+        "versions": {
+          "all/1.0.0": {
+            "activate": {
+              "steps": [
+                {
+                  "action": "symlink",
+                  "id": "relink",
+                  "params": {
+                    "condition": "always",
+                    "link": "{home}/usr/local/appium/current",
+                    "relative": true,
+                    "to": "{version}"
+                  },
+                  "title": "切换活跃版本",
+                  "weight": 3
+                },
+                {
+                  "action": "link_bin",
+                  "id": "heal",
+                  "params": {
+                    "links": [
+                      {
+                        "from": "../appium/current/bin/appium",
+                        "to": "{home}/usr/local/bin/appium"
+                      }
+                    ]
+                  },
+                  "title": "修复命令链接",
+                  "weight": 10
+                }
+              ]
+            },
+            "arch": "aarch64",
+            "changelog": [
+              {
+                "date": "2026-11-30",
+                "note": "First HarmonyOS PC distribution with bundled Appium 3.6.0, harmonyos driver 1.0.2 and production dependencies; no setup needed.",
+                "version": "1.0.0"
+              }
+            ],
+            "conflicts": [],
+            "install": {
+              "prefix": "{home}/usr/local/appium/{version}",
+              "steps": [
+                {
+                  "action": "download",
+                  "id": "download",
+                  "title": "下载制品",
+                  "weight": 30
+                },
+                {
+                  "action": "verify_sha256",
+                  "id": "verify",
+                  "title": "校验完整性",
+                  "weight": 5
+                },
+                {
+                  "action": "extract",
+                  "id": "extract",
+                  "params": {
+                    "dest": "{home}/usr/local/appium/{version}"
+                  },
+                  "title": "解压部署",
+                  "weight": 25
+                },
+                {
+                  "action": "chmod_bin",
+                  "id": "chmod",
+                  "params": {
+                    "dir": "{home}/usr/local/appium/{version}/bin"
+                  },
+                  "title": "执行权限",
+                  "weight": 5
+                },
+                {
+                  "action": "symlink",
+                  "id": "current",
+                  "params": {
+                    "condition": "if_no_valid",
+                    "link": "{home}/usr/local/appium/current",
+                    "relative": true,
+                    "to": "{version}"
+                  },
+                  "title": "版本切换链接",
+                  "weight": 3
+                },
+                {
+                  "action": "link_bin",
+                  "id": "linkbin",
+                  "params": {
+                    "links": [
+                      {
+                        "from": "{prefix}/bin/appium",
+                        "to": "{home}/usr/local/bin/appium"
+                      }
+                    ]
+                  },
+                  "title": "链接全局命令",
+                  "weight": 10
+                },
+                {
+                  "action": "shell_rc",
+                  "id": "env",
+                  "params": {
+                    "block_id": "ohpcd devenv",
+                    "lines": [
+                      "export PATH=$HOME/usr/local/bin:$PATH"
+                    ]
+                  },
+                  "title": "配置环境变量",
+                  "weight": 5
+                },
+                {
+                  "action": "file_check",
+                  "id": "runtime-file",
+                  "params": {
+                    "expect": "exists",
+                    "path": "{prefix}/lib/runtime/node_modules/appium/index.js"
+                  },
+                  "title": "检查内置服务端",
+                  "weight": 3
+                },
+                {
+                  "action": "file_check",
+                  "id": "check",
+                  "params": {
+                    "expect": "executable",
+                    "path": "{prefix}/bin/appium"
+                  },
+                  "title": "检查启动脚本",
+                  "weight": 5
+                }
+              ]
+            },
+            "kernel": "all",
+            "os": "ohos",
+            "path": "pkg/all/tools/appium/1.0.0/appium-1.0.0-ohos-aarch64.tar.gz",
+            "provides": [
+              "appium"
+            ],
+            "requires": [
+              "node",
+              "commandline-tools"
+            ],
+            "sha256": "21e0c8480a05927c4989886acd745661ab988c9b09666ba21f146a3cafd4ad8b",
+            "size": 32575453,
+            "uninstall": {
+              "auto_activate": "highest_remaining",
+              "on_last_removed": "clear_current_and_block",
+              "steps": [
+                {
+                  "action": "remove_dir",
+                  "id": "rm",
+                  "params": {
+                    "target": "{home}/usr/local/appium/{version}"
+                  },
+                  "title": "移除安装目录",
+                  "weight": 10
+                }
+              ]
+            },
+            "url": "https://atomgit.com/OpenHarmonyPCDeveloper/ohos_appium/releases/download/1.0.0/appium-1.0.0-ohos-aarch64.tar.gz"
+          }
+        }
+      },
+      "mitmproxy": {
+        "category": "tool",
+        "homepage": "https://github.com/mitmproxy/mitmproxy",
+        "license": "MIT License",
+        "maintainer": "OpenHarmony PC Developer community",
+        "summary": "mitmproxy for HarmonyOS PC",
+        "versions": {
+          "all/1.0.0": {
+            "arch": "aarch64",
+            "changelog": [
+              {
+                "date": "2026-8-26",
+                "note": "mitmproxy 1.0.0 for HarmonyOS PC. Native OHOS.",
+                "version": "1.0.0"
+              }
+            ],
+            "conflicts": [],
+            "kernel": "all",
+            "min_os_api": 26,
+            "os": "ohos",
+            "path": "pkg/all/tools/mitmproxy/1.0.0/mitmproxy-1.0.0-ohos-arm64.tar.gz",
+            "requires": [],
+            "sha256": "68d59bafbd0e6dc6fab0b613b498eefd6d775f81122c1028fcf0a0d12bf89333",
+            "size": 17597930,
+            "url": "https://gitcode.com/OpenHarmonyPCDeveloper/ohos_mitmproxyNext/releases/download/V1.0.0/mitmproxy-1.0.0-ohos-arm64.tar.gz"
+          }
+        }
+      }
+    }
+  ],
+  "schema_version": 1,
+  "updated": "2026-12-20T09:00:05Z"
+}

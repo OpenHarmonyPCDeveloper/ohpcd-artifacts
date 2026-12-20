@@ -1,0 +1,259 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://portal.example/api/discovery.protocol-v2.schema.json",
+  "title": "OHPCD Discovery Protocol v2",
+  "description": "生态发现协议 v2 机器契约。文档：docs/DISCOVERY.md。未知字段必须容忍（additionalProperties 不封死）。",
+  "type": "object",
+  "required": [
+    "protocol_version",
+    "updated_at",
+    "ttl_seconds",
+    "artifact_repo",
+    "platform_apis",
+    "repositories",
+    "runtimes"
+  ],
+  "properties": {
+    "protocol_version": {
+      "type": "integer",
+      "const": 2,
+      "description": "协议主版本。破坏性变更时 +1，旧字段保留至少一个大版本周期。"
+    },
+    "updated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "服务端配置快照时间。UTC，ISO 8601 秒精度。"
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "minimum": 60,
+      "description": "客户端缓存有效期建议值（客户端可自行调整）。"
+    },
+    "artifact_repo": {
+      "$ref": "#/$defs/artifact_repo",
+      "description": "制品总仓：runtime/tool/image 三类制品的唯一权威目录 + 通用安装器。"
+    },
+    "platform_apis": {
+      "$ref": "#/$defs/platform_apis",
+      "description": "平台数据 API（软件中心清单）。端点均为相对路径，拼接到 base。"
+    },
+    "repositories": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/repository"
+      },
+      "description": "语言/生态制品仓列表。统一结构可枚举，客户端按 kind 分发、按 role 理解定位、按 runtimes 顺序消费。"
+    },
+    "runtimes": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/runtime"
+      },
+      "description": "语言运行时映射表。key = 运行时名（与 bootstrap.sh 参数一致）。"
+    },
+    "catalogs": {
+      "type": "object",
+      "description": "生态清单与 manifest（相对路径 + 指纹 blob_sha → raw.atomgit.com 内容寻址分发，每小时再生成；manifest 同轨——获取不经过 volces）。客户端按 catalog_fingerprints.{文件名}.blob_sha 拼 raw URL 直连",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^catalog/[a-z0-9-]+\\.json$",
+        "description": "清单相对路径；文件名对应 catalog_fingerprints 键"
+      }
+    },
+    "docs": {
+      "$ref": "#/$defs/https_url",
+      "description": "协议文档地址（本文件所在规范）"
+    },
+    "catalog_repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+      "description": "清单/manifest 数据仓标识 {owner}/{repo}（distro 仓）；blob URL = https://raw.atomgit.com/{catalog_repo}/blobs/{blob_sha}/{filename}"
+    },
+    "catalog_fingerprints": {
+      "type": "object",
+      "description": "内容寻址指纹：key=文件名（manifest.json / *.json.gz），value 含 git blob SHA。客户端比对上次 SHA 相同即跳过下载（未变更零流量）。",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "blob_sha",
+          "bytes"
+        ],
+        "properties": {
+          "blob_sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "git blob SHA-1（内容寻址，内容变才变）"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "https_url": {
+      "type": "string",
+      "pattern": "^https://",
+      "description": "生产环境所有 URL 必须 https://；http:// 值客户端应拒用该字段并回退默认。"
+    },
+    "artifact_repo": {
+      "type": "object",
+      "required": [
+        "manifest_schema",
+        "categories"
+      ],
+      "properties": {
+        "manifest": {
+          "$ref": "#/$defs/https_url",
+          "description": "唯一权威目录（当次内容寻址 blob 地址——发现文档渲染时由 catalog_fingerprints 注入；老客户端直连此地址，新客户端走 catalogs.manifest + 指纹双轨）"
+        },
+        "manifest_schema": {
+          "type": "integer",
+          "description": "manifest 结构版本，现行 1（distro SPEC.md 定义）；不认识须显式报错"
+        },
+        "bootstrap": {
+          "$ref": "#/$defs/https_url",
+          "description": "bootstrap.sh 安装器绝对地址（安装器已退役，应用解析依赖此字段故保留——协议只加不删）"
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "runtime",
+              "tool",
+              "image"
+            ]
+          },
+          "description": "manifest 内制品类别全集。通用工具 = category=tool 的条目。"
+        },
+        "catalog_api": {
+          "$ref": "#/$defs/https_url",
+          "description": "（可选）平台归一化目录视图，网页同款数据；manifest 才是权威。"
+        }
+      }
+    },
+    "platform_apis": {
+      "type": "object",
+      "required": [
+        "base"
+      ],
+      "properties": {
+        "base": {
+          "$ref": "#/$defs/https_url",
+          "description": "平台 API 基址（客户端唯一锚点域）。端点相对路径拼接到此。"
+        },
+        "python_support": {
+          "type": "string",
+          "description": "Python 支持列表三态浏览（pure_python/adapted/in_progress）。注意：本端点 keyword 参数无效，仅分页/过滤。"
+        },
+        "python_packages": {
+          "type": "string",
+          "description": "Python 包搜索（?keyword= 有效）；亦作适配包详情源。"
+        },
+        "npm_packages": {
+          "type": "string",
+          "description": "npm 适配包清单（adapted/compatible 两类）。"
+        }
+      }
+    },
+    "repository": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "role"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$",
+          "description": "稳定标识（runtimes.package_repos 引用它；跨版本不变）。"
+        },
+        "kind": {
+          "type": "string",
+          "description": "客户端分发依据。已定义：pip/npm/conan/maven/brew/cargo。不认识的 kind 必须忽略该条目。"
+        },
+        "role": {
+          "enum": [
+            "adapted",
+            "general",
+            "mirror"
+          ],
+          "description": "定位：adapted=适配包之家（OHPCD 自有/正主，配 scope 时适配包在该 scope）；general=官方全量源；mirror=公共镜像。客户端规则：查清单→适配包走 adapted→其余 general/mirror。"
+        },
+        "scope": {
+          "type": "string",
+          "description": "（可选，npm 类）适配包所在 scope（如 @ohos-ports）——适配包与公共包同源时以 scope 区分。"
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "适用语言（小写）。空数组 = 语言无关仓库（如 brew）。"
+        },
+        "recommended": {
+          "type": "boolean",
+          "description": "（可选）同 kind 多条并存时的推荐项。缺省视为 false。"
+        },
+        "index": {
+          "$ref": "#/$defs/https_url",
+          "description": "kind=pip：PEP 503 simple index，pip index-url 直用。"
+        },
+        "trusted_host": {
+          "type": "string",
+          "description": "kind=pip 可选：pip trusted-host 参数。"
+        },
+        "registry": {
+          "$ref": "#/$defs/https_url",
+          "description": "kind=npm/cargo/maven：registry 地址。"
+        },
+        "remote": {
+          "$ref": "#/$defs/https_url",
+          "description": "kind=conan：conan remote add 用的基址。"
+        },
+        "search_api": {
+          "$ref": "#/$defs/https_url",
+          "description": "kind=conan 可选：公开检索 API，{name} 为占位符（查询需 name/* 通配形态）。"
+        },
+        "site": {
+          "$ref": "#/$defs/https_url",
+          "description": "kind=brew：站点首页。"
+        },
+        "install_script": {
+          "$ref": "#/$defs/https_url",
+          "description": "kind=brew：安装脚本（绝对 URL）。"
+        },
+        "catalog": {
+          "$ref": "#/$defs/https_url",
+          "description": "kind=brew：机器可读 formula 目录。"
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "required": [
+        "bootstrap"
+      ],
+      "properties": {
+        "bootstrap": {
+          "type": "string",
+          "description": "运行时标识（即制品名）。历史字段：bootstrap.sh 安装器已退役，但应用解析依赖此字段，协议只加不删故保留。空串无效。"
+        },
+        "latest": {
+          "type": "string",
+          "description": "推荐安装版本（纯版本号，指向 manifest 中该运行时的一个已发布版本）。应用在用户未指定版本时优先采用；人工维护。"
+        },
+        "package_repos": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "推荐源的有序列表（元素为 repositories[].id，按序尝试：适配包之家在前、官方/镜像在后）。服务端保证引用完整性（INV-1）；空数组 = 该语言暂无推荐源。"
+        }
+      }
+    }
+  }
+}

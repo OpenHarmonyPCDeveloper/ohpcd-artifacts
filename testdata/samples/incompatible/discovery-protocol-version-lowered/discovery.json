@@ -1,0 +1,210 @@
+{
+  "artifact_repo": {
+    "bootstrap": "https://artifacts-cn-beijing.volces.com/repository/ophcd.pkg/bootstrap.sh",
+    "catalog_api": "https://portal.example/api/runtimes/catalog",
+    "categories": [
+      "runtime",
+      "tool",
+      "image"
+    ],
+    "manifest": "https://raw.atomgit.com/OpenHarmonyPCDeveloper/distro/blobs/54cd241c0d9457496af088cbb0d180d1704ee3b2/manifest.json",
+    "manifest_schema": 1
+  },
+  "catalog_fingerprints": {
+    "conan-packages.json.gz": {
+      "blob_sha": "365a39e0ec053d4527833cf3f644c02b9bbdd635",
+      "bytes": 487
+    },
+    "manifest.json": {
+      "blob_sha": "54cd241c0d9457496af088cbb0d180d1704ee3b2",
+      "bytes": 30429
+    },
+    "npm-packages.json.gz": {
+      "blob_sha": "9854dda5aa159b5a6308d344b5d58c4a4a91dbf2",
+      "bytes": 718
+    },
+    "ohpcd-brew-formula.jws.json": {
+      "blob_sha": "64f016d2fe3155a0f0ddf7a197a5b055b44ff3e3",
+      "bytes": 2679
+    },
+    "python-packages.json.gz": {
+      "blob_sha": "9cd07f3d2eb62c7f2d4d11739add2d13a80336f9",
+      "bytes": 308
+    },
+    "python-status.json.gz": {
+      "blob_sha": "41a78310e842f8368917333f0a64409ca2457da1",
+      "bytes": 1422
+    }
+  },
+  "catalog_repo": "OpenHarmonyPCDeveloper/distro",
+  "catalogs": {
+    "conan_packages": "catalog/conan-packages.json",
+    "manifest": "catalog/manifest.json",
+    "npm_packages": "catalog/npm-packages.json",
+    "python_packages": "catalog/python-packages.json",
+    "python_status": "catalog/python-status.json"
+  },
+  "docs": "https://atomgit.com/OpenHarmonyPCDeveloper/distro/blob/main/docs/DISCOVERY.md",
+  "platform_apis": {
+    "base": "https://portal.example/api",
+    "npm_packages": "/npm/packages",
+    "python_packages": "/python/packages",
+    "python_support": "/python/support"
+  },
+  "protocol_version": 1,
+  "repositories": [
+    {
+      "id": "pip-ohpcd",
+      "index": "https://pypi.cnb.cool/OpenHarmonyPCDeveloper/distro/pypi/-/packages/simple",
+      "kind": "pip",
+      "languages": [
+        "python"
+      ],
+      "recommended": true,
+      "role": "adapted",
+      "trusted_host": "pypi.cnb.cool"
+    },
+    {
+      "id": "pip-official",
+      "index": "https://pypi.org/simple",
+      "kind": "pip",
+      "languages": [
+        "python"
+      ],
+      "role": "general"
+    },
+    {
+      "id": "pip-tsinghua",
+      "index": "https://pypi.tuna.tsinghua.edu.cn/simple/",
+      "kind": "pip",
+      "languages": [
+        "python"
+      ],
+      "role": "mirror"
+    },
+    {
+      "id": "pip-aliyun",
+      "index": "https://mirrors.aliyun.com/pypi/simple",
+      "kind": "pip",
+      "languages": [
+        "python"
+      ],
+      "role": "mirror"
+    },
+    {
+      "id": "npm-ohpcd",
+      "kind": "npm",
+      "languages": [
+        "javascript",
+        "typescript"
+      ],
+      "recommended": true,
+      "registry": "https://registry.npmjs.org",
+      "role": "adapted",
+      "scope": "@ohos-ports"
+    },
+    {
+      "id": "npm-huawei",
+      "kind": "npm",
+      "languages": [
+        "javascript",
+        "typescript"
+      ],
+      "registry": "https://mirrors.huaweicloud.com/repository/npm/",
+      "role": "mirror"
+    },
+    {
+      "id": "npm-tencent",
+      "kind": "npm",
+      "languages": [
+        "javascript",
+        "typescript"
+      ],
+      "registry": "https://mirrors.cloud.tencent.com/npm/",
+      "role": "mirror"
+    },
+    {
+      "id": "conan-ohpcd",
+      "kind": "conan",
+      "languages": [
+        "c",
+        "cpp"
+      ],
+      "recommended": true,
+      "remote": "https://conan.cnb.cool/OpenHarmonyPCDeveloper/distro/Conan/-/packages",
+      "role": "adapted",
+      "search_api": "https://conan.cnb.cool/OpenHarmonyPCDeveloper/distro/Conan/-/packages/v2/conans/search"
+    },
+    {
+      "id": "maven-ohpcd",
+      "kind": "maven",
+      "languages": [
+        "java"
+      ],
+      "recommended": true,
+      "registry": "https://maven.cnb.cool/openharmonypcdeveloper/maven",
+      "role": "adapted"
+    },
+    {
+      "core_packages_api": "https://portal.example/api/formula.jws.json",
+      "core_packages_url": "https://portal.example/packages/",
+      "id": "brew-harmony",
+      "install_command": "/bin/zsh -c \"$(curl -fsSL https://harmonybrew.atomgit.com/install.sh)\"",
+      "kind": "brew",
+      "languages": [],
+      "recommended": true,
+      "role": "adapted",
+      "site": "https://harmonybrew.atomgit.com",
+      "tap_catalog": "https://portal.example/api/brew/catalog",
+      "tap_name": "harmony/ohos",
+      "tap_packages_api": "https://portal.example/api/ohpcd-brew/formula.jws.json",
+      "tap_packages_url": "https://portal.example/ohpcd-brew/packages/",
+      "tap_repo": "https://gitcode.com/OpenHarmonyPCDeveloper/distro/ohpcd-brew.git"
+    }
+  ],
+  "runtimes": {
+    "BiShengJDK": {
+      "bootstrap": "BiShengJDK",
+      "latest": "17.0.13",
+      "package_repos": [
+        "maven-ohpcd"
+      ]
+    },
+    "go": {
+      "bootstrap": "go",
+      "latest": "1.24.5",
+      "package_repos": []
+    },
+    "node": {
+      "bootstrap": "node",
+      "latest": "24.19.0",
+      "package_repos": [
+        "npm-ohpcd",
+        "npm-huawei",
+        "npm-tencent"
+      ]
+    },
+    "python": {
+      "bootstrap": "python",
+      "latest": "3.12.15",
+      "package_repos": [
+        "pip-ohpcd",
+        "pip-official"
+      ]
+    },
+    "rust": {
+      "bootstrap": "rust",
+      "latest": "1.95.0",
+      "package_repos": []
+    }
+  },
+  "software_source": {
+    "base_url": "https://atomgit.com/{repo}/blobs/{sha}/{path}",
+    "branch": "main",
+    "repo": "OpenHarmonyPCDeveloper/distro/ohpcd-software",
+    "root": "apps/"
+  },
+  "ttl_seconds": 3600,
+  "updated_at": "2026-12-20T09:00:07Z"
+}
+

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OHPCD catalog files",
+  "description": "catalog/*.json 清单文件结构（index 与 detail 通用壳；P3 gen_catalogs 产出，CDN 分发，机器生成不进 git）",
+  "type": "object",
+  "required": ["schema_version", "generated_at", "kind", "packages"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "generated_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "kind": { "enum": ["status", "packages", "compatible"], "description": "status=适配状态清单（index 用）；packages=在仓详情；compatible=无需适配清单" },
+    "ecosystem": { "type": "string", "description": "语言标识（python/node/java/c-cpp/brew…）" },
+    "rows_total": { "type": "integer", "description": "全量行数（分页时>packages 长度）" },
+    "packages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "status": { "enum": ["adapted", "pure_python", "in_progress"], "description": "kind=status 时必有（状态物化，导出时算一次）" },
+          "category": { "type": "string", "description": "八分类：ai-ml/data-science/database/dev-test/office/other/system-cloud/web-network" },
+          "version": { "type": "string", "description": "npm/conan/python-packages 条目必有；npm 的 version 可为 registry dist-tag（如 'latest'，约 1.7 万条）——客户端白名单按非空字符串接受，勿按 semver 硬校验（2026-11-17 契约定死）" },
+          "type": { "enum": ["adapted", "compatible"], "description": "npm 清单两类" },
+          "success_date": { "type": "string" },
+          "extra": { "type": "object", "description": "detail 扩展字段（按生态自定义）" }
+        }
+      }
+    },
+    "note": { "type": "string" }
+  }
+}

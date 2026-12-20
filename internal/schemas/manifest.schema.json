@@ -1,0 +1,441 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ophcd manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "updated",
+    "packages"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "updated": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "packages": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/package"
+      }
+    },
+    "placeholders": {
+      "type": "object",
+      "description": "closed placeholder vocabulary used in step params/prefix",
+      "properties": {
+        "home": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "kernel": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "major_minor": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "package": {
+      "type": "object",
+      "required": [
+        "category",
+        "summary",
+        "versions"
+      ],
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": [
+            "runtime",
+            "tool",
+            "image"
+          ],
+          "description": "runtime=语言运行时 tool=通用工具 image=HUE 镜像"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "homepage": {
+          "type": "string"
+        },
+        "license": {
+          "type": "string"
+        },
+        "maintainer": {
+          "type": "string"
+        },
+        "versions": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/version"
+          }
+        }
+      }
+    },
+    "version": {
+      "type": "object",
+      "required": [
+        "sha256",
+        "size",
+        "url",
+        "install"
+      ],
+      "properties": {
+        "os": {
+          "type": "string",
+          "enum": [
+            "ohos"
+          ]
+        },
+        "arch": {
+          "type": "string",
+          "enum": [
+            "aarch64",
+            "x86_64"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^pkg/(all|kernel-\\d+\\.\\d+\\.\\d+)/((tools|images)/)?[a-zA-Z0-9][a-zA-Z0-9._-]*/[^/]+/[^/]+$",
+          "description": "历史字段：仓库内相对路径（信息性保留；下载一律用 url）"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_os_api": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "provides": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requires": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "install": {
+          "type": "object",
+          "required": [
+            "prefix",
+            "steps"
+          ],
+          "properties": {
+            "prefix": {
+              "type": "string",
+              "description": "install root; placeholders {home}/{name}/{version} allowed"
+            },
+            "steps": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "title",
+                  "action",
+                  "weight"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "display-only label for GUI progress UIs; never executed"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "download",
+                      "verify_sha256",
+                      "normalize",
+                      "extract",
+                      "chmod_bin",
+                      "symlink",
+                      "link_bin",
+                      "ensurepip",
+                      "shell_rc",
+                      "exec_check",
+                      "file_check",
+                      "file_check",
+                      "provision",
+                      "remove_dir",
+                      "shim",
+                      "shebang_fix",
+                      "resign"
+                    ]
+                  },
+                  "weight": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "progress weight"
+                  },
+                  "optional": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "failure of this step is a warning, not an abort"
+                  },
+                  "params": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "action-specific parameters; paths use the closed placeholder vocabulary"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "source_trace": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "commit_or_tag": {
+              "type": "string"
+            },
+            "patch_url": {
+              "type": "string"
+            },
+            "patch_commit": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": true
+        },
+        "build_trace": {
+          "type": "object",
+          "properties": {
+            "compiler": {
+              "type": "string"
+            },
+            "build_system": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "built_at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "additionalProperties": true
+        },
+        "changelog": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "version",
+              "date",
+              "note"
+            ],
+            "properties": {
+              "version": {
+                "type": "string"
+              },
+              "date": {
+                "type": "string",
+                "format": "date"
+              },
+              "note": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "kernel": {
+          "type": "string",
+          "description": "制品构建并验证的系统版本：HongMeng Kernel 完整版本（如 '1.13.0'）或 'all'（全兼容）",
+          "pattern": "^(\\d+\\.\\d+\\.\\d+|all)$",
+          "examples": [
+            "1.13.0",
+            "1.12.0",
+            "all"
+          ]
+        },
+        "activate": {
+          "type": "object",
+          "required": [
+            "steps"
+          ],
+          "description": "switch-active-version recipe (relink current + heal links)",
+          "properties": {
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "action"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "display-only label for GUI progress UIs; never executed"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "download",
+                      "verify_sha256",
+                      "normalize",
+                      "extract",
+                      "chmod_bin",
+                      "symlink",
+                      "link_bin",
+                      "ensurepip",
+                      "shell_rc",
+                      "exec_check",
+                      "file_check",
+                      "file_check",
+                      "provision",
+                      "remove_dir",
+                      "shim",
+                      "shebang_fix",
+                      "resign"
+                    ]
+                  },
+                  "weight": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "progress weight"
+                  },
+                  "optional": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "failure of this step is a warning, not an abort"
+                  },
+                  "params": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "action-specific parameters; paths use the closed placeholder vocabulary"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "uninstall": {
+          "type": "object",
+          "required": [
+            "steps"
+          ],
+          "properties": {
+            "on_last_removed": {
+              "type": "string",
+              "enum": [
+                "clear_current_and_block"
+              ],
+              "description": "after the last version is removed: clear current symlink + delete marker block"
+            },
+            "auto_activate": {
+              "type": "string",
+              "enum": [
+                "highest_remaining",
+                "none"
+              ],
+              "description": "which remaining version to activate automatically"
+            },
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "action"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "display-only label for GUI progress UIs; never executed"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "download",
+                      "verify_sha256",
+                      "normalize",
+                      "extract",
+                      "chmod_bin",
+                      "symlink",
+                      "link_bin",
+                      "ensurepip",
+                      "shell_rc",
+                      "exec_check",
+                      "file_check",
+                      "file_check",
+                      "provision",
+                      "remove_dir",
+                      "shim",
+                      "shebang_fix",
+                      "resign"
+                    ]
+                  },
+                  "weight": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "progress weight"
+                  },
+                  "optional": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "failure of this step is a warning, not an abort"
+                  },
+                  "params": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "action-specific parameters; paths use the closed placeholder vocabulary"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https://.+$",
+          "description": "条目下载地址（绝对 URL，必填）。外部托管=AtomGit Release 等直连；存量=配方显式 volces 绝对 URL（与外部条目同构，base+path 拼接逻辑已下线）；迁移一个包=配方 url 换地址"
+        }
+      }
+    }
+  }
+}

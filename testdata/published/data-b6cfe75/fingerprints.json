@@ -1,0 +1,30 @@
+{
+  "files": {
+    "conan-packages.json.gz": {
+      "blob_sha": "906e59cf4828664e26590adc05f4ffd0b8aeef4b",
+      "bytes": 81801
+    },
+    "manifest.json": {
+      "blob_sha": "24cb868574777f49f308af9177524057fc53ad06",
+      "bytes": 549952
+    },
+    "npm-packages.json.gz": {
+      "blob_sha": "051b410fdcea4827bfcf15e4119949285e40d372",
+      "bytes": 822158
+    },
+    "ohpcd-brew-formula.jws.json": {
+      "blob_sha": "5ca04bbae33f202ebda6880b8bb7453c8ad643d3",
+      "bytes": 65273
+    },
+    "python-packages.json.gz": {
+      "blob_sha": "f12965f31b935c8bfc05f81f6ba74beef0f771d9",
+      "bytes": 79358
+    },
+    "python-status.json.gz": {
+      "blob_sha": "eae581815210999a1d045e61fc98b43d90edfda2",
+      "bytes": 522842
+    }
+  },
+  "generated_at": "2026-12-20T09:00:07Z",
+  "repo": "OpenHarmonyPCDeveloper/distro"
+}
