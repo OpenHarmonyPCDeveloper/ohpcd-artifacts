@@ -1,0 +1,209 @@
+package jobs
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/jsonorder"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/store"
+)
+
+// brew 这件事：更新 brew 配方仓库的检出，运行仓库里的脚本生成配方清单，再把官方配方清单的条数写进去。
+// 不写数据库表。做法、失败时的处理都与平台后端现在的 collector/brew_sync.py 相同。
+
+// BrewReport 是 brew 这件事的结果，键与平台后端现在的结果相同。
+type BrewReport struct {
+	Git       string `json:"git"`                  // 配方仓库的检出怎样了
+	Manifest  string `json:"manifest"`             // 生成脚本的结果
+	Errors    int    `json:"errors"`               // 生成脚本在标准错误里输出了几行
+	CoreCount string `json:"core_count,omitempty"` // 官方配方清单的条数写进去没有
+}
+
+// BrewOptions 是 brew 这件事用的几个外部动作，测试时换成不访问本机与网络的实现。
+type BrewOptions struct {
+	Run      commandRunner                                           // 运行命令行；省略时真的运行
+	FetchJWS func(url string, timeout time.Duration) ([]byte, error) // 取官方配方清单；省略时真的访问网络
+}
+
+// RunBrew 做一次 brew 这件事。
+func RunBrew(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts BrewOptions, log *slog.Logger) (BrewReport, error) {
+	var report BrewReport
+	err := WithRun(ctx, p, "brew", log, func(ctx context.Context, st *store.Store) (Outcome, error) {
+		var err error
+		report, err = brew(cfg, opts, log)
+		return Outcome{Result: report}, err
+	})
+	return report, err
+}
+
+func brew(cfg config.Config, opts BrewOptions, log *slog.Logger) (BrewReport, error) {
+	run, fetch := opts.Run, opts.FetchJWS
+	if run == nil {
+		run = defaultRunner
+	}
+	if fetch == nil {
+		fetch = fetchJWS
+	}
+	b := cfg.Brew
+	report := BrewReport{}
+
+	// 1. 更新配方仓库的检出：第一次是克隆，之后是取回并硬重置到远端跟踪分支。
+	git, err := updateBrewRepo(run, b)
+	if err != nil {
+		// 网络抖动不致命：已有上一次的清单就沿用。
+		log.Warn("brew 配方仓库更新失败，沿用旧的清单", "err", err)
+		report.Git = "failed: " + err.Error()
+		if pathExists(b.OutPath) {
+			report.Manifest = "kept-old"
+			return report, nil
+		}
+		return report, err
+	}
+	report.Git = git
+
+	// 2. 运行生成脚本。退出码 0 或 2 都算成功；到时间没有结束算这件事失败。
+	gen := run([]string{b.Python, filepath.Join(b.RepoDir, b.GenScript), "--out", b.OutPath}, 120*time.Second)
+	out, errText := strings.TrimSpace(gen.Stdout), strings.TrimSpace(gen.Stderr)
+	if gen.TimedOut {
+		return report, errCommandTimeout
+	}
+	report.Manifest = out
+	if report.Manifest == "" {
+		report.Manifest = errText
+	}
+	if report.Manifest == "" {
+		report.Manifest = fmt.Sprintf("exit=%d", gen.ExitCode)
+	}
+	if gen.ExitCode != 0 && gen.ExitCode != 2 {
+		// 生成脚本缺席或失败：有上一次的清单就沿用。
+		if pathExists(b.OutPath) {
+			report.Manifest = fmt.Sprintf("kept-old (gen failed: %s)", snippet(errText, 120))
+			log.Warn("生成配方清单失败，沿用旧的清单", "err", snippet(errText, 300))
+			return report, nil
+		}
+		return report, fmt.Errorf("生成配方清单失败: %s", snippet(errText, 300))
+	}
+	report.Errors = 0
+	if errText != "" {
+		report.Errors = strings.Count(errText, "\n") + 1
+	}
+
+	// 3. 把官方配方清单的条数写进去；取不到时保留文件里原来的值。
+	if pathExists(b.OutPath) {
+		report.CoreCount = injectCoreCount(fetch, b, log)
+	}
+	log.Info("brew 配方同步完成", "git", report.Git, "manifest", report.Manifest, "core", report.CoreCount)
+	return report, nil
+}
+
+// updateBrewRepo 镜像式更新配方仓库：对强推、改写历史都不敏感。返回状态描述。
+func updateBrewRepo(run commandRunner, b config.Brew) (string, error) {
+	if !pathExists(filepath.Join(b.RepoDir, ".git")) {
+		res := run([]string{"git", "clone", "--quiet", b.RepoURL, b.RepoDir}, 300*time.Second)
+		if res.ExitCode != 0 {
+			return "", fmt.Errorf("clone 失败: %s", snippet(res.Stderr, 300))
+		}
+		return "cloned", nil
+	}
+	head := func() string {
+		return strings.TrimSpace(run([]string{"git", "-C", b.RepoDir, "rev-parse", "--short", "HEAD"}, 120*time.Second).Stdout)
+	}
+	before := head()
+	res := run([]string{"git", "-C", b.RepoDir, "fetch", "--quiet", "origin"}, 120*time.Second)
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("fetch 失败: %s", snippet(res.Stderr, 300))
+	}
+	run([]string{"git", "-C", b.RepoDir, "reset", "--quiet", "--hard", "@{upstream}"}, 120*time.Second)
+	after := head()
+	if before == after {
+		return "up-to-date", nil
+	}
+	return fmt.Sprintf("updated %s -> %s", before, after), nil
+}
+
+func pathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// fetchJWS 取官方配方清单（约 12 MB）。只返回成功时的内容。
+func fetchJWS(url string, timeout time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "ohpcd-brew-sync")
+	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 512<<20))
+}
+
+// countCoreFormulas 数官方配方清单里有多少个配方。清单是 {payload: "<JSON 字符串>", signatures: […]}，
+// payload 是明文的 JSON 数组。
+func countCoreFormulas(raw []byte) (int, error) {
+	var jws struct {
+		Payload string `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &jws); err != nil {
+		return 0, err
+	}
+	var formulas []json.RawMessage
+	if err := json.Unmarshal([]byte(jws.Payload), &formulas); err != nil {
+		return 0, err
+	}
+	return len(formulas), nil
+}
+
+// injectCoreCount 把 core_formula_count 写进配方清单，返回状态描述。
+// 写回时键的顺序与写法保持原样，新键加在末尾。取不到官方清单时保留原来的值。
+func injectCoreCount(fetch func(string, time.Duration) ([]byte, error), b config.Brew, log *slog.Logger) string {
+	raw, fetchErr := fetch(b.CoreJWSURL, time.Duration(b.TimeoutSecs)*time.Second)
+	count := 0
+	if fetchErr == nil {
+		count, fetchErr = countCoreFormulas(raw)
+	}
+	if fetchErr != nil {
+		log.Warn("官方配方清单取不到或读不了，保留原来的条数", "err", fetchErr)
+	}
+	data, err := os.ReadFile(b.OutPath)
+	if err != nil {
+		return fmt.Sprintf("manifest-read-failed: %v", err)
+	}
+	obj, err := jsonorder.Parse(data)
+	if err != nil {
+		return fmt.Sprintf("manifest-read-failed: %v", err)
+	}
+	if fetchErr != nil {
+		if old, ok := obj.Get("core_formula_count"); ok && old != nil {
+			return fmt.Sprintf("kept-old (%v)", old)
+		}
+		return "skipped (no old value)"
+	}
+	obj.Set("core_formula_count", count)
+	tmp := strings.TrimSuffix(b.OutPath, filepath.Ext(b.OutPath)) + ".tmp"
+	if err := os.WriteFile(tmp, jsonorder.EncodeIndent(obj), 0o644); err != nil {
+		return fmt.Sprintf("manifest-write-failed: %v", err)
+	}
+	if err := os.Rename(tmp, b.OutPath); err != nil {
+		os.Remove(tmp)
+		return fmt.Sprintf("manifest-write-failed: %v", err)
+	}
+	return fmt.Sprintf("updated %d", count)
+}

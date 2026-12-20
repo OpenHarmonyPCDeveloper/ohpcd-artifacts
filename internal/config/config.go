@@ -16,6 +16,8 @@ type Config struct {
 	Registry Registry `yaml:"registry"`
 	Files    Files    `yaml:"files"`
 	Support  Support  `yaml:"support"`
+	Conan    Conan    `yaml:"conan"`
+	Brew     Brew     `yaml:"brew"`
 }
 
 // Registry 是制品仓接口的设置，默认值与平台后端现在的相同。
@@ -50,6 +52,23 @@ type Support struct {
 	TimeoutSeconds   int    `yaml:"timeout_seconds"`    // 单个请求的超时
 }
 
+// Conan 是 Conan 采集的设置：在本机调用 conan 命令行。
+type Conan struct {
+	Binary string `yaml:"binary"` // conan 可执行文件
+	Remote string `yaml:"remote"` // conan 里配置好的 remote 的名字
+}
+
+// Brew 是 brew 配方同步的设置：检出配方仓库、运行里面的生成脚本、取官方配方清单的条数。
+type Brew struct {
+	RepoURL     string `yaml:"repo_url"`     // 配方仓库
+	RepoDir     string `yaml:"repo_dir"`     // 检出到本机的目录
+	OutPath     string `yaml:"out_path"`     // 生成出来的配方清单
+	GenScript   string `yaml:"gen_script"`   // 仓库里生成清单的脚本
+	Python      string `yaml:"python"`       // 运行脚本的 Python
+	CoreJWSURL  string `yaml:"core_jws_url"` // 官方配方清单
+	TimeoutSecs int    `yaml:"timeout_secs"` // 取官方清单的超时
+}
+
 // Default 是各项的默认值。
 func Default() Config {
 	return Config{
@@ -78,6 +97,16 @@ func Default() Config {
 			GhRawBase:        "https://raw.githubusercontent.com/ohos-ports/ohos-compatible-packages/main/data",
 			NpmDownloadsBase: "https://api.npmjs.org/downloads/point/last-month",
 			TimeoutSeconds:   30,
+		},
+		Conan: Conan{Binary: "conan", Remote: "ohpcd"},
+		Brew: Brew{
+			RepoURL:     "https://gitcode.com/OpenHarmonyPCDeveloper/ohpcd-brew.git",
+			RepoDir:     "/opt/ohpcd-brew",
+			OutPath:     "/opt/ohpcd-data/brew-manifest.json",
+			GenScript:   "tools/gen_manifest.py",
+			Python:      "python3",
+			CoreJWSURL:  "https://harmonybrew.atomgit.com/api/formula.jws.json",
+			TimeoutSecs: 120,
 		},
 	}
 }
@@ -118,6 +147,24 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.Support.TimeoutSeconds <= 0 {
 		cfg.Support.TimeoutSeconds = Default().Support.TimeoutSeconds
+	}
+	if cfg.Conan.Binary == "" {
+		cfg.Conan.Binary = Default().Conan.Binary
+	}
+	if cfg.Conan.Remote == "" {
+		cfg.Conan.Remote = Default().Conan.Remote
+	}
+	if cfg.Brew.RepoURL == "" || cfg.Brew.RepoDir == "" || cfg.Brew.OutPath == "" || cfg.Brew.GenScript == "" {
+		cfg.Brew = Default().Brew
+	}
+	if cfg.Brew.Python == "" {
+		cfg.Brew.Python = Default().Brew.Python
+	}
+	if cfg.Brew.CoreJWSURL == "" {
+		cfg.Brew.CoreJWSURL = Default().Brew.CoreJWSURL
+	}
+	if cfg.Brew.TimeoutSecs <= 0 {
+		cfg.Brew.TimeoutSecs = Default().Brew.TimeoutSecs
 	}
 	return cfg, nil
 }

@@ -4,6 +4,10 @@
 //	    同步制品仓的各个仓库，并取 pypi 包的文件列表页。只写组件自己的库。
 //	ohpcd-artifacts support [--only python|npm]
 //	    上游适配清单、npm 清单、每日快照与热门制品统计。只写组件自己的库。
+//	ohpcd-artifacts conan
+//	    在本机用 conan 命令行列出 Conan 制品仓里的包。只写组件自己的库。
+//	ohpcd-artifacts brew
+//	    更新 brew 配方仓库，生成配方清单，写入官方配方清单的条数。
 //
 // 每个子命令都接受：
 //
@@ -98,6 +102,22 @@ func main() {
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "support 出错:", err)
+		}
+		os.Exit(jobs.ExitCode(err))
+	case "conan":
+		started := time.Now()
+		report, err := jobs.RunConan(ctx, cfg, sec, paths, jobs.ConanOptions{}, log)
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "conan 出错:", err)
+		}
+		os.Exit(jobs.ExitCode(err))
+	case "brew":
+		started := time.Now()
+		report, err := jobs.RunBrew(ctx, cfg, sec, paths, jobs.BrewOptions{}, log)
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "brew 出错:", err)
 		}
 		os.Exit(jobs.ExitCode(err))
 	default:
