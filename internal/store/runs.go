@@ -1,0 +1,175 @@
+package store
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+// 运行的结果。
+const (
+	StatusRunning = "running" // 还没有结束
+	StatusOK      = "ok"      // 成功结束
+	StatusFailed  = "failed"  // 出错结束
+)
+
+// 导出那件事另外记一个结论：这一批数据有没有变。
+const (
+	OutcomeUnchanged = "unchanged"
+	OutcomeChanged   = "changed"
+)
+
+// Run 是一次运行在库里的记录。
+type Run struct {
+	ID        string    `json:"run_id"`
+	Job       string    `json:"job"`
+	StartedAt time.Time `json:"-"`
+	Status    string    `json:"status"`
+}
+
+// NewRunID 生成运行编号：20261221T013705Z-<事>-<4 位十六进制>。
+func NewRunID(job string, now time.Time) string {
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s-%s-%s", now.UTC().Format("20060102T150405Z"), job, hex.EncodeToString(b[:]))
+}
+
+// StartRun 记下一次运行的开始。inputs 是各项输入的指纹（名字到十六进制摘要）。
+func (s *Store) StartRun(job string, inputs map[string]string) (*Run, error) {
+	now := time.Now().UTC()
+	r := &Run{ID: NewRunID(job, now), Job: job, StartedAt: now, Status: StatusRunning}
+	in, err := json.Marshal(orEmpty(inputs))
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.db.Exec(`INSERT INTO runs (run_id, job, started_at, status, inputs) VALUES (?, ?, ?, ?, ?)`,
+		r.ID, job, UTC(now), StatusRunning, string(in))
+	if err != nil {
+		return nil, fmt.Errorf("记运行开始: %w", err)
+	}
+	return r, nil
+}
+
+// Finish 记一次运行的结束。outputs 是各项输出的指纹；result 是这次运行的结果（会写成 JSON），
+// details 是细节（也写成 JSON）；errMsg 不为空表示这次运行失败。
+func (s *Store) Finish(r *Run, outputs map[string]string, result, details any, errMsg string) error {
+	status := StatusOK
+	if errMsg != "" {
+		status = StatusFailed
+	}
+	return s.finish(r, status, "", outputs, result, details, errMsg)
+}
+
+// FinishExport 记导出那一次运行的结束，多记一个结论（数据没有变，或有变化）。
+func (s *Store) FinishExport(r *Run, outcome string, outputs map[string]string, result, details any, errMsg string) error {
+	status := StatusOK
+	if errMsg != "" {
+		status = StatusFailed
+	}
+	return s.finish(r, status, outcome, outputs, result, details, errMsg)
+}
+
+func (s *Store) finish(r *Run, status, outcome string, outputs map[string]string, result, details any, errMsg string) error {
+	out, err := json.Marshal(orEmpty(outputs))
+	if err != nil {
+		return err
+	}
+	res, det, err := marshalPair(result, details)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE runs SET ended_at = ?, status = ?, outcome = ?, outputs = ?, result = ?, details = ?, error = ?
+	                    WHERE run_id = ?`,
+		UTC(time.Now()), status, outcome, string(out), res, det, errMsg, r.ID)
+	if err != nil {
+		return fmt.Errorf("记运行结束: %w", err)
+	}
+	r.Status = status
+	return nil
+}
+
+// marshalPair 把结果与细节写成 JSON 文本；空值写成 SQL 的空值。
+func marshalPair(result, details any) (res, det any, err error) {
+	if result != nil {
+		b, err := json.Marshal(result)
+		if err != nil {
+			return nil, nil, err
+		}
+		res = string(b)
+	}
+	if details != nil {
+		b, err := json.Marshal(details)
+		if err != nil {
+			return nil, nil, err
+		}
+		det = string(b)
+	}
+	return res, det, nil
+}
+
+func orEmpty(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+// RunRecord 是库里一次运行的完整记录。
+type RunRecord struct {
+	Run
+	EndedAt string            `json:"ended_at,omitempty"`
+	Outcome string            `json:"outcome,omitempty"`
+	Inputs  map[string]string `json:"inputs"`
+	Outputs map[string]string `json:"outputs"`
+	Result  json.RawMessage   `json:"result,omitempty"`
+	Details json.RawMessage   `json:"details,omitempty"`
+	Error   string            `json:"error,omitempty"`
+}
+
+// GetRun 按编号取一次运行的记录。
+func (s *Store) GetRun(id string) (*RunRecord, error) {
+	row := s.db.QueryRow(`SELECT run_id, job, started_at, ended_at, status, outcome, inputs, outputs, result, details, error
+	                      FROM runs WHERE run_id = ?`, id)
+	var rec RunRecord
+	var inputs, outputs, started string
+	var ended, result, details, errText sql.NullString
+	if err := row.Scan(&rec.ID, &rec.Job, &started, &ended, &rec.Status, &rec.Outcome,
+		&inputs, &outputs, &result, &details, &errText); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	rec.StartedAt, _ = ParseUTC(started)
+	rec.EndedAt = ended.String
+	if err := json.Unmarshal([]byte(inputs), &rec.Inputs); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(outputs), &rec.Outputs); err != nil {
+		return nil, err
+	}
+	if result.Valid && result.String != "" {
+		rec.Result = json.RawMessage(result.String)
+	}
+	if details.Valid && details.String != "" {
+		rec.Details = json.RawMessage(details.String)
+	}
+	rec.Error = errText.String
+	return &rec, nil
+}
+
+// LastRun 取某一件事最近的一次运行；没有运行过时返回 ErrNotFound。
+func (s *Store) LastRun(job string) (*RunRecord, error) {
+	row := s.db.QueryRow(`SELECT run_id FROM runs WHERE job = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`, job)
+	var id string
+	if err := row.Scan(&id); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return s.GetRun(id)
+}

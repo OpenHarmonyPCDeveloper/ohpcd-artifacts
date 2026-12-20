@@ -1,0 +1,121 @@
+// Command ohpcd-artifacts 是制品采集组件：采集语言运行时制品与三方库的数据，生成发布集。
+//
+//	ohpcd-artifacts registry [--only pypi,conan] [--skip-files] [--refetch-files]
+//	    同步制品仓的各个仓库，并取 pypi 包的文件列表页。只写组件自己的库。
+//
+// 每个子命令都接受：
+//
+//	--config   设置文件（默认 /etc/ohpcd-artifacts/config.yaml）
+//	--data-dir 数据目录（默认 /var/lib/ohpcd-artifacts）
+//	--run-dir  运行时文件的目录（默认 /run/ohpcd-artifacts）
+//
+// 凭据只从环境变量读，见 internal/config 的 Secrets。
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/jobs"
+)
+
+func main() {
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(log)
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	job := os.Args[1]
+	fs := flag.NewFlagSet(job, flag.ContinueOnError)
+	configPath := fs.String("config", "/etc/ohpcd-artifacts/config.yaml", "设置文件")
+	dataDir := fs.String("data-dir", "/var/lib/ohpcd-artifacts", "数据目录")
+	runDir := fs.String("run-dir", "/run/ohpcd-artifacts", "运行时文件的目录（状态文件、控制套接字）")
+	var only string
+	var skipFiles, refetchFiles bool
+	switch job {
+	case "registry":
+		fs.StringVar(&only, "only", "", "只同步这些仓库名，逗号分隔")
+		fs.BoolVar(&skipFiles, "skip-files", false, "不取文件列表页")
+		fs.BoolVar(&refetchFiles, "refetch-files", false, "标签没有变的包也重新取文件列表页")
+	case "support", "conan", "brew", "export", "serve", "compare", "help", "-h", "--help":
+	default:
+		fmt.Fprintf(os.Stderr, "不认识的子命令：%s\n\n", job)
+		usage()
+		os.Exit(2)
+	}
+	if err := fs.Parse(os.Args[2:]); err != nil {
+		os.Exit(2)
+	}
+	if job == "help" || job == "-h" || job == "--help" {
+		usage()
+		return
+	}
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读设置文件出错:", err)
+		os.Exit(1)
+	}
+	paths := jobs.Paths{DataDir: *dataDir, RunDir: *runDir}
+	sec := config.SecretsFromEnv()
+	ctx := context.Background()
+
+	switch job {
+	case "registry":
+		opts := jobs.RegistryOptions{SkipFiles: skipFiles, RefetchFiles: refetchFiles}
+		for _, s := range strings.Split(only, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				opts.Only = append(opts.Only, s)
+			}
+		}
+		started := time.Now()
+		report, details, err := jobs.RunRegistry(ctx, cfg, sec, paths, opts, log)
+		printJSON(map[string]any{"result": report, "details": details, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "registry 出错:", err)
+		}
+		os.Exit(jobs.ExitCode(err))
+	default:
+		fmt.Fprintf(os.Stderr, "%s 这件事还没有做\n", job)
+		os.Exit(2)
+	}
+}
+
+func printJSON(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	fmt.Println(string(b))
+}
+
+func roundSeconds(d time.Duration) float64 { return float64(int(d.Seconds()*10)) / 10 }
+
+func usage() {
+	fmt.Fprint(os.Stderr, `用法：ohpcd-artifacts <子命令> [选项]
+
+子命令：
+  registry   同步制品仓的各个仓库，并取 pypi 包的文件列表页
+  support    支持列表、npm 清单、每日快照、热门制品
+  conan      Conan 采集
+  brew       brew 配方同步
+  export     生成发布集，有变化才推送，写指纹文件
+  serve      在本机套接字上接收平台的调用
+  compare    并行运行期间比对组件与旧采集写出的内容
+
+选项（每个子命令都接受）：
+  --config <文件>     设置文件（默认 /etc/ohpcd-artifacts/config.yaml）
+  --data-dir <目录>   数据目录（默认 /var/lib/ohpcd-artifacts）
+  --run-dir <目录>    运行时文件的目录（默认 /run/ohpcd-artifacts）
+
+退出码：0 成功；1 出错；2 用法不对；3 这件事已有运行在进行。
+`)
+}
