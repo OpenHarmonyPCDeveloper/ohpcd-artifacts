@@ -1,0 +1,523 @@
+package jobs
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/catalog"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/contract"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/jsonorder"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/store"
+)
+
+// export 这件事：从自己的库生成发布集。数据有变化的文件才换，有文件换了才推送 distro 仓库的 data 分支，
+// 指纹变了才重写指纹文件（《制品采集独立化 设计》第 5.2 节、第 7 节）。
+//
+// 上一批的文件从组件自己的检出里读（远端 data 分支上的内容），不从平台数据库读。
+
+// ExportOptions 是 export 这件事的选项。
+type ExportOptions struct {
+	NoPush    bool                                                     // 只生成、比较，不推送（切换的第 1 步在测试机上用）
+	RunPython func(args []string, timeout time.Duration) commandResult // 运行 distro 仓库里的脚本；省略时真的运行
+}
+
+// FileReport 是发布集里一个文件这一次的处理结果。
+type FileReport struct {
+	Rows    int    `json:"rows,omitempty"` // 清单的条数（配方清单与签名文件是配方的个数）
+	Bytes   int    `json:"bytes"`          // 发布着的字节数
+	BlobSHA string `json:"blob_sha"`       // 发布着的 git blob 编号
+	State   string `json:"state"`          // changed（这次换了）| added（上一批里没有）| unchanged（沿用上一批）| missing（没有生成出来）
+}
+
+// ExportReport 是 export 这件事的结果。
+type ExportReport struct {
+	Outcome      string                `json:"outcome"`          // unchanged（数据没有变）| changed（有变化）
+	Changed      []string              `json:"changed"`          // 这次换掉或新加的文件
+	Unchanged    []string              `json:"unchanged"`        // 沿用上一批的文件
+	Commit       string                `json:"commit,omitempty"` // 推送出去的那次提交
+	Pushed       bool                  `json:"pushed"`           // 有没有推送
+	Fingerprints string                `json:"fingerprints"`     // 指纹文件：written | unchanged | skipped（原因）
+	Manifest     string                `json:"manifest"`         // manifest.json 是怎样得到的
+	JWS          string                `json:"jws"`              // brew 签名文件是怎样得到的
+	Files        map[string]FileReport `json:"files"`            // 每个文件的处理结果
+}
+
+// exportFile 是这一次生成出来的一个文件。
+type exportFile struct {
+	name    string
+	content []byte
+	rows    int
+	how     string // manifest.json 与签名文件的来历
+}
+
+// publishedOrder 是发布集里文件的顺序，也是指纹文件里键的顺序（与现在相同）。新文件排在最后。
+func publishedOrder(includeWheels bool) []string {
+	order := []string{catalog.PythonStatus, catalog.PythonPackages, catalog.NpmPackages, catalog.ConanPackages, catalog.Manifest, catalog.BrewJWS}
+	if includeWheels {
+		order = append(order, catalog.PythonWheels)
+	}
+	return order
+}
+
+// RunExport 做一次 export 这件事。
+func RunExport(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts ExportOptions, log *slog.Logger) (ExportReport, error) {
+	var report ExportReport
+	err := WithRun(ctx, p, "export", log, func(ctx context.Context, st *store.Store) (Outcome, error) {
+		rep, inputs, outputs, err := export(ctx, cfg, sec, p, opts, st, log)
+		report = rep
+		return Outcome{Result: rep, Inputs: inputs, Outputs: outputs, Verdict: rep.Outcome}, err
+	})
+	if report.Files == nil {
+		report.Files = map[string]FileReport{}
+	}
+	return report, err
+}
+
+func export(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts ExportOptions, st *store.Store, log *slog.Logger) (report ExportReport, inputs, outputs map[string]string, err error) {
+	ex := cfg.Export
+	report = ExportReport{Changed: []string{}, Unchanged: []string{}, Files: map[string]FileReport{}}
+	inputs, outputs = map[string]string{}, map[string]string{}
+	order := publishedOrder(ex.IncludeWheels)
+
+	// 1. 组件自己的检出：第一次是克隆，之后取回并重置到远端的 data 分支。上一批的文件从这里读。
+	co := ex.CheckoutDir
+	if err := prepareCheckout(ex); err != nil {
+		return report, inputs, outputs, err
+	}
+	previous, err := readPublished(co, ex.Branch, order)
+	if err != nil {
+		return report, inputs, outputs, err
+	}
+
+	// 2. 生成这一批的文件。
+	built := map[string]exportFile{}
+	generatedAt := store.UTC(time.Now())
+	staging := filepath.Join(p.DataDir, "export-staging")
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		return report, inputs, outputs, err
+	}
+	type listSpec struct{ name, kind, eco, table string }
+	for _, spec := range []listSpec{
+		{catalog.PythonStatus, "status", "python", ""},
+		{catalog.PythonPackages, "packages", "python", "py_packages"},
+		{catalog.NpmPackages, "packages", "node", ""},
+		{catalog.ConanPackages, "status", "c-cpp", "reg_packages"},
+	} {
+		var packages any
+		var rows int
+		switch spec.name {
+		case catalog.PythonStatus:
+			e, err := catalog.BuildPythonStatus(ctx, st)
+			if err != nil {
+				return report, inputs, outputs, err
+			}
+			packages, rows = e, len(e)
+		case catalog.NpmPackages:
+			e, err := catalog.BuildNpm(ctx, st)
+			if err != nil {
+				return report, inputs, outputs, err
+			}
+			packages, rows = e, len(e)
+		default:
+			e, err := catalog.BuildNameVersions(ctx, st, spec.table)
+			if err != nil {
+				return report, inputs, outputs, err
+			}
+			packages, rows = e, len(e)
+		}
+		doc := catalog.Doc{SchemaVersion: 1, GeneratedAt: generatedAt, Kind: spec.kind, Ecosystem: spec.eco,
+			RowsTotal: rows, Packages: packages, Note: catalog.Note}
+		content, err := catalogEncode(doc)
+		if err != nil {
+			return report, inputs, outputs, err
+		}
+		built[spec.name] = exportFile{name: spec.name, content: content, rows: rows}
+	}
+	if ex.IncludeWheels {
+		doc, err := catalog.BuildWheels(ctx, st)
+		if err != nil {
+			return report, inputs, outputs, err
+		}
+		doc.GeneratedAt = generatedAt
+		slices.SortFunc(doc.Packages, func(a, b catalog.WheelsEntry) int {
+			if c := strings.Compare(a.Name, b.Name); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Version, b.Version)
+		})
+		for i := range doc.Packages {
+			slices.SortFunc(doc.Packages[i].Extra.Wheels, func(a, b catalog.WheelItem) int { return strings.Compare(a.Filename, b.Filename) })
+			slices.Sort(doc.Packages[i].Extra.Runtimes)
+		}
+		content, err := catalogEncode(doc)
+		if err != nil {
+			return report, inputs, outputs, err
+		}
+		built[catalog.PythonWheels] = exportFile{name: catalog.PythonWheels, content: content, rows: doc.RowsTotal}
+	}
+
+	// manifest.json：调用 distro 仓库里的脚本（脚本把文件写进它所在的仓库）。
+	run := opts.RunPython
+	if run == nil {
+		run = defaultRunner
+	}
+	res := run([]string{ex.Python, filepath.Join(ex.DistroDir, "tools", "gen_manifest.py")}, 120*time.Second)
+	report.Manifest = "generated"
+	if res.ExitCode != 0 {
+		report.Manifest = "skipped: " + manifestSkipReason(res)
+	} else if content, err := os.ReadFile(filepath.Join(ex.DistroDir, "manifest.json")); err != nil {
+		report.Manifest = "skipped: 脚本没有写出 manifest.json"
+	} else {
+		built[catalog.Manifest] = exportFile{name: catalog.Manifest, content: content, rows: manifestRows(content)}
+	}
+
+	// brew 签名文件：调用 distro 仓库里的脚本，输入是 brew 这件事写出的配方清单（没有时用配方仓库自带的）。
+	source := ""
+	for _, cand := range []string{ex.BrewManifest, ex.BrewManifest2} {
+		if pathExists(cand) {
+			source = cand
+			break
+		}
+	}
+	report.JWS = "generated"
+	switch {
+	case source == "":
+		report.JWS = "skipped: 没有配方清单"
+	default:
+		outPath := filepath.Join(staging, catalog.BrewJWS)
+		res := run([]string{ex.Python, filepath.Join(ex.DistroDir, "tools", "gen_brew_jws.py"), "--manifest", source, "--out", outPath}, 60*time.Second)
+		if res.ExitCode != 0 {
+			report.JWS = "skipped: " + manifestSkipReason(res)
+		} else if content, err := os.ReadFile(outPath); err != nil {
+			report.JWS = "skipped: 脚本没有写出签名文件"
+		} else {
+			built[catalog.BrewJWS] = exportFile{name: catalog.BrewJWS, content: content, rows: jwsRows(content)}
+		}
+	}
+
+	// 3. 逐个文件与上一批比较。没有变的沿用上一批的文件；有变的写进检出的 catalog/ 目录。
+	catalogDir := filepath.Join(co, "catalog")
+	for _, name := range order {
+		prev := previous[name]
+		file, ok := built[name]
+		state := ""
+		switch {
+		case !ok:
+			state = "missing"
+			if len(prev.content) > 0 {
+				state = "unchanged"
+			}
+		case len(prev.content) == 0:
+			state = "added"
+		default:
+			same, err := catalog.SameBatch(name, prev.content, file.content)
+			if err != nil {
+				return report, inputs, outputs, err
+			}
+			if same {
+				state = "unchanged"
+			} else {
+				state = "changed"
+			}
+		}
+		if digest, err := catalog.ContentDigest(name, file.content); err == nil && digest != "" {
+			inputs[name] = digest
+		}
+		switch state {
+		case "unchanged":
+			report.Unchanged = append(report.Unchanged, name)
+		case "missing":
+			log.Warn("发布集里缺一个文件：这一批没有生成出来，上一批里也没有", "file", name)
+		default:
+			if err := os.MkdirAll(catalogDir, 0o755); err != nil {
+				return report, inputs, outputs, err
+			}
+			if err := os.WriteFile(filepath.Join(catalogDir, name), file.content, 0o644); err != nil {
+				return report, inputs, outputs, fmt.Errorf("写 %s: %w", name, err)
+			}
+			report.Changed = append(report.Changed, name)
+		}
+		report.Files[name] = FileReport{Rows: file.rows, State: state}
+	}
+
+	// 4. 推送之前核对这一批：每个文件都要合乎《制品数据发布格式 约定》，不合就停下来，不推送。
+	for _, name := range order {
+		d := contract.Load(catalogDir, name)
+		if strings.HasPrefix(d.Err, "读取失败") {
+			continue // 上面已经记成 missing
+		}
+		if v := contract.Check(name, d); len(v.Problems) > 0 {
+			return report, inputs, outputs, fmt.Errorf("%s 不合约定，不推送：%s", name, strings.Join(v.Problems, "；"))
+		}
+	}
+
+	// 5. 有文件换了才提交、推送。
+	if len(report.Changed) > 0 && !opts.NoPush {
+		commit, err := pushData(co, ex, sec, report.Changed, generatedAt)
+		if err != nil {
+			return report, inputs, outputs, err
+		}
+		report.Commit, report.Pushed = commit, true
+	}
+	report.Outcome = store.OutcomeUnchanged
+	if len(report.Changed) > 0 {
+		report.Outcome = store.OutcomeChanged
+	}
+
+	// 6. 指纹：按分支上发布着的文件算。指纹变了才重写指纹文件。
+	for _, name := range order {
+		if report.Files[name].State == "missing" {
+			continue
+		}
+		sha, err := gitx(co, time.Minute, "rev-parse", "HEAD:catalog/"+name)
+		if err != nil {
+			return report, inputs, outputs, err
+		}
+		size, err := gitx(co, time.Minute, "cat-file", "-s", "HEAD:catalog/"+name)
+		if err != nil {
+			return report, inputs, outputs, err
+		}
+		f := report.Files[name]
+		f.BlobSHA, f.Bytes = strings.TrimSpace(sha), atoi(strings.TrimSpace(size))
+		report.Files[name] = f
+		outputs[name] = f.BlobSHA
+	}
+	fpDoc := fingerprintsDoc(ex.RepoSlug, generatedAt, order, report.Files)
+	outputs["fingerprints"] = contract.SHA256Hex(fpDoc)
+	report.Fingerprints, err = writeFingerprints(sec.FingerprintsPath, fpDoc)
+	if err != nil {
+		return report, inputs, outputs, err
+	}
+	log.Info("导出完成", "outcome", report.Outcome, "changed", strings.Join(report.Changed, ","),
+		"pushed", report.Pushed, "fingerprints", report.Fingerprints)
+	return report, inputs, outputs, nil
+}
+
+// catalogEncode 把一份清单写成紧凑的 JSON（键按字符顺序，与现在发布的文件相同），再用固定的方式压缩。
+func catalogEncode(doc any) ([]byte, error) {
+	raw, err := jsonorder.EncodeSorted(doc)
+	if err != nil {
+		return nil, err
+	}
+	return catalog.Gzip(raw)
+}
+
+func manifestSkipReason(res commandResult) string {
+	if res.TimedOut {
+		return "脚本到时间没有结束"
+	}
+	if text := snippet(res.Stderr, 120); text != "" {
+		return text
+	}
+	if text := snippet(res.Stdout, 120); text != "" {
+		return text
+	}
+	return fmt.Sprintf("退出码 %d", res.ExitCode)
+}
+
+// manifestRows 数 manifest.json 里的包有几个。
+func manifestRows(content []byte) int {
+	var doc struct {
+		Packages map[string]json.RawMessage `json:"packages"`
+	}
+	if json.Unmarshal(content, &doc) != nil {
+		return 0
+	}
+	return len(doc.Packages)
+}
+
+// jwsRows 数 brew 签名文件的 payload 里有几个配方。
+func jwsRows(content []byte) int {
+	var doc struct {
+		Payload string `json:"payload"`
+	}
+	if json.Unmarshal(content, &doc) != nil {
+		return 0
+	}
+	var list []json.RawMessage
+	if json.Unmarshal([]byte(doc.Payload), &list) != nil {
+		return 0
+	}
+	return len(list)
+}
+
+// prepareCheckout 准备组件自己的检出：第一次是克隆（只取 data 分支），之后取回并重置到远端的 data 分支。
+// 只在组件自己的检出里操作，不动 /opt/ohpcd-distro。
+func prepareCheckout(ex config.Export) error {
+	co := ex.CheckoutDir
+	if !pathExists(filepath.Join(co, ".git")) {
+		if err := os.MkdirAll(filepath.Dir(co), 0o755); err != nil {
+			return err
+		}
+		if _, err := gitx("", 5*time.Minute, "clone", "--quiet", "--branch", ex.Branch, "--single-branch", ex.RepoURL, co); err != nil {
+			return fmt.Errorf("克隆 distro 仓库的 %s 分支: %w", ex.Branch, err)
+		}
+		if _, err := gitx(co, time.Minute, "config", "core.autocrlf", "false"); err != nil {
+			return err
+		}
+	}
+	if _, err := gitx(co, 2*time.Minute, "fetch", "--quiet", "origin", ex.Branch); err != nil {
+		return err
+	}
+	if _, err := gitx(co, time.Minute, "checkout", "--quiet", ex.Branch); err != nil {
+		return err
+	}
+	if _, err := gitx(co, time.Minute, "reset", "--quiet", "--hard", "origin/"+ex.Branch); err != nil {
+		return err
+	}
+	return nil
+}
+
+// publishedFile 是上一批发布集里的一个文件。
+type publishedFile struct {
+	sha     string
+	content []byte
+}
+
+// readPublished 读取远端 data 分支上 catalog/ 目录里这一批涉及的文件。
+func readPublished(co, branch string, names []string) (map[string]publishedFile, error) {
+	out := map[string]publishedFile{}
+	listing, err := gitx(co, time.Minute, "ls-tree", "origin/"+branch, "catalog/")
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(listing, "\n") {
+		parts := strings.Fields(line)
+		if len(parts) < 4 {
+			continue
+		}
+		name := strings.TrimPrefix(parts[3], "catalog/")
+		if !slices.Contains(names, name) {
+			continue
+		}
+		content, err := gitx(co, time.Minute, "cat-file", "blob", parts[2])
+		if err != nil {
+			return nil, err
+		}
+		out[name] = publishedFile{sha: parts[2], content: []byte(content)}
+	}
+	return out, nil
+}
+
+// pushData 把换掉的文件提交并推送到 data 分支，返回提交的编号。
+// 推送的令牌不写进命令的参数：git 的凭据助手从环境变量 OHPCD_GIT_PUSH_TOKEN 里取。
+func pushData(co string, ex config.Export, sec config.Secrets, changed []string, generatedAt string) (string, error) {
+	if strings.HasPrefix(ex.RepoURL, "http") && sec.GitPushToken == "" {
+		return "", fmt.Errorf("推送 %s 的令牌没有配置（OHPCD_GIT_PUSH_TOKEN），这一次没有推送", ex.Branch)
+	}
+	names := slices.Clone(changed)
+	slices.Sort(names)
+	args := []string{"add", "--"}
+	for _, n := range names {
+		args = append(args, "catalog/"+n)
+	}
+	if _, err := gitx(co, time.Minute, args...); err != nil {
+		return "", err
+	}
+	message := fmt.Sprintf("data: %s @ %s", strings.Join(names, ", "), generatedAt)
+	authorName, authorEmail := ex.CommitName, ex.CommitEmail
+	if authorName == "" || authorEmail == "" {
+		// 没有设置提交人时用默认的机器人身份，不让 git 去猜。
+		def := config.Default().Export
+		if authorName == "" {
+			authorName = def.CommitName
+		}
+		if authorEmail == "" {
+			authorEmail = def.CommitEmail
+		}
+	}
+	if _, err := gitx(co, time.Minute, "-c", "user.name="+authorName, "-c", "user.email="+authorEmail,
+		"commit", "--quiet", "-m", message); err != nil {
+		return "", err
+	}
+	commit, err := gitx(co, time.Minute, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	helper := `!f() { echo username=oauth2; echo "password=$OHPCD_GIT_PUSH_TOKEN"; }; f`
+	_, err = gitx(co, 5*time.Minute, "-c", "credential.helper=", "-c", "credential.helper="+helper,
+		"push", "--quiet", "origin", ex.Branch+":"+ex.Branch)
+	if err != nil {
+		return "", fmt.Errorf("推送到 %s 分支: %w", ex.Branch, err)
+	}
+	return strings.TrimSpace(commit), nil
+}
+
+// fingerprintsDoc 生成指纹文件的内容。键的顺序与现在相同：四个清单、manifest.json、签名文件，新文件排在最后。
+func fingerprintsDoc(repo, generatedAt string, order []string, files map[string]FileReport) []byte {
+	doc := jsonorder.New()
+	doc.Set("generated_at", generatedAt)
+	doc.Set("repo", repo)
+	entries := jsonorder.New()
+	for _, name := range order {
+		f := files[name]
+		if f.BlobSHA == "" {
+			continue
+		}
+		e := jsonorder.New()
+		e.Set("blob_sha", f.BlobSHA)
+		e.Set("bytes", f.Bytes)
+		entries.Set(name, e)
+	}
+	doc.Set("files", entries)
+	return jsonorder.EncodeCompact(doc)
+}
+
+// writeFingerprints 把指纹写进指纹文件。指纹没有变时不重写（文件的修改时间不变，网关不会重新生成发现文档）。
+func writeFingerprints(path string, doc []byte) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "skipped: 没有给出指纹文件的位置", nil
+	}
+	if old, err := os.ReadFile(path); err == nil && sameFingerprints(old, doc) {
+		return "unchanged", nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, doc, 0o644); err != nil {
+		return "", fmt.Errorf("写指纹文件: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return "", fmt.Errorf("指纹文件换不成新的: %w", err)
+	}
+	return "written", nil
+}
+
+// sameFingerprints 报告已有的指纹文件与新内容的 files 部分是不是相同（生成时间不算）。
+func sameFingerprints(old, next []byte) bool {
+	load := func(data []byte) map[string]any {
+		var doc map[string]any
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		if err := dec.Decode(&doc); err != nil {
+			return nil
+		}
+		return doc
+	}
+	a, b := load(old), load(next)
+	return a != nil && b != nil && reflect.DeepEqual(a["files"], b["files"]) && a["repo"] == b["repo"]
+}
+
+func atoi(s string) int {
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}

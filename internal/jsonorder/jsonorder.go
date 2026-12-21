@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -183,4 +185,186 @@ func quote(s string) string {
 		out = strings.ReplaceAll(out, pair[0], pair[1])
 	}
 	return out
+}
+
+// EncodeCompact 按紧凑的写法输出（键与值之间没有空格），与 Python 的 json.dumps(separators=(",", ":")) 相同。
+func EncodeCompact(v any) []byte {
+	var b strings.Builder
+	writeCompact(&b, v)
+	return []byte(b.String())
+}
+
+func writeCompact(b *strings.Builder, v any) {
+	switch x := v.(type) {
+	case *Object:
+		b.WriteByte('{')
+		for i, k := range x.Keys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(quote(k))
+			b.WriteByte(':')
+			writeCompact(b, x.Values[k])
+		}
+		b.WriteByte('}')
+	case []any:
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			writeCompact(b, item)
+		}
+		b.WriteByte(']')
+	default:
+		writeValue(b, v, 0)
+	}
+}
+
+// EncodeSorted 按紧凑的写法输出，键按字符顺序排列，与 Python 的 json.dumps(sort_keys=True, separators=(",", ":")) 相同。
+// 现在发布的四份清单就是这样写出来的；组件生成的清单用同样的写法，文件的形状不变。
+// 结构体的字段名取 json 标签（没有标签时用字段名），带 omitempty 的字段值为空时不输出。
+func EncodeSorted(v any) ([]byte, error) {
+	var b strings.Builder
+	if err := writeSorted(&b, reflect.ValueOf(v)); err != nil {
+		return nil, err
+	}
+	return []byte(b.String()), nil
+}
+
+var (
+	numberType = reflect.TypeOf(json.Number(""))
+	rawType    = reflect.TypeOf(json.RawMessage(nil))
+)
+
+func writeSorted(b *strings.Builder, rv reflect.Value) error {
+	if !rv.IsValid() {
+		b.WriteString("null")
+		return nil
+	}
+	if rv.Type() == numberType {
+		b.WriteString(rv.String())
+		return nil
+	}
+	if rv.Type() == rawType {
+		raw := rv.Bytes()
+		if len(bytes.TrimSpace(raw)) == 0 {
+			b.WriteString("null")
+		} else {
+			b.Write(raw)
+		}
+		return nil
+	}
+	switch rv.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if rv.IsNil() {
+			b.WriteString("null")
+			return nil
+		}
+		return writeSorted(b, rv.Elem())
+	case reflect.Struct:
+		type field struct {
+			name  string
+			index int
+		}
+		fields := make([]field, 0, rv.NumField())
+		for i := 0; i < rv.NumField(); i++ {
+			f := rv.Type().Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			name, omit, skip := jsonFieldName(f)
+			if skip {
+				continue
+			}
+			if omit && rv.Field(i).IsZero() {
+				continue
+			}
+			fields = append(fields, field{name: name, index: i})
+		}
+		slices.SortFunc(fields, func(a, c field) int { return strings.Compare(a.name, c.name) })
+		b.WriteByte('{')
+		for i, f := range fields {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(quote(f.name))
+			b.WriteByte(':')
+			if err := writeSorted(b, rv.Field(f.index)); err != nil {
+				return err
+			}
+		}
+		b.WriteByte('}')
+	case reflect.Slice, reflect.Array:
+		if rv.Kind() == reflect.Slice && rv.IsNil() {
+			b.WriteString("null") // 与标准库相同：空切片写成 null
+			return nil
+		}
+		b.WriteByte('[')
+		for i := 0; i < rv.Len(); i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if err := writeSorted(b, rv.Index(i)); err != nil {
+				return err
+			}
+		}
+		b.WriteByte(']')
+	case reflect.Map:
+		if rv.IsNil() {
+			b.WriteString("null")
+			return nil
+		}
+		keys := make([]string, 0, rv.Len())
+		byKey := map[string]reflect.Value{}
+		for _, k := range rv.MapKeys() {
+			keys = append(keys, k.String())
+			byKey[k.String()] = rv.MapIndex(k)
+		}
+		slices.Sort(keys)
+		b.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(quote(k))
+			b.WriteByte(':')
+			if err := writeSorted(b, byKey[k]); err != nil {
+				return err
+			}
+		}
+		b.WriteByte('}')
+	case reflect.Bool:
+		b.WriteString(strconv.FormatBool(rv.Bool()))
+	case reflect.String:
+		b.WriteString(quote(rv.String()))
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		b.WriteString(strconv.FormatInt(rv.Int(), 10))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		b.WriteString(strconv.FormatUint(rv.Uint(), 10))
+	case reflect.Float32, reflect.Float64:
+		b.WriteString(strconv.FormatFloat(rv.Float(), 'g', -1, rv.Type().Bits()))
+	default:
+		return fmt.Errorf("不会写这种值：%s", rv.Kind())
+	}
+	return nil
+}
+
+// jsonFieldName 取字段的键名，以及它是不是 omitempty、是不是不输出。
+func jsonFieldName(f reflect.StructField) (name string, omit, skip bool) {
+	tag := f.Tag.Get("json")
+	if tag == "-" {
+		return "", false, true
+	}
+	name = f.Name
+	if i := strings.IndexByte(tag, ','); i >= 0 {
+		if tag[:i] != "" {
+			name = tag[:i]
+		}
+		return name, strings.Contains(tag[i+1:], "omitempty"), false
+	}
+	if tag != "" {
+		name = tag
+	}
+	return name, false, false
 }

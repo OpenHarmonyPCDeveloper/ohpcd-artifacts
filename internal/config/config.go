@@ -18,6 +18,7 @@ type Config struct {
 	Support  Support  `yaml:"support"`
 	Conan    Conan    `yaml:"conan"`
 	Brew     Brew     `yaml:"brew"`
+	Export   Export   `yaml:"export"`
 }
 
 // Registry 是制品仓接口的设置，默认值与平台后端现在的相同。
@@ -69,6 +70,21 @@ type Brew struct {
 	TimeoutSecs int    `yaml:"timeout_secs"` // 取官方清单的超时
 }
 
+// Export 是导出发布集的设置。
+type Export struct {
+	RepoURL       string `yaml:"repo_url"`        // distro 仓库；组件从这里取 data 分支上一批的文件，也推送到这里
+	Branch        string `yaml:"branch"`          // 发布集所在的分支
+	RepoSlug      string `yaml:"repo_slug"`       // 指纹文件里记的仓库名
+	DistroDir     string `yaml:"distro_dir"`      // distro 仓库的检出，两个生成脚本在这里；组件只读它
+	CheckoutDir   string `yaml:"checkout_dir"`    // 组件自己的检出（推 data 分支用）
+	CommitName    string `yaml:"commit_name"`     // 推送 data 分支时的提交人
+	CommitEmail   string `yaml:"commit_email"`    // 推送 data 分支时的提交人邮箱
+	Python        string `yaml:"python"`          // 运行 distro 仓库里脚本的 Python
+	BrewManifest  string `yaml:"brew_manifest"`   // 生成 brew 签名文件用的配方清单（brew 这件事写出来的）
+	BrewManifest2 string `yaml:"brew_manifest_2"` // 上面那个文件没有时用的备用清单（配方仓库自带的）
+	IncludeWheels bool   `yaml:"include_wheels"`  // 是否发布 python-wheels.json.gz（切换的第 6 步打开）
+}
+
 // Default 是各项的默认值。
 func Default() Config {
 	return Config{
@@ -108,12 +124,24 @@ func Default() Config {
 			CoreJWSURL:  "https://harmonybrew.atomgit.com/api/formula.jws.json",
 			TimeoutSecs: 120,
 		},
+		Export: Export{
+			RepoURL:       "https://gitcode.com/OpenHarmonyPCDeveloper/distro.git",
+			Branch:        "data",
+			RepoSlug:      "OpenHarmonyPCDeveloper/distro",
+			DistroDir:     "/opt/ohpcd-distro",
+			CheckoutDir:   "/var/lib/ohpcd-artifacts/distro-data",
+			CommitName:    "OHPCD Bot",
+			CommitEmail:   "bot@ohpcd.atomgit.com",
+			Python:        "python3",
+			BrewManifest:  "/opt/ohpcd-data/brew-manifest.json",
+			BrewManifest2: "/opt/ohpcd-brew/manifest.json",
+		},
 	}
 }
 
 // Load 读设置文件。文件不存在时只用默认值；文件里写了的项覆盖默认值。
 func Load(path string) (Config, error) {
-	cfg := Default()
+	cfg, def := Default(), Default()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -165,6 +193,18 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.Brew.TimeoutSecs <= 0 {
 		cfg.Brew.TimeoutSecs = Default().Brew.TimeoutSecs
+	}
+	if cfg.Export.RepoURL == "" || cfg.Export.DistroDir == "" || cfg.Export.CheckoutDir == "" {
+		cfg.Export = Default().Export
+	}
+	for _, pair := range [][2]*string{
+		{&cfg.Export.Branch, &def.Export.Branch}, {&cfg.Export.RepoSlug, &def.Export.RepoSlug}, {&cfg.Export.CommitName, &def.Export.CommitName},
+		{&cfg.Export.CommitEmail, &def.Export.CommitEmail}, {&cfg.Export.Python, &def.Export.Python},
+		{&cfg.Export.BrewManifest, &def.Export.BrewManifest}, {&cfg.Export.BrewManifest2, &def.Export.BrewManifest2},
+	} {
+		if *pair[0] == "" {
+			*pair[0] = *pair[1]
+		}
 	}
 	return cfg, nil
 }

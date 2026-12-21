@@ -36,7 +36,8 @@ func Acquire(p Paths, job string) (release func(), err error) { return acquire(p
 type JobStatus struct {
 	LastStartedAt string `json:"last_started_at,omitempty"`
 	LastEndedAt   string `json:"last_ended_at,omitempty"`
-	LastResult    string `json:"last_result,omitempty"` // ok | failed
+	LastResult    string `json:"last_result,omitempty"`  // ok | failed
+	LastOutcome   string `json:"last_outcome,omitempty"` // 导出这件事另有结论：unchanged（数据没有变）| changed（有变化）
 	LastRunID     string `json:"last_run_id,omitempty"`
 	LastError     string `json:"last_error,omitempty"`
 }
@@ -89,6 +90,8 @@ type Outcome struct {
 	Result  any               // 结果，形状与这件事现在在平台上的结果相同
 	Details any               // 细节，只记在运行记录里
 	Outputs map[string]string // 各项输出的指纹（名字到十六进制摘要）
+	Inputs  map[string]string // 各项输入的指纹；要到运行过程中才算得出来的输入在这里交回
+	Verdict string            // 结论。导出这件事填「数据没有变」或「有变化」，别的事不填
 }
 
 // WithRun 是每件事共同的流程：加锁、打开库、记一次运行、更新状态文件。
@@ -116,6 +119,9 @@ func WithRun(ctx context.Context, p Paths, job string, log *slog.Logger,
 	}
 	status.LastRunID, status.LastStartedAt = run.ID, store.UTC(run.StartedAt)
 	out, err := fn(ctx, st)
+	if out.Inputs != nil {
+		_ = st.SetRunInputs(run, out.Inputs)
+	}
 	if err != nil {
 		status.LastError = err.Error()
 		_ = st.Finish(run, out.Outputs, out.Result, out.Details, err.Error())
@@ -123,8 +129,13 @@ func WithRun(ctx context.Context, p Paths, job string, log *slog.Logger,
 		return err
 	}
 	status.LastResult = "ok"
+	status.LastOutcome = out.Verdict
 	status.LastEndedAt = store.UTC(time.Now())
-	_ = st.Finish(run, out.Outputs, out.Result, out.Details, "")
+	if out.Verdict != "" {
+		_ = st.FinishExport(run, out.Verdict, out.Outputs, out.Result, out.Details, "")
+	} else {
+		_ = st.Finish(run, out.Outputs, out.Result, out.Details, "")
+	}
 	log.Info("运行完成", "job", job, "run_id", run.ID)
 	return nil
 }

@@ -53,6 +53,18 @@ func (s *Store) StartRun(job string, inputs map[string]string) (*Run, error) {
 	return r, nil
 }
 
+// SetRunInputs 补记一次运行的输入指纹：有的输入要到运行过程中才算得出来。
+func (s *Store) SetRunInputs(r *Run, inputs map[string]string) error {
+	in, err := json.Marshal(orEmpty(inputs))
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE runs SET inputs = ? WHERE run_id = ?`, string(in), r.ID); err != nil {
+		return fmt.Errorf("记运行的输入: %w", err)
+	}
+	return nil
+}
+
 // Finish 记一次运行的结束。outputs 是各项输出的指纹；result 是这次运行的结果（会写成 JSON），
 // details 是细节（也写成 JSON）；errMsg 不为空表示这次运行失败。
 func (s *Store) Finish(r *Run, outputs map[string]string, result, details any, errMsg string) error {

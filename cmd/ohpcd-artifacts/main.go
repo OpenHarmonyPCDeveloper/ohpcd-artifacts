@@ -8,6 +8,9 @@
 //	    在本机用 conan 命令行列出 Conan 制品仓里的包。只写组件自己的库。
 //	ohpcd-artifacts brew
 //	    更新 brew 配方仓库，生成配方清单，写入官方配方清单的条数。
+//	ohpcd-artifacts export [--no-push]
+//	    生成发布集：数据有变化的文件才换，有文件换了才推送 data 分支，指纹变了才重写指纹文件。
+//	    --no-push 只生成、比较，不推送。
 //
 // 每个子命令都接受：
 //
@@ -45,7 +48,7 @@ func main() {
 	dataDir := fs.String("data-dir", "/var/lib/ohpcd-artifacts", "数据目录")
 	runDir := fs.String("run-dir", "/run/ohpcd-artifacts", "运行时文件的目录（状态文件、控制套接字）")
 	var only string
-	var skipFiles, refetchFiles bool
+	var skipFiles, refetchFiles, noPush bool
 	switch job {
 	case "registry":
 		fs.StringVar(&only, "only", "", "只同步这些仓库名，逗号分隔")
@@ -53,7 +56,10 @@ func main() {
 		fs.BoolVar(&refetchFiles, "refetch-files", false, "标签没有变的包也重新取文件列表页")
 	case "support":
 		fs.StringVar(&only, "only", "", "只做其中一个源：python 或 npm")
-	case "conan", "brew", "export", "serve", "compare", "help", "-h", "--help":
+	case "export":
+		fs.BoolVar(&noPush, "no-push", false, "只生成、比较，不推送")
+	case "conan", "brew", "serve", "compare", "help", "-h", "--help":
+		// 这几个子命令现在没有自己的选项。
 	default:
 		fmt.Fprintf(os.Stderr, "不认识的子命令：%s\n\n", job)
 		usage()
@@ -118,6 +124,14 @@ func main() {
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "brew 出错:", err)
+		}
+		os.Exit(jobs.ExitCode(err))
+	case "export":
+		started := time.Now()
+		report, err := jobs.RunExport(ctx, cfg, sec, paths, jobs.ExportOptions{NoPush: noPush}, log)
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "export 出错:", err)
 		}
 		os.Exit(jobs.ExitCode(err))
 	default:
