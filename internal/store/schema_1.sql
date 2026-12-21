@@ -76,21 +76,3 @@ CREATE TABLE registry_files (
 );
 
 CREATE INDEX registry_files_version ON registry_files (package_id, version);
-
-CREATE TABLE platform_rows (
-  tbl        TEXT NOT NULL,
-  row_key    TEXT NOT NULL,
-  row_json   TEXT NOT NULL,
-  synced_at  TEXT NOT NULL,
-  PRIMARY KEY (tbl, row_key)
-);
-
-CREATE TABLE published (
-  name        TEXT PRIMARY KEY,
-  batch       TEXT NOT NULL,
-  run_id      TEXT NOT NULL,
-  blob_sha    TEXT NOT NULL,
-  bytes       INTEGER NOT NULL,
-  sha256      TEXT NOT NULL,
-  published_at TEXT NOT NULL
-);

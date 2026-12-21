@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/jsonorder"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/store"
 )
 
@@ -29,46 +31,132 @@ func (p Paths) LockDir() string { return filepath.Join(p.DataDir, "lock") }
 // StatusPath 是状态文件的位置。
 func (p Paths) StatusPath() string { return filepath.Join(p.RunDir, "status.json") }
 
-// Acquire 给一件事加锁：同一件事同一时间只跑一个。已有运行时返回 ErrAlreadyRunning。
-func Acquire(p Paths, job string) (release func(), err error) { return acquire(p.LockDir(), job) }
+// 状态文件（设计第 5.3 节）：平台只读这个文件来显示各件事最近一次运行的情况，不调用组件的控制接口。
+const (
+	StatusSchemaVersion = 1    // 状态文件的版本；平台读到不认识的版本时按未知处理
+	ResultRunning       = "running" // 运行中
+	ResultOK            = "ok"      // 成功结束
+	ResultFailed        = "failed"  // 出错结束
+	maxStatusError      = 500  // last_error 最多写多少个字符（按字符数，不按字节）
+)
 
-// JobStatus 是状态文件里一件事的条目。
+// jobOrder 是状态文件里各件事的顺序。
+var jobOrder = []string{"support", "registry", "conan", "brew", "export"}
+
+// JobStatus 是状态文件里一件事的条目：最近一次运行的情况。
 type JobStatus struct {
-	LastStartedAt string `json:"last_started_at,omitempty"`
-	LastEndedAt   string `json:"last_ended_at,omitempty"`
-	LastResult    string `json:"last_result,omitempty"`  // ok | failed
-	LastOutcome   string `json:"last_outcome,omitempty"` // 导出这件事另有结论：unchanged（数据没有变）| changed（有变化）
-	LastRunID     string `json:"last_run_id,omitempty"`
-	LastError     string `json:"last_error,omitempty"`
+	LastRunID           string `json:"last_run_id"`                  // 运行编号
+	LastStartedAt       string `json:"last_started_at"`              // 开始时间，世界时，RFC 3339，精确到秒
+	LastResult          string `json:"last_result"`                  // running | ok | failed
+	LastEndedAt         string `json:"last_ended_at,omitempty"`      // 结束时间；运行中还没有
+	LastDurationSeconds int    `json:"last_duration_seconds,omitempty"` // 用时（秒）
+	LastError           string `json:"last_error,omitempty"`         // 错误摘要，最多 500 个字符
+	LastOutcome         string `json:"last_outcome,omitempty"`       // 导出这件事另有结论：unchanged（数据没有变）| changed（有变化）
 }
 
-// WriteStatus 更新状态文件里一件事的条目：上次开始时间、上次结束时间、上次结果。
+// StatusDoc 是状态文件的完整内容。
+type StatusDoc struct {
+	SchemaVersion int                  `json:"schema_version"`
+	UpdatedAt     string               `json:"updated_at"` // 文件的更新时间
+	Jobs          map[string]JobStatus `json:"jobs"`
+}
+
+// ReadStatus 读状态文件。文件不存在或读不懂时返回错误，调用方按「未知」处理。
+func ReadStatus(p Paths) (StatusDoc, error) {
+	var doc StatusDoc
+	data, err := os.ReadFile(p.StatusPath())
+	if err != nil {
+		return doc, err
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return doc, fmt.Errorf("状态文件读不懂: %w", err)
+	}
+	if doc.Jobs == nil {
+		doc.Jobs = map[string]JobStatus{}
+	}
+	return doc, nil
+}
+
+// WriteStatus 更新状态文件里一件事的条目，别的事的条目原样保留。
+// 目录的权限 0750、文件的权限 0640；先写同目录下的临时文件，再改名。
 // 状态文件写不进去（例如目录不存在）时只记一条日志，不影响运行结果。
 func WriteStatus(p Paths, job string, s JobStatus, log *slog.Logger) {
 	path := p.StatusPath()
 	all := map[string]JobStatus{}
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &all)
+	if doc, err := ReadStatus(p); err == nil {
+		all = doc.Jobs
 	}
 	all[job] = s
-	out, err := json.MarshalIndent(map[string]any{"updated_at": store.UTC(time.Now()), "jobs": all}, "", "  ")
-	if err != nil {
-		return
+	jobs := jsonorder.New()
+	for _, name := range jobOrder {
+		if st, ok := all[name]; ok {
+			jobs.Set(name, jobObject(st))
+			delete(all, name)
+		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		log.Warn("状态文件的目录建不了，不写状态文件", "dir", filepath.Dir(path), "err", err)
+	others := make([]string, 0, len(all))
+	for name := range all {
+		others = append(others, name)
+	}
+	sort.Strings(others)
+	for _, name := range others {
+		jobs.Set(name, jobObject(all[name]))
+	}
+	doc := jsonorder.New()
+	doc.Set("schema_version", StatusSchemaVersion)
+	doc.Set("updated_at", store.UTC(time.Now()))
+	doc.Set("jobs", jobs)
+	out := append(jsonorder.EncodeIndent(doc), '\n')
+
+	warn := func(step string, err error) { log.Warn("状态文件"+step, "path", path, "err", err) }
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		warn("的目录建不了，不写状态文件", err)
 		return
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(out, '\n'), 0o644); err != nil {
-		log.Warn("状态文件写不了", "path", path, "err", err)
+	if err := os.WriteFile(tmp, out, 0o640); err != nil {
+		warn("写不了", err)
 		return
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
-		log.Warn("状态文件换不了", "path", path, "err", err)
+		warn("换不了", err)
+		return
 	}
+	// 已经有的文件改名后权限不变，所以再设一次。
+	_ = os.Chmod(path, 0o640)
 }
+
+// jobObject 把一件事的条目写成保持顺序的对象：键的顺序见 JobStatus。
+func jobObject(s JobStatus) *jsonorder.Object {
+	o := jsonorder.New()
+	o.Set("last_run_id", s.LastRunID)
+	o.Set("last_started_at", s.LastStartedAt)
+	o.Set("last_result", s.LastResult)
+	if s.LastEndedAt != "" {
+		o.Set("last_ended_at", s.LastEndedAt)
+		o.Set("last_duration_seconds", s.LastDurationSeconds)
+	}
+	if s.LastError != "" {
+		o.Set("last_error", s.LastError)
+	}
+	if s.LastOutcome != "" {
+		o.Set("last_outcome", s.LastOutcome)
+	}
+	return o
+}
+
+// truncateRunes 把一段文字截到最多 n 个字符，末尾加上省略号。
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
+// Acquire 给一件事加锁：同一件事同一时间只跑一个。已有运行时返回 ErrAlreadyRunning。
+func Acquire(p Paths, job string) (release func(), err error) { return acquire(p.LockDir(), job) }
 
 // OpenStore 打开自己的库。
 func OpenStore(p Paths) (*store.Store, error) { return store.Open(p.DBPath()) }
@@ -110,27 +198,43 @@ func WithRun(ctx context.Context, p Paths, job string, log *slog.Logger,
 	}
 	defer st.Close()
 
-	status := JobStatus{LastResult: "failed"}
-	defer func() { WriteStatus(p, job, status, log) }()
+	// 上一次运行没有写结束时间（进程被杀掉、机器断电）：按中断记录。
+	if n, err := st.InterruptStale(job); err != nil {
+		log.Warn("把没有结束的运行记成中断时出错", "job", job, "err", err)
+	} else if n > 0 {
+		log.Warn("有运行没有写结束时间，按中断记录", "job", job, "count", n)
+	}
 
 	run, err := st.StartRun(job, nil)
 	if err != nil {
 		return err
 	}
-	status.LastRunID, status.LastStartedAt = run.ID, store.UTC(run.StartedAt)
+	// 开始时写一次（运行中），结束时再写一次：成功、失败都写结束时间与用时。
+	status := JobStatus{LastRunID: run.ID, LastStartedAt: store.UTC(run.StartedAt), LastResult: ResultRunning}
+	WriteStatus(p, job, status, log)
+	defer func() {
+		ended := time.Now()
+		status.LastEndedAt = store.UTC(ended)
+		status.LastDurationSeconds = int(ended.Sub(run.StartedAt).Seconds())
+		if status.LastResult == ResultRunning {
+			// 没有走到成功或失败那一步（例如运行中途退出）：按失败记录。
+			status.LastResult, status.LastError = ResultFailed, "运行没有走到结束那一步"
+		}
+		status.LastError = truncateRunes(status.LastError, maxStatusError)
+		WriteStatus(p, job, status, log)
+	}()
 	out, err := fn(ctx, st)
 	if out.Inputs != nil {
 		_ = st.SetRunInputs(run, out.Inputs)
 	}
 	if err != nil {
-		status.LastError = err.Error()
+		status.LastResult, status.LastError = ResultFailed, err.Error()
 		_ = st.Finish(run, out.Outputs, out.Result, out.Details, err.Error())
 		log.Error("运行出错", "job", job, "run_id", run.ID, "err", err)
 		return err
 	}
-	status.LastResult = "ok"
+	status.LastResult = ResultOK
 	status.LastOutcome = out.Verdict
-	status.LastEndedAt = store.UTC(time.Now())
 	if out.Verdict != "" {
 		_ = st.FinishExport(run, out.Verdict, out.Outputs, out.Result, out.Details, "")
 	} else {

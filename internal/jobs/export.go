@@ -69,8 +69,9 @@ func publishedOrder(includeWheels bool) []string {
 	return order
 }
 
-// RunExport 做一次 export 这件事。
+// RunExport 做一次 export 这件事。设置里 export.push 为假、或命令行给了 --no-push 时只生成、比较，不推送。
 func RunExport(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts ExportOptions, log *slog.Logger) (ExportReport, error) {
+	opts.NoPush = opts.NoPush || !cfg.Export.PushEnabled()
 	var report ExportReport
 	err := WithRun(ctx, p, "export", log, func(ctx context.Context, st *store.Store) (Outcome, error) {
 		rep, inputs, outputs, err := export(ctx, cfg, sec, p, opts, st, log)

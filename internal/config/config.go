@@ -83,7 +83,11 @@ type Export struct {
 	BrewManifest  string `yaml:"brew_manifest"`   // 生成 brew 签名文件用的配方清单（brew 这件事写出来的）
 	BrewManifest2 string `yaml:"brew_manifest_2"` // 上面那个文件没有时用的备用清单（配方仓库自带的）
 	IncludeWheels bool   `yaml:"include_wheels"`  // 是否发布 python-wheels.json.gz（切换的第 6 步打开）
+	Push          *bool  `yaml:"push"`            // 导出后推不推送。没有写时推送；测试机上写 false，只生成、比较（命令行的 --no-push 相同）
 }
+
+// PushEnabled 报告导出后推不推送：没有写 push 时推送。
+func (e Export) PushEnabled() bool { return e.Push == nil || *e.Push }
 
 // Default 是各项的默认值。
 func Default() Config {

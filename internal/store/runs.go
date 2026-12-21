@@ -11,10 +11,23 @@ import (
 
 // 运行的结果。
 const (
-	StatusRunning = "running" // 还没有结束
-	StatusOK      = "ok"      // 成功结束
-	StatusFailed  = "failed"  // 出错结束
+	StatusRunning     = "running"     // 还没有结束
+	StatusOK          = "ok"          // 成功结束
+	StatusFailed      = "failed"      // 出错结束
+	StatusInterrupted = "interrupted" // 进程退出时没有写结束时间（被杀掉、机器断电），事后按中断记录
 )
+
+// InterruptStale 把某一件事里还没有结束的运行记成中断：进程退出时没有写结束时间的运行在下一次运行开始时处理。
+// 返回记成中断的运行有几个。
+func (s *Store) InterruptStale(job string) (int, error) {
+	res, err := s.db.Exec(`UPDATE runs SET ended_at = ?, status = ?, error = ? WHERE job = ? AND status = ?`,
+		UTC(time.Now()), StatusInterrupted, "进程退出时没有写结束时间，按中断记录", job, StatusRunning)
+	if err != nil {
+		return 0, fmt.Errorf("把没有结束的运行记成中断: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
 
 // 导出那件事另外记一个结论：这一批数据有没有变。
 const (
@@ -147,8 +160,8 @@ func (s *Store) GetRun(id string) (*RunRecord, error) {
 	                      FROM runs WHERE run_id = ?`, id)
 	var rec RunRecord
 	var inputs, outputs, started string
-	var ended, result, details, errText sql.NullString
-	if err := row.Scan(&rec.ID, &rec.Job, &started, &ended, &rec.Status, &rec.Outcome,
+	var ended, outcome, result, details, errText sql.NullString
+	if err := row.Scan(&rec.ID, &rec.Job, &started, &ended, &rec.Status, &outcome,
 		&inputs, &outputs, &result, &details, &errText); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrNotFound
@@ -157,6 +170,7 @@ func (s *Store) GetRun(id string) (*RunRecord, error) {
 	}
 	rec.StartedAt, _ = ParseUTC(started)
 	rec.EndedAt = ended.String
+	rec.Outcome = outcome.String
 	if err := json.Unmarshal([]byte(inputs), &rec.Inputs); err != nil {
 		return nil, err
 	}
