@@ -12,7 +12,7 @@
 # 装定时器就是切换：停掉旧的采集、换成组件，要按切换步骤的次序做，这里不代劳。生产上运行要逐项得到同意。
 #
 # 切换以后组件写平台的表（设置里 platform.write 为真）。连接平台数据库的身份要有的权限见 README「每件事的细节」里
-# 「写平台的表」一项：9 张表的读写、使用 public 模式、建临时表，python_packages_id_seq、reg_packages_id_seq 两个序号上的查询与设值
+# 「写平台的表」一项：9 张表的读写、使用 public 模式、建临时表，python_packages_id_seq、python_wheels_id_seq、reg_packages_id_seq 三个序号上的查询、使用与设值
 # （平台的触发器 trg_sync_id_seq 建在 python_packages、python_wheels、reg_packages 等带自增编号的表上，组件每一次插入都要读写被插入表的序号）。
 # 这个身份与 /etc/ohpcd-artifacts/secrets.env 里的 OHPCD_DB_URL 由安装的人在建单元文件以前准备好；切换的步骤里、装定时器以前，
 # 先以 ohpcd 用户运行一次 ohpcd-artifacts seed-adapted（环境里带上 OHPCD_DB_URL），见 README。
