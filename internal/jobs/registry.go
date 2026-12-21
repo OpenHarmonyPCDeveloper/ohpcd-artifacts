@@ -36,8 +36,8 @@ const MaxPackageItems = 500
 
 // onlyTarget 是 Only 解析出来的两类项。
 type onlyTarget struct {
-	registries []string       // 要整个同步的仓库，按设置文件里的顺序
-	packages   []packageItem  // 只采集的包，按给出的顺序，不重复
+	registries []string      // 要整个同步的仓库，按设置文件里的顺序
+	packages   []packageItem // 只采集的包，按给出的顺序，不重复
 }
 
 // packageItem 是「仓库名/包名」的一项。
@@ -393,7 +393,9 @@ type fileTarget struct {
 }
 
 // storeFiles 取 pypi 仓每个包的文件列表页，写进自己的库。names 不为空时只处理这几个包。
-// 标签没有变、上次取到了、距上次不满设置的小时数的包不再取，沿用上一轮的文件。
+// 版本标签变了的包、上一轮没取到的包，每一轮都取。标签没有变的包每天（UTC）第一次运行时取一次：
+// 维护者可以给已有的版本补传文件，不产生新的版本标签，只看版本标签会漏掉这样的文件。
+// 当天已经取到的包，这一天的其余运行不再取，沿用已有的文件。--refetch-files 让全部的包都取。
 // 页面没取到的包保留上一轮的文件，下一轮再取。
 func storeFiles(ctx context.Context, cfg config.Config, st *store.Store, opts RegistryOptions, names []string, stats *FilesStats, log *slog.Logger) error {
 	query := `SELECT id, name, tags_digest, files_tags_digest, files_checked_at, files_status
@@ -430,7 +432,7 @@ func storeFiles(ctx context.Context, cfg config.Config, st *store.Store, opts Re
 	var todo []fileTarget
 	for _, t := range targets {
 		unchanged := t.filesStatus == "ok" && t.tagsDigest != "" && t.tagsDigest == t.filesTagsDigest
-		if !opts.RefetchFiles && unchanged && withinHours(t.filesCheckedAt, cfg.Files.RefetchUnchangedHours, now) {
+		if !opts.RefetchFiles && unchanged && checkedToday(t.filesCheckedAt, now) {
 			stats.Skipped++
 			continue
 		}
@@ -557,16 +559,15 @@ func replaceFiles(ctx context.Context, st *store.Store, t fileTarget, entries []
 	return withoutTag, tx.Commit()
 }
 
-// withinHours 报告时刻 t（库里写的 UTC 写法；空表示没有记录）离 now 是不是不满 hours 个小时。
-func withinHours(t string, hours int, now time.Time) bool {
-	if t == "" {
-		return false
-	}
+// checkedToday 报告时刻 t（库里写的 UTC 写法）是不是在今天（UTC）。空或读不出来时是 false。
+func checkedToday(t string, now time.Time) bool {
 	parsed, err := store.ParseUTC(t)
 	if err != nil {
 		return false
 	}
-	return now.Sub(parsed) < time.Duration(hours)*time.Hour
+	y, m, d := parsed.UTC().Date()
+	ny, nm, nd := now.UTC().Date()
+	return y == ny && m == nm && d == nd
 }
 
 func firstNonEmpty(a, b string) string {

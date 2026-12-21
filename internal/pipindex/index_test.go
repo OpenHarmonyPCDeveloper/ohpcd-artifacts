@@ -73,6 +73,7 @@ func TestFetch(t *testing.T) {
 }
 
 func TestFetchServerDown(t *testing.T) {
+	noSleep(t) // 连不上时会重试；测试里不等待
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	url := srv.URL
 	srv.Close()

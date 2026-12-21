@@ -91,9 +91,9 @@ func (c *Client) get(ctx context.Context, u string) ([]byte, error) {
 
 // 一次请求最多试几次；等待时间的上限。
 const (
-	maxAttempts    = 5
-	maxBackoff     = 16 * time.Second
-	maxRetryAfter  = 60 * time.Second
+	maxAttempts   = 5
+	maxBackoff    = 16 * time.Second
+	maxRetryAfter = 60 * time.Second
 )
 
 // StatusError 是接口返回了不是 200 的状态码。

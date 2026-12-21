@@ -3,6 +3,7 @@
 //	ohpcd-artifacts registry [--only pypi,conan,pypi/numpy] [--skip-files] [--refetch-files]
 //	    同步制品仓的各个仓库，并取 pypi 包的文件列表页。只写组件自己的库。
 //	    --only 里的一项是仓库名时同步整个仓库；是「仓库名/包名」时只采集这一个包，不删除任何行。
+//	    版本标签没有变的包每天第一次运行时也重新取一次文件列表页（维护者可以给已有的版本补传文件）。
 //	ohpcd-artifacts support [--only python|npm]
 //	    上游适配清单、npm 清单、每日快照与热门制品统计。只写组件自己的库。
 //	ohpcd-artifacts conan
@@ -54,7 +55,7 @@ func main() {
 	case "registry":
 		fs.StringVar(&only, "only", "", "只处理这些项，逗号分隔：仓库名（如 pypi）或「仓库名/包名」（如 pypi/numpy）")
 		fs.BoolVar(&skipFiles, "skip-files", false, "不取文件列表页")
-		fs.BoolVar(&refetchFiles, "refetch-files", false, "标签没有变的包也重新取文件列表页")
+		fs.BoolVar(&refetchFiles, "refetch-files", false, "全部的包都重新取文件列表页（平时版本标签没有变的包每天第一次运行时取一次）")
 	case "support":
 		fs.StringVar(&only, "only", "", "只做其中一个源：python 或 npm")
 	case "export":

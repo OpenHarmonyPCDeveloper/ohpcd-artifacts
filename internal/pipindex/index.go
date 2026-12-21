@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,32 +47,84 @@ func NewClient(base string, timeout time.Duration, log *slog.Logger) *Client {
 // CloseIdleConnections 释放连接。
 func (c *Client) CloseIdleConnections() { c.hc.CloseIdleConnections() }
 
+// Sleep 是重试之前等待用的函数；测试时换成不等待的实现。
+var Sleep = time.Sleep
+
+const (
+	maxAttempts   = 5 // 一个页面最多请求几次
+	maxBackoff    = 16 * time.Second
+	maxRetryAfter = 60 * time.Second
+)
+
+// StatusError 是状态码不是 200 的应答。RetryAfter 是应答要求等待的时间，没有要求时是 0。
+type StatusError struct {
+	Code       int
+	RetryAfter time.Duration
+}
+
+func (e StatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
+
 // PageURL 给出一个包的文件列表页的地址。
 func PageURL(base, name string) string {
 	return strings.TrimSuffix(base, "/") + "/" + url.PathEscape(NormalizeName(name)) + "/"
 }
 
-// Fetch 取一个包的文件列表页。状态码不是 200 时返回错误，错误里带着状态码。
+// Fetch 取一个包的文件列表页。遇到 429、5xx 或连不上时重试，最多 5 次，间隔逐次加长，
+// 应答给了 Retry-After 时按它等；其余状态码不重试。最后仍不成时返回错误，错误里带着状态码。
 func (c *Client) Fetch(ctx context.Context, name string) ([]Entry, error) {
 	u := PageURL(c.Base, name)
+	for attempt := 1; ; attempt++ {
+		entries, retry, wait, err := c.get(ctx, u)
+		if err == nil {
+			return entries, nil
+		}
+		if !retry || attempt >= maxAttempts {
+			return nil, err
+		}
+		Sleep(backoff(attempt, wait))
+	}
+}
+
+// get 请求一个页面。要重试时 retry 是 true，wait 是应答要求等待的时间（没有要求时是 0）。
+func (c *Client) get(ctx context.Context, u string) (entries []Entry, retry bool, wait time.Duration, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
 	req.Header.Set("User-Agent", "ohpcd-artifacts (file listing)")
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, err
+		// 连不上、超时等要重试；调用方已经取消了的不再重试。
+		return nil, ctx.Err() == nil, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		se := StatusError{Code: resp.StatusCode, RetryAfter: retryAfter(resp)}
+		retry = se.Code == http.StatusTooManyRequests || se.Code >= 500
+		return nil, retry, se.RetryAfter, se
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
-	return Parse(string(body)), nil
+	return Parse(string(body)), false, 0, nil
+}
+
+// backoff 给出第 attempt 次失败之后等多久：应答给了 Retry-After 时按它（最多 60 秒），否则 1、2、4、8 秒。
+func backoff(attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		return min(retryAfter, maxRetryAfter)
+	}
+	return min(time.Duration(1<<(attempt-1))*time.Second, maxBackoff)
+}
+
+// retryAfter 读应答的 Retry-After（秒）。
+func retryAfter(resp *http.Response) time.Duration {
+	secs, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // Parse 从一个文件列表页里取出全部文件。

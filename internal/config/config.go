@@ -36,10 +36,9 @@ type Registry struct {
 
 // Files 是制品仓文件列表页的设置。
 type Files struct {
-	IndexBase             string `yaml:"index_base"`              // pip 索引的基地址（到 simple 为止）
-	Threads               int    `yaml:"threads"`                 // 同时取页面的个数
-	TimeoutSeconds        int    `yaml:"timeout_seconds"`         // 单个请求的超时
-	RefetchUnchangedHours int    `yaml:"refetch_unchanged_hours"` // 标签没有变的包隔多少小时重新取一次页面
+	IndexBase      string `yaml:"index_base"`      // pip 索引的基地址（到 simple 为止）
+	Threads        int    `yaml:"threads"`         // 同时取页面的个数
+	TimeoutSeconds int    `yaml:"timeout_seconds"` // 单个请求的超时
 }
 
 // Support 是支持列表同步用到的几个公开地址，默认值与平台后端现在的相同。
@@ -104,10 +103,9 @@ func Default() Config {
 			DetailThreads:   10,
 		},
 		Files: Files{
-			IndexBase:             "https://pypi.cnb.cool/OpenHarmonyPCDeveloper/pypi/-/packages/simple",
-			Threads:               4,
-			TimeoutSeconds:        30,
-			RefetchUnchangedHours: 168,
+			IndexBase:      "https://pypi.cnb.cool/OpenHarmonyPCDeveloper/pypi/-/packages/simple",
+			Threads:        4,
+			TimeoutSeconds: 30,
 		},
 		Support: Support{
 			ListURL:          "https://ohos-python.github.io/ohos-python-support-list/support_list.md",
@@ -173,9 +171,6 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.Files.TimeoutSeconds <= 0 {
 		cfg.Files.TimeoutSeconds = Default().Files.TimeoutSeconds
-	}
-	if cfg.Files.RefetchUnchangedHours < 0 {
-		cfg.Files.RefetchUnchangedHours = Default().Files.RefetchUnchangedHours
 	}
 	if cfg.Support.TimeoutSeconds <= 0 {
 		cfg.Support.TimeoutSeconds = Default().Support.TimeoutSeconds

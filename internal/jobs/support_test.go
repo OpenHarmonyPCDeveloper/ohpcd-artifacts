@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -91,6 +92,33 @@ func TestParseSupportMarkdown(t *testing.T) {
 	}
 	if len(ParseSupportMarkdown("| 序号 | 库名 |\n|---|---|\n")) != 0 {
 		t.Error("没有有效的行时应当是空的")
+	}
+}
+
+// 上游页面在「已适配 Python 版本」之后又多了一列：只取前 5 列，多出的列不采集；
+// 仍是旧写法（正好 5 列）的行照常解析；列数不够的行跳过。
+// 上游 2026-12 加过一次列，平台后端只认正好 5 列的写法时同步因此失败了十天。
+func TestParseSupportMarkdownWithOneMoreColumn(t *testing.T) {
+	md := `| 序号 | 库名 | 版本号 | 是否需要迁移 | 最终成功日期 | 已适配 Python 版本 | 维护者 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | argon2-cffi-bindings | 25.1.0 | 是 | 2026-06-06 | 3.12 | someone |
+| 2 | some-pkg | 1.0.0 | 否 |  | 3.12, 3.13 |  |
+| 3 | old-shape | 2.0.0 | 是 | 2026-01-02 | | |
+| 4 | too-few-cells | 1.0.0 | 是 |
+`
+	rows := ParseSupportMarkdown(md)
+	want := []PySupportRow{
+		{Name: "argon2-cffi-bindings", Version: "25.1.0", Flag: "是", SuccessDate: "2026-06-06", Category: "other"},
+		{Name: "some-pkg", Version: "1.0.0", Flag: "否", Category: "other"},
+		{Name: "old-shape", Version: "2.0.0", Flag: "是", SuccessDate: "2026-01-02", Category: "other"},
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("解析出 %d 行，要是 %d 行：%+v", len(rows), len(want), rows)
+	}
+	for i := range want {
+		if rows[i] != want[i] {
+			t.Errorf("第 %d 行不对：得到 %+v，要是 %+v", i+1, rows[i], want[i])
+		}
 	}
 }
 
@@ -316,5 +344,60 @@ func TestRunSupportFailures(t *testing.T) {
 	last, _ := st.LastRun("support")
 	if last.Status != "failed" {
 		t.Errorf("运行记录应当是失败：%+v", last)
+	}
+}
+
+// 上游页面一行都解析不出（页面的结构变了）：这一路以失败结束，不把「0 行」当成一次成功；
+// npm 这一路照做；库里的行不动；状态文件里记成失败并带出原因。
+func TestRunSupportEmptyListFails(t *testing.T) {
+	f := newFixture(t)
+	w := newWebFake(t)
+	old := fetchSleep
+	fetchSleep = func(time.Duration) {}
+	t.Cleanup(func() { fetchSleep = old })
+	cfg := f.config()
+	cfg.Support.ListURL = w.srv.URL + "/support_list.md"
+	cfg.Support.CategoryBase = w.srv.URL + "/categories"
+	cfg.Support.NpmSearchURL = w.srv.URL + "/search"
+	cfg.Support.GhContentsURL = w.srv.URL + "/contents"
+	cfg.Support.GhRawBase = w.srv.URL + "/data"
+	cfg.Support.NpmDownloadsBase = w.srv.URL + "/downloads/point/last-month"
+	if _, err := RunSupport(context.Background(), cfg, config.Secrets{}, f.paths, SupportOptions{Only: "python"}, f.log); err != nil {
+		t.Fatalf("先正常同步一次：%v", err)
+	}
+	st, err := OpenStore(f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var before int
+	// 上游清单的行来源记成 support_list（补充行记成 registry_only、上报的行记成 api_report）。
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM py_support WHERE source = 'support_list'`).Scan(&before); err != nil || before == 0 {
+		t.Fatalf("先数一遍上游清单的行：%v %d", err, before)
+	}
+
+	// 页面换了一种表格：列数不够，一行都解析不出来。
+	w.list = "| 库名 | 版本号 |\n|---|---|\n| numpy | 2.2.6 |\n"
+	report, err := RunSupport(context.Background(), cfg, config.Secrets{}, f.paths, SupportOptions{}, f.log)
+	if err == nil || report["ok"] != false {
+		t.Fatalf("一行都解析不出时这次运行应当失败：%v %v", err, report)
+	}
+	if e, _ := report["python_error"].(string); !strings.Contains(e, "解析结果为空") {
+		t.Errorf("失败的原因应当写明解析结果为空，得到 %q", e)
+	}
+	if report["npm"] == nil {
+		t.Errorf("这一路失败不影响 npm 那一路：%v", report)
+	}
+	var after int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM py_support WHERE source = 'support_list'`).Scan(&after); err != nil || after != before {
+		t.Errorf("失败的运行不应当改动库里的行：之前 %d 行，之后 %d 行（%v）", before, after, err)
+	}
+	last, _ := st.LastRun("support")
+	if last.Status != "failed" {
+		t.Errorf("运行记录应当是失败：%+v", last)
+	}
+	status, err := os.ReadFile(f.paths.StatusPath())
+	if err != nil || !strings.Contains(string(status), `"last_result": "failed"`) {
+		t.Errorf("状态文件里应当记成失败：%v %s", err, status)
 	}
 }

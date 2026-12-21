@@ -33,11 +33,11 @@ func (p Paths) StatusPath() string { return filepath.Join(p.RunDir, "status.json
 
 // 状态文件（设计第 5.3 节）：平台只读这个文件来显示各件事最近一次运行的情况，不调用组件的控制接口。
 const (
-	StatusSchemaVersion = 1    // 状态文件的版本；平台读到不认识的版本时按未知处理
+	StatusSchemaVersion = 1         // 状态文件的版本；平台读到不认识的版本时按未知处理
 	ResultRunning       = "running" // 运行中
 	ResultOK            = "ok"      // 成功结束
 	ResultFailed        = "failed"  // 出错结束
-	maxStatusError      = 500  // last_error 最多写多少个字符（按字符数，不按字节）
+	maxStatusError      = 500       // last_error 最多写多少个字符（按字符数，不按字节）
 )
 
 // jobOrder 是状态文件里各件事的顺序。
@@ -45,13 +45,13 @@ var jobOrder = []string{"support", "registry", "conan", "brew", "export"}
 
 // JobStatus 是状态文件里一件事的条目：最近一次运行的情况。
 type JobStatus struct {
-	LastRunID           string `json:"last_run_id"`                  // 运行编号
-	LastStartedAt       string `json:"last_started_at"`              // 开始时间，世界时，RFC 3339，精确到秒
-	LastResult          string `json:"last_result"`                  // running | ok | failed
-	LastEndedAt         string `json:"last_ended_at,omitempty"`      // 结束时间；运行中还没有
+	LastRunID           string `json:"last_run_id"`                     // 运行编号
+	LastStartedAt       string `json:"last_started_at"`                 // 开始时间，世界时，RFC 3339，精确到秒
+	LastResult          string `json:"last_result"`                     // running | ok | failed
+	LastEndedAt         string `json:"last_ended_at,omitempty"`         // 结束时间；运行中还没有
 	LastDurationSeconds int    `json:"last_duration_seconds,omitempty"` // 用时（秒）
-	LastError           string `json:"last_error,omitempty"`         // 错误摘要，最多 500 个字符
-	LastOutcome         string `json:"last_outcome,omitempty"`       // 导出这件事另有结论：unchanged（数据没有变）| changed（有变化）
+	LastError           string `json:"last_error,omitempty"`            // 错误摘要，最多 500 个字符
+	LastOutcome         string `json:"last_outcome,omitempty"`          // 导出这件事另有结论：unchanged（数据没有变）| changed（有变化）
 }
 
 // StatusDoc 是状态文件的完整内容。

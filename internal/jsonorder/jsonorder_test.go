@@ -72,12 +72,12 @@ func TestParseErrors(t *testing.T) {
 
 func TestEncodeSortedPythonStyle(t *testing.T) {
 	type row struct {
-		Name    string   `json:"name"`
-		Status  string   `json:"status"`
+		Name     string   `json:"name"`
+		Status   string   `json:"status"`
 		Category string   `json:"category"`
-		Version string   `json:"version"`
-		Extra   []string `json:"extra,omitempty"`
-		Hidden  string   `json:"-"`
+		Version  string   `json:"version"`
+		Extra    []string `json:"extra,omitempty"`
+		Hidden   string   `json:"-"`
 	}
 	type doc struct {
 		SchemaVersion int    `json:"schema_version"`
