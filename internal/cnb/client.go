@@ -2,11 +2,13 @@
 // ECS/backend/gateway/services/cnb_registry_client.py 与 cnb_sync_service.py。
 //
 // 与现行代码相同：接口失败不中断整个同步，记一条日志并按空结果处理。
+// 与现行代码不同：遇到 429、5xx 或连不上时先重试几次（见 get），一次失败不再直接丢掉这一项。
 package cnb
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -63,9 +65,81 @@ func (c *Client) CloseIdleConnections() { c.hc.CloseIdleConnections() }
 // HasToken 报告有没有配置令牌。没有令牌时请求不带认证信息，同步整个跳过。
 func (c *Client) HasToken() bool { return c.cfg.Token != "" }
 
-// get 发一个 GET 请求。状态码不是 200 时返回错误（调用方按空结果处理）。
-func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// get 发一个 GET 请求，返回应答的正文。状态码不是 200 时返回 StatusError。
+// 遇到 429（请求太多）、5xx 或连不上时重试：最多 maxAttempts 次，间隔逐次加长（1、2、4、8 秒）；
+// 应答在 Retry-After 里给了等待时间时按它等（最多 maxRetryAfter）。其余的状态码不重试。
+func (c *Client) get(ctx context.Context, u string) ([]byte, error) {
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			if err := c.pause(ctx, retryDelay(attempt-1, lastErr)); err != nil {
+				return nil, err
+			}
+		}
+		body, err := c.once(ctx, u)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil || !worthRetry(err) {
+			return nil, err
+		}
+		c.log.Warn("制品仓：请求没有成功，稍后重试", "url", u, "attempt", attempt, "err", err)
+	}
+	return nil, lastErr
+}
+
+// 一次请求最多试几次；等待时间的上限。
+const (
+	maxAttempts    = 5
+	maxBackoff     = 16 * time.Second
+	maxRetryAfter  = 60 * time.Second
+)
+
+// StatusError 是接口返回了不是 200 的状态码。
+type StatusError struct {
+	Code       int
+	RetryAfter time.Duration // 应答的 Retry-After；没有给时是 0
+}
+
+func (e StatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
+
+// worthRetry 报告一个错误值不值得再试：429、5xx、连不上算；其余状态码、调用方不再等了不算。
+func worthRetry(err error) bool {
+	var se StatusError
+	if errors.As(err, &se) {
+		return se.Code == http.StatusTooManyRequests || se.Code >= 500
+	}
+	return !errors.Is(err, context.Canceled)
+}
+
+// retryDelay 给出第 n 次重试之前等多久：应答给了 Retry-After 时按它等（有上限），否则从 1 秒起逐次加倍。
+func retryDelay(n int, cause error) time.Duration {
+	var se StatusError
+	if errors.As(cause, &se) && se.RetryAfter > 0 {
+		return min(se.RetryAfter, maxRetryAfter)
+	}
+	return min(time.Duration(1<<(n-1))*time.Second, maxBackoff)
+}
+
+// pause 等一段时间；等待中调用方不再等了时返回它的错误。
+func (c *Client) pause(ctx context.Context, d time.Duration) error {
+	done := make(chan struct{})
+	go func() {
+		c.cfg.Sleep(d)
+		close(done)
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return nil
+	}
+}
+
+// once 发一次请求。命令的参数与日志里不出现令牌：令牌只放在认证头里。
+func (c *Client) once(ctx context.Context, u string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +156,11 @@ func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		se := StatusError{Code: resp.StatusCode}
+		if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
+			se.RetryAfter = time.Duration(secs) * time.Second
+		}
+		return nil, se
 	}
 	return body, nil
 }
@@ -179,28 +257,36 @@ func (c *Client) ListAllPackages(ctx context.Context, slug, typ string, maxPages
 
 // GetPackageDetail 取一个包的详情。详情接口在应答外面套了一层 {<类型>: {...}}，这里去掉外层。失败时返回空。
 func (c *Client) GetPackageDetail(ctx context.Context, slug, typ, name string) map[string]any {
-	if !SupportedTypes[typ] {
-		return nil
-	}
-	u := fmt.Sprintf("%s/%s/-/packages/%s/%s", c.base(), url.PathEscape(slug), typ, url.PathEscape(name))
-	body, err := c.get(ctx, u)
+	d, err := c.PackageDetail(ctx, slug, typ, name)
 	if err != nil {
 		c.log.Warn("制品仓：取包详情失败", "registry", slug, "name", name, "err", err)
 		return nil
 	}
+	return d
+}
+
+// PackageDetail 取一个包的详情，失败时返回错误（接口返回 404 时是 StatusError，调用方据此判断制品仓里有没有这个包）。
+func (c *Client) PackageDetail(ctx context.Context, slug, typ, name string) (map[string]any, error) {
+	if !SupportedTypes[typ] {
+		return nil, fmt.Errorf("不支持的仓库类型 %s", typ)
+	}
+	u := fmt.Sprintf("%s/%s/-/packages/%s/%s", c.base(), url.PathEscape(slug), typ, url.PathEscape(name))
+	body, err := c.get(ctx, u)
+	if err != nil {
+		return nil, err
+	}
 	v, err := decodeJSON(body)
 	if err != nil {
-		c.log.Warn("制品仓：包详情的应答不是 JSON", "registry", slug, "name", name, "err", err)
-		return nil
+		return nil, fmt.Errorf("包详情的应答不是 JSON: %w", err)
 	}
 	data, ok := v.(map[string]any)
 	if !ok {
-		return nil
+		return nil, errors.New("包详情的应答不是一个对象")
 	}
 	if inner, ok := data[typ].(map[string]any); ok {
-		return inner
+		return inner, nil
 	}
-	return data
+	return data, nil
 }
 
 // GetPackageTags 翻页取一个包的全部版本标签（详情只给前几个，这个接口给全量）。最多 100 页，每页 100 个。

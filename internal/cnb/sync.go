@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -252,6 +253,31 @@ func PyRows(cfg Config, slug string, pkgs []Package) (rows []PyVersionRow, unnam
 		}
 	}
 	return rows, unnamed
+}
+
+// ErrNotFound 表示制品仓里没有这个包（详情接口返回 404）。
+var ErrNotFound = errors.New("制品仓里没有这个包")
+
+// FetchPackage 只取一个包：详情与全部版本标签（详情给的标签不全时再取全量）。
+// 只用于「只采集某一个包」的运行。制品仓里没有这个包时返回 ErrNotFound，其余失败返回取到的错误。
+func FetchPackage(ctx context.Context, c *Client, slug, name string) (Package, error) {
+	typ := TypeOfSlug(slug)
+	detail, err := c.PackageDetail(ctx, slug, typ, name)
+	if err != nil {
+		var se StatusError
+		if errors.As(err, &se) && se.Code == 404 {
+			return Package{}, ErrNotFound
+		}
+		return Package{}, err
+	}
+	p := Package{Name: name, Detail: detail}
+	p.Tags = TagsNewestFirst(detail)
+	if total, _ := AsInt(detail["tag_total"]); total > len(p.Tags) {
+		if tags := c.GetPackageTags(ctx, slug, typ, name); len(tags) > 0 {
+			p.Tags = tags
+		}
+	}
+	return p, nil
 }
 
 // SyncRegistry 同步一个仓库：先翻页取全部包名，再同时取每个包的详情；pypi 的包在详情给的标签不全时再取全量标签。

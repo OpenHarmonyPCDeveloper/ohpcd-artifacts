@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/cnb"
@@ -24,9 +26,57 @@ var ErrAlreadyRunning = errors.New("这件事已有运行在进行")
 
 // RegistryOptions 是 registry 这件事可调的项。
 type RegistryOptions struct {
-	Only         []string // 只同步这些仓库名；空表示设置文件里的全部仓库
+	Only         []string // 只处理这些项：仓库名（如 pypi）按定时运行的方式同步整个仓库；「仓库名/包名」（如 pypi/numpy）只采集这一个包。空表示设置文件里的全部仓库
 	SkipFiles    bool     // 不取文件列表页
 	RefetchFiles bool     // 标签没有变的包也重新取文件列表页
+}
+
+// MaxPackageItems 是一次运行里「仓库名/包名」这样的项最多有几个。
+const MaxPackageItems = 500
+
+// onlyTarget 是 Only 解析出来的两类项。
+type onlyTarget struct {
+	registries []string       // 要整个同步的仓库，按设置文件里的顺序
+	packages   []packageItem  // 只采集的包，按给出的顺序，不重复
+}
+
+// packageItem 是「仓库名/包名」的一项。
+type packageItem struct{ slug, name string }
+
+// parseOnly 解析 Only 的每一项。不认识的仓库、空的包名、包多于 MaxPackageItems 个时返回错误（控制接口按 400 回答）。
+func parseOnly(only, known []string) (onlyTarget, error) {
+	var t onlyTarget
+	seenReg := map[string]bool{}
+	// 先按设置文件里的顺序收仓库名。
+	for _, k := range known {
+		if slices.Contains(only, k) {
+			t.registries = append(t.registries, k)
+			seenReg[k] = true
+		}
+	}
+	seenPkg := map[packageItem]bool{}
+	for _, item := range only {
+		item = strings.TrimSpace(item)
+		if item == "" || seenReg[item] {
+			continue
+		}
+		slug, name, _ := strings.Cut(item, "/")
+		if !slices.Contains(known, slug) {
+			return t, fmt.Errorf("only 里的 %q 不认识：仓库 %s 没有配置", item, slug)
+		}
+		if name == "" || strings.Contains(name, "/") {
+			return t, fmt.Errorf("only 里的 %q 不认识：要写成「仓库名/包名」", item)
+		}
+		it := packageItem{slug: slug, name: name}
+		if !seenPkg[it] {
+			seenPkg[it] = true
+			t.packages = append(t.packages, it)
+		}
+	}
+	if len(t.packages) > MaxPackageItems {
+		return t, fmt.Errorf("一次最多只采集 %d 个包，给了 %d 个", MaxPackageItems, len(t.packages))
+	}
+	return t, nil
 }
 
 // FilesStats 是取文件列表页这一步的统计。
@@ -62,9 +112,13 @@ func RunRegistry(ctx context.Context, cfg config.Config, sec config.Secrets, p P
 }
 
 func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *store.Store, opts RegistryOptions, details *RegistryDetails, log *slog.Logger) (map[string]any, error) {
+	target, err := parseOnly(opts.Only, cfg.Registry.Registries)
+	if err != nil {
+		return reportOf(nil), err
+	}
 	targets := cfg.Registry.Registries
 	if len(opts.Only) > 0 {
-		targets = keepStrings(targets, opts.Only)
+		targets = target.registries
 	}
 	ccfg := cnb.Config{
 		APIBase:  cfg.Registry.APIBase,
@@ -82,6 +136,9 @@ func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *st
 		var results []cnb.Result
 		for _, slug := range targets {
 			results = append(results, cnb.Result{Slug: slug, Type: cnb.TypeOfSlug(slug), Error: "no token configured"})
+		}
+		for _, it := range target.packages {
+			results = append(results, cnb.Result{Slug: it.slug + "/" + it.name, Type: cnb.TypeOfSlug(it.slug), Error: "no token configured"})
 		}
 		return reportOf(results), errors.New("制品仓的令牌没有配置，同步跳过")
 	}
@@ -123,8 +180,26 @@ func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *st
 			"written", out.Result.Written, "skipped", out.Result.Skipped, "ok", out.Result.OK())
 	}
 
+	// 只采集给出的几个包：不扫整个仓库，不删除任何行。
+	if len(target.packages) > 0 {
+		single := syncPackages(ctx, st, ccfg, client, target.packages, details, log)
+		results = append(results, single...)
+		for _, r := range single {
+			if r.Pulled > 0 && cnb.TableOfType(r.Type) == "python_packages" {
+				pypiSynced = true
+			}
+		}
+	}
+
 	if pypiSynced && !opts.SkipFiles {
-		if err := storeFiles(ctx, cfg, st, opts, &details.Files, log); err != nil {
+		// 只给了包、没有给整个仓库时，文件列表页也只取这几个包的。
+		var names []string
+		if len(opts.Only) > 0 && len(target.registries) == 0 {
+			for _, it := range target.packages {
+				names = append(names, it.name)
+			}
+		}
+		if err := storeFiles(ctx, cfg, st, opts, names, &details.Files, log); err != nil {
 			return reportOf(results), err
 		}
 	}
@@ -174,6 +249,28 @@ func storeRegistry(ctx context.Context, st *store.Store, slug string, out cnb.Ou
 	}
 	defer tx.Rollback()
 
+	// 先把这个仓库里的包都记成「现在不在制品仓里」，下面写到的包再改回来。
+	// 这样不依赖时间：两次运行落在同一秒里也不会把已经下架的包当成还在。
+	if _, err := tx.ExecContext(ctx, `UPDATE registry_packages SET listed = 0 WHERE registry = ?`, slug); err != nil {
+		return 0, 0, err
+	}
+	for _, p := range out.Packages {
+		if p.Name == "" {
+			continue
+		}
+		if _, err := upsertPackage(ctx, tx, slug, p, now); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return rowsOf(slug, out.Result.Type, out.Packages)
+}
+
+// upsertPackage 写入或更新一个包与它的版本标签，返回这个包在库里的编号。
+// 详情取到了才替换版本标签；没取到时保留上一轮的。
+func upsertPackage(ctx context.Context, tx *sql.Tx, slug string, p cnb.Package, now string) (int64, error) {
 	const upsertPackage = `INSERT INTO registry_packages
 	    (registry, name, listed, description, pull_count, address, tag_total, detail_ok, tags_digest, first_seen, last_seen)
 	    VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -187,65 +284,102 @@ func storeRegistry(ctx context.Context, st *store.Store, slug string, out cnb.Ou
 	    (package_id, name, push_at, pull_count, pusher, description, first_seen, last_seen)
 	    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 
-	// 先把这个仓库里的包都记成「现在不在制品仓里」，下面写到的包再改回来。
-	// 这样不依赖时间：两次运行落在同一秒里也不会把已经下架的包当成还在。
-	if _, err := tx.ExecContext(ctx, `UPDATE registry_packages SET listed = 0 WHERE registry = ?`, slug); err != nil {
-		return 0, 0, err
+	description := cnb.AsString(p.Detail["desc"])
+	if description == "" {
+		description = cnb.AsString(p.ListItem["description"])
 	}
-	for _, p := range out.Packages {
-		if p.Name == "" {
-			continue
-		}
-		description := cnb.AsString(p.Detail["desc"])
-		if description == "" {
-			description = cnb.AsString(p.ListItem["description"])
-		}
-		pull, ok := cnb.AsInt(p.Detail["pull_count"])
-		if !ok {
-			pull, _ = cnb.AsInt(p.ListItem["pull_count"])
-		}
-		tagTotal, _ := cnb.AsInt(p.Detail["tag_total"])
-		detailOK := 0
-		if len(p.Detail) > 0 {
-			detailOK = 1
-		}
-		var id int64
-		err := tx.QueryRowContext(ctx, upsertPackage, slug, p.Name, description, pull,
-			cnb.AsString(p.Detail["address"]), tagTotal, detailOK, cnb.TagsDigest(p.Tags), now, now).Scan(&id)
-		if err != nil {
-			return 0, 0, fmt.Errorf("写入制品仓的包 %s: %w", p.Name, err)
-		}
-		// 详情取到了才替换版本标签；没取到时保留上一轮的。
-		if len(p.Detail) == 0 {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, deleteVersions, id); err != nil {
-			return 0, 0, fmt.Errorf("替换 %s 的版本标签: %w", p.Name, err)
-		}
-		for _, t := range p.Tags {
-			pullTag, _ := cnb.AsInt(t["pull_count"])
-			if _, err := tx.ExecContext(ctx, insertVersion, id, cnb.AsString(t["name"]),
-				cnb.AsString(cnb.AsMap(t["last_pusher"])["push_at"]), pullTag,
-				cnb.ExtractPusher(p.Detail, t), cnb.AsString(t["desc"]), now, now); err != nil {
-				return 0, 0, fmt.Errorf("写入 %s 的版本标签: %w", p.Name, err)
-			}
+	pull, ok := cnb.AsInt(p.Detail["pull_count"])
+	if !ok {
+		pull, _ = cnb.AsInt(p.ListItem["pull_count"])
+	}
+	tagTotal, _ := cnb.AsInt(p.Detail["tag_total"])
+	detailOK := 0
+	if len(p.Detail) > 0 {
+		detailOK = 1
+	}
+	var id int64
+	err := tx.QueryRowContext(ctx, upsertPackage, slug, p.Name, description, pull,
+		cnb.AsString(p.Detail["address"]), tagTotal, detailOK, cnb.TagsDigest(p.Tags), now, now).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("写入制品仓的包 %s: %w", p.Name, err)
+	}
+	if len(p.Detail) == 0 {
+		return id, nil
+	}
+	if _, err := tx.ExecContext(ctx, deleteVersions, id); err != nil {
+		return 0, fmt.Errorf("替换 %s 的版本标签: %w", p.Name, err)
+	}
+	for _, t := range p.Tags {
+		pullTag, _ := cnb.AsInt(t["pull_count"])
+		if _, err := tx.ExecContext(ctx, insertVersion, id, cnb.AsString(t["name"]),
+			cnb.AsString(cnb.AsMap(t["last_pusher"])["push_at"]), pullTag,
+			cnb.ExtractPusher(p.Detail, t), cnb.AsString(t["desc"]), now, now); err != nil {
+			return 0, fmt.Errorf("写入 %s 的版本标签: %w", p.Name, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, err
-	}
+	return id, nil
+}
 
-	if cnb.TableOfType(out.Result.Type) == "python_packages" {
-		rows, n := cnb.PyRows(cnb.Config{}, slug, out.Packages)
+// rowsOf 数出一批包将要写进平台表的行数（python_packages 每个版本一行，reg_packages 每个包一行）。
+func rowsOf(slug, typ string, pkgs []cnb.Package) (written, unnamed int, err error) {
+	if cnb.TableOfType(typ) == "python_packages" {
+		rows, n := cnb.PyRows(cnb.Config{}, slug, pkgs)
 		return len(rows), n, nil
 	}
-	count := 0
-	for _, p := range out.Packages {
+	for _, p := range pkgs {
 		if _, ok := cnb.MapToRegRow(cnb.Config{}, slug, p.ListItem, p.Detail); ok {
-			count++
+			written++
 		}
 	}
-	return count, 0, nil
+	return written, 0, nil
+}
+
+// syncPackages 只采集给出的几个包：取每一个包的详情与全部版本标签，写进自己的库与平台表的映像。
+// 不扫整个仓库，不删除任何行。制品仓里没有这个包时，这一项的结果里写明，运行照常进行。
+func syncPackages(ctx context.Context, st *store.Store, ccfg cnb.Config, client *cnb.Client, items []packageItem, details *RegistryDetails, log *slog.Logger) []cnb.Result {
+	now := store.UTC(time.Now())
+	results := make([]cnb.Result, 0, len(items))
+	for _, it := range items {
+		res := cnb.Result{Slug: it.slug + "/" + it.name, Type: cnb.TypeOfSlug(it.slug)}
+		p, err := cnb.FetchPackage(ctx, client, it.slug, it.name)
+		switch {
+		case errors.Is(err, cnb.ErrNotFound):
+			res.Error = cnb.ErrNotFound.Error()
+		case err != nil:
+			res.Error = "detail failed: " + err.Error()
+		default:
+			res.Pulled = 1
+			tx, err := st.DB().BeginTx(ctx, nil)
+			var unnamed int
+			if err == nil {
+				_, err = upsertPackage(ctx, tx, it.slug, p, now)
+				if err == nil {
+					err = tx.Commit()
+				} else {
+					tx.Rollback()
+				}
+			}
+			if err != nil {
+				res.Error = "db write failed: " + err.Error()
+			} else {
+				var written int
+				written, unnamed, err = rowsOf(it.slug, res.Type, []cnb.Package{p})
+				if err == nil {
+					res.Written = written
+					_, err = WriteRegistryImage(ctx, st, ccfg, it.slug, cnb.Outcome{Result: res, Packages: []cnb.Package{p}}, false, now)
+				}
+				if err != nil {
+					res.Error = "db write failed: " + err.Error()
+				} else if cnb.TableOfType(res.Type) == "python_packages" {
+					details.UnnamedVersions += unnamed
+					details.PythonRows += written
+				}
+			}
+		}
+		results = append(results, res)
+		log.Info("采集一个包", "registry", it.slug, "package", it.name, "written", res.Written, "ok", res.OK())
+	}
+	return results
 }
 
 // fileTarget 是文件列表页要处理的一个包。
@@ -258,12 +392,20 @@ type fileTarget struct {
 	filesStatus     string // 上次取页面的结果
 }
 
-// storeFiles 取 pypi 仓每个包的文件列表页，写进自己的库。
+// storeFiles 取 pypi 仓每个包的文件列表页，写进自己的库。names 不为空时只处理这几个包。
 // 标签没有变、上次取到了、距上次不满设置的小时数的包不再取，沿用上一轮的文件。
 // 页面没取到的包保留上一轮的文件，下一轮再取。
-func storeFiles(ctx context.Context, cfg config.Config, st *store.Store, opts RegistryOptions, stats *FilesStats, log *slog.Logger) error {
-	rows, err := st.DB().QueryContext(ctx, `SELECT id, name, tags_digest, files_tags_digest, files_checked_at, files_status
-	    FROM registry_packages WHERE registry = 'pypi' AND listed = 1 ORDER BY name`)
+func storeFiles(ctx context.Context, cfg config.Config, st *store.Store, opts RegistryOptions, names []string, stats *FilesStats, log *slog.Logger) error {
+	query := `SELECT id, name, tags_digest, files_tags_digest, files_checked_at, files_status
+	    FROM registry_packages WHERE registry = 'pypi' AND listed = 1`
+	args := []any{}
+	if len(names) > 0 {
+		query += ` AND name IN (` + strings.Repeat("?,", len(names)-1) + `?)`
+		for _, n := range names {
+			args = append(args, n)
+		}
+	}
+	rows, err := st.DB().QueryContext(ctx, query+` ORDER BY name`, args...)
 	if err != nil {
 		return err
 	}
@@ -425,19 +567,6 @@ func withinHours(t string, hours int, now time.Time) bool {
 		return false
 	}
 	return now.Sub(parsed) < time.Duration(hours)*time.Hour
-}
-
-func keepStrings(all, keep []string) []string {
-	var out []string
-	for _, s := range all {
-		for _, k := range keep {
-			if s == k {
-				out = append(out, s)
-				break
-			}
-		}
-	}
-	return out
 }
 
 func firstNonEmpty(a, b string) string {

@@ -26,11 +26,12 @@ type fixture struct {
 	log      *slog.Logger
 	pypiList []map[string]any
 	pages    map[string]string // 包名 → 文件列表页
+	missing  map[string]bool   // 详情接口对它回答 404 的包名
 	authSeen bool
 }
 
 func newFixture(t *testing.T) *fixture {
-	f := &fixture{pages: map[string]string{}, log: slog.New(slog.NewTextHandler(&strings.Builder{}, nil))}
+	f := &fixture{pages: map[string]string{}, missing: map[string]bool{}, log: slog.New(slog.NewTextHandler(&strings.Builder{}, nil))}
 	f.cnb = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _, f.authSeen = r.BasicAuth()
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
@@ -47,6 +48,10 @@ func newFixture(t *testing.T) *fixture {
 		}
 		if strings.HasSuffix(r.URL.Path, "/-/tags") {
 			w.Write([]byte(`{"pypi": []}`))
+			return
+		}
+		if f.missing[name] {
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		var tags []any

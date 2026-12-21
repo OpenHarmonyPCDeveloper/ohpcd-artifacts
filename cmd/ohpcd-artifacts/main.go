@@ -1,7 +1,8 @@
 // Command ohpcd-artifacts 是制品采集组件：采集语言运行时制品与三方库的数据，生成发布集。
 //
-//	ohpcd-artifacts registry [--only pypi,conan] [--skip-files] [--refetch-files]
+//	ohpcd-artifacts registry [--only pypi,conan,pypi/numpy] [--skip-files] [--refetch-files]
 //	    同步制品仓的各个仓库，并取 pypi 包的文件列表页。只写组件自己的库。
+//	    --only 里的一项是仓库名时同步整个仓库；是「仓库名/包名」时只采集这一个包，不删除任何行。
 //	ohpcd-artifacts support [--only python|npm]
 //	    上游适配清单、npm 清单、每日快照与热门制品统计。只写组件自己的库。
 //	ohpcd-artifacts conan
@@ -51,7 +52,7 @@ func main() {
 	var skipFiles, refetchFiles, noPush bool
 	switch job {
 	case "registry":
-		fs.StringVar(&only, "only", "", "只同步这些仓库名，逗号分隔")
+		fs.StringVar(&only, "only", "", "只处理这些项，逗号分隔：仓库名（如 pypi）或「仓库名/包名」（如 pypi/numpy）")
 		fs.BoolVar(&skipFiles, "skip-files", false, "不取文件列表页")
 		fs.BoolVar(&refetchFiles, "refetch-files", false, "标签没有变的包也重新取文件列表页")
 	case "support":
@@ -154,7 +155,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `用法：ohpcd-artifacts <子命令> [选项]
 
 子命令：
-  registry   同步制品仓的各个仓库，并取 pypi 包的文件列表页
+  registry   同步制品仓的各个仓库，并取 pypi 包的文件列表页（--only pypi 或 pypi/numpy）
   support    上游适配清单、npm 清单、每日快照、热门制品（--only python 或 npm）
   conan      Conan 采集
   brew       brew 配方同步
