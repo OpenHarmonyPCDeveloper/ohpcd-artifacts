@@ -1,30 +1,214 @@
 # ohpcd-artifacts
 
-制品采集组件的仓库：把「语言运行时制品与三方库」的数据采集做成可以单独运行、单独发布的组件。
+制品采集组件的仓库：采集「语言运行时制品与三方库」的数据，生成发布集。可以单独运行、单独发布。
 
-现阶段仓库里只有 **contractcheck**——按《制品数据发布格式 约定》核对发布集的程序。发布集指 distro 仓库 `data` 分支 `catalog/` 下的 6 个文件，加上网关对外提供的发现文档（`discovery.json`）。
+仓库里有两个程序：
+
+| 程序 | 做什么 |
+|---|---|
+| `ohpcd-artifacts` | 采集制品仓、支持列表、npm 清单、Conan、brew 配方；导出发布集；并行运行期间与旧采集比对；在本机的控制套接字上接收平台的调用 |
+| `contractcheck` | 按《制品数据发布格式 约定》核对发布集。发布集指 distro 仓库 `data` 分支 `catalog/` 下的 6 个文件，加上网关对外提供的发现文档（`discovery.json`） |
 
 ## 组成
 
 | 路径 | 内容 |
 |---|---|
-| `cmd/contractcheck` | 命令行程序 |
-| `internal/schema` | JSON Schema 子集的解释器（只支持三份模式文件用到的关键字） |
-| `internal/schemas` | distro 仓库 `schema/` 下三份模式文件的副本；来源的提交号、git blob 编号与 SHA-256 记在 `sources.json` |
-| `internal/contract` | 格式核对、发布集一致性核对、基线核对、两批文件的比较 |
-| `internal/readers` | 各读方解析规则的 Go 转写（DevBox 的六个目录服务与清单读取、PolarisTerm、门户网页、网关） |
-| `testdata/published/data-b6cfe75` | 固定下来的一批发布文件（6 个），以及它的 `baseline.json` 与 `fingerprints.json` |
-| `testdata/published/data-b6cfe75-prev` | 数据分支上固定下来那一批的前一批（6 个文件），用来测试相邻两批的比较 |
-| `testdata/samples` | 样例：`valid`（有效样例）、`extended`（加了字段）、`incompatible/`（不兼容的反例）与 `incompatible.json`（每个反例应当得出的结论） |
+| `cmd/ohpcd-artifacts` | 采集组件的命令行程序 |
+| `cmd/contractcheck` | 核对发布集的命令行程序 |
+| `internal/config` | 设置文件与环境变量里的凭据 |
+| `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`serve`；运行记录、文件锁、状态文件 |
+| `internal/store` | 组件自己的库（SQLite，表结构在 `schema_1.sql`、`schema_2.sql`） |
+| `internal/cnb`、`internal/pipindex`、`internal/wheel` | 制品仓接口的客户端；pip 索引文件列表页的读取；wheel 文件名的解析 |
+| `internal/platform` | 平台 9 张表的列定义，逐行比较两边的内容，连接平台的库（只读） |
+| `internal/catalog`、`internal/jsonorder` | 生成发布集里的清单；保持键顺序的 JSON 读写 |
+| `internal/fetch` | 带重试的 HTTP GET |
+| `internal/schema`、`internal/schemas`、`internal/contract`、`internal/readers` | 约定核对用到的那一部分：JSON Schema 子集的解释器、三份模式文件的副本、格式与兼容性核对、各读方解析规则的 Go 转写 |
+| `testdata/published`、`testdata/samples` | 固定下来的两批发布文件与样例（见「测试」一节） |
 | `tools/mksamples` | 从固定下来的那一批生成样例的程序 |
 
 ## 用法
 
-在仓库根目录运行（Go 1.22 及以上）。
+在仓库根目录编译（Go 1.27 及以上）：
 
 ```sh
+go build -o ohpcd-artifacts ./cmd/ohpcd-artifacts
 go build -o contractcheck ./cmd/contractcheck
+```
 
+### 子命令
+
+| 子命令 | 做什么 | 写什么 |
+|---|---|---|
+| `registry` | 同步制品仓的各个仓库，并取 pypi 包的文件列表页。`--only` 取其中几项；`--skip-files` 不取文件列表页；`--refetch-files` 全部重新取 | 只写组件自己的库 |
+| `support` | 上游支持列表、npm 清单、每日快照、热门制品统计。`--only python` 或 `--only npm` 只做其中一个源 | 只写组件自己的库 |
+| `conan` | 在本机调用 conan 命令行列出 Conan 制品仓里的包 | 只写组件自己的库 |
+| `brew` | 更新 brew 配方仓库的检出，运行仓库里的脚本生成配方清单，写入官方配方清单的条数 | 配方仓库的检出、配方清单文件；库里只记运行记录 |
+| `export` | 生成发布集：数据有变化的文件才换；`--no-push` 只生成、比较，不推送 | 组件自己的检出发往 `data` 分支（设置里允许推送时）、指纹文件 |
+| `compare` | 把组件将要写进平台表的内容与旧采集写进平台表的内容逐表比较 | 不写任何库；只读平台的表 |
+| `serve` | 在本机的控制套接字上接收平台的调用（见「控制接口」一节） | 组件自己的库、运行记录、状态文件 |
+
+每个子命令都接受：
+
+```sh
+--config <设置文件>     默认 /etc/ohpcd-artifacts/config.yaml
+--data-dir <数据目录>   默认 /var/lib/ohpcd-artifacts
+--run-dir <运行时目录>  默认 /run/ohpcd-artifacts（状态文件、控制套接字）
+```
+
+例子（地址、令牌、用户名一律按实际环境填写，不写进命令）：
+
+```sh
+ohpcd-artifacts registry --only pypi/numpy --config <设置文件> --data-dir <数据目录> --run-dir <运行时目录>
+ohpcd-artifacts registry --only conan,pypi/numpy
+ohpcd-artifacts support --only npm
+ohpcd-artifacts export --no-push
+ohpcd-artifacts compare
+ohpcd-artifacts serve
+```
+
+退出码：
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 成功。`compare` 表示没有要解释的差别；`serve` 表示正常退出（空闲退出，或收到停止的请求） |
+| 1 | 出错。`compare` 还表示有要解释的差别（差别不是出错；出错时标准错误输出里有「compare 出错」） |
+| 2 | 用法不对 |
+| 3 | 这件事已有运行在进行（文件锁被占用）。`serve` 不用这个退出码：同一件事已在运行时，它回 `409` |
+
+每次运行的标准输出是一份 JSON（`result`，有的带 `details`、`elapsed_seconds`；`serve` 不输出）；日志写在标准错误输出。
+
+### 同一件事只跑一个
+
+每件事开始时给自己的事加文件锁（数据目录下的 `lock/<事名>.lock`），锁文件里记着进程号。已有运行在进行时，新的一次直接退出，退出码 3，不写运行记录。进程被强制结束的那一次运行，在下一次运行这件事时记成「中断」。
+
+## 设置与凭据
+
+设置文件是 YAML，只放不敏感的项；没有写的项取默认值。文件不存在时全部取默认值。
+
+| 键 | 默认值 | 内容 |
+|---|---|---|
+| `registry.group`、`registry.api_base`、`registry.web_base`、`registry.username` | `OpenHarmonyPCDeveloper`、`https://api.cnb.cool`、`https://cnb.cool`、`cnb` | 制品仓所在的组、接口与网页端的基地址、HTTP Basic 认证的用户名 |
+| `registry.registries` | `[conan, pypi]` | 要同步的仓库名 |
+| `registry.purge_registries` | `[pypi]` | 允许删除列表里已经没有的行的仓库名 |
+| `registry.page_size`、`registry.timeout_seconds`、`registry.detail_threads` | `50`、`30`、`10` | 列包接口每页的条数、单个请求的超时（秒）、同时取包详情的个数 |
+| `files.index_base` | `https://pypi.cnb.cool/OpenHarmonyPCDeveloper/pypi/-/packages/simple` | pip 索引的基地址（到 `simple` 为止） |
+| `files.threads`、`files.timeout_seconds` | `4`、`30` | 同时取文件列表页的个数、单个请求的超时（秒） |
+| `support.list_url`、`support.category_base`、`support.npm_search_url`、`support.gh_contents_url`、`support.gh_raw_base`、`support.npm_downloads_base` | 见 `internal/config` 的 `Default()` | 上游支持列表、分类文件、npm 搜索接口、无需适配清单的目录与原始文件、npm 下载量接口的地址 |
+| `support.timeout_seconds` | `30` | 单个请求的超时（秒） |
+| `conan.binary`、`conan.remote` | `conan`、`ohpcd` | conan 可执行文件、conan 里配置好的 remote 的名字 |
+| `brew.repo_url`、`brew.repo_dir`、`brew.out_path`、`brew.gen_script` | `https://gitcode.com/OpenHarmonyPCDeveloper/ohpcd-brew.git`、`/opt/ohpcd-brew`、`/opt/ohpcd-data/brew-manifest.json`、`tools/gen_manifest.py` | 配方仓库、检出到本机的目录、生成出来的配方清单、仓库里生成清单的脚本 |
+| `brew.python`、`brew.core_jws_url`、`brew.timeout_secs` | `python3`、`https://harmonybrew.atomgit.com/api/formula.jws.json`、`120` | 运行脚本的 Python、官方配方清单的地址、取官方清单的超时（秒） |
+| `export.repo_url`、`export.branch`、`export.repo_slug` | `https://gitcode.com/OpenHarmonyPCDeveloper/distro.git`、`data`、`OpenHarmonyPCDeveloper/distro` | distro 仓库；组件从这里取 `data` 分支上一批的文件，也推送到这里；指纹文件里记的仓库名 |
+| `export.distro_dir` | `/opt/ohpcd-distro` | distro 仓库的检出，生成 `manifest.json` 与 brew 签名文件的两个脚本在这里 |
+| `export.checkout_dir` | `/var/lib/ohpcd-artifacts/distro-data` | 组件自己的检出（推送 `data` 分支用） |
+| `export.commit_name`、`export.commit_email`、`export.python` | `OHPCD Bot`、`bot@ohpcd.atomgit.com`、`python3` | 推送 `data` 分支时的提交人与邮箱；运行 distro 仓库里脚本的 Python |
+| `export.brew_manifest`、`export.brew_manifest_2` | `/opt/ohpcd-data/brew-manifest.json`、`/opt/ohpcd-brew/manifest.json` | 生成 brew 签名文件用的配方清单；前一个没有时用的备用清单 |
+| `export.include_wheels` | `false` | 是否生成 `python-wheels.json.gz` |
+| `export.push` | 推送 | 导出后推不推送。没有写时推送；写 `false` 时只生成、比较（与 `--no-push` 相同） |
+
+凭据只从环境变量读，不写进设置文件，也不进命令的参数：
+
+| 环境变量 | 哪些子命令用 | 内容 |
+|---|---|---|
+| `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN` | `registry`、`support`、`serve` | 制品仓的认证。令牌没有配置时 `registry` 这件事失败 |
+| `CNB_PURGE_REGISTRIES` | `registry`、`serve` | 逗号分隔的仓库名；写了就覆盖设置里的 `registry.purge_registries` |
+| `OHPCD_DB_URL` | `compare` | 平台数据库的连接串。没有设置时 `compare` 出错 |
+| `OHPCD_GIT_PUSH_TOKEN` | `export` | 推送 `data` 分支的令牌；git 的凭据助手从这里取。仓库地址是 `http…` 而令牌没有配置时，这一次不推送并报错 |
+| `BREW_JWS_PRIVATE_KEY` | `export` | 生成 brew 签名文件的脚本用的私钥 |
+| `DISCOVERY_FINGERPRINTS_PATH` | `export` | 指纹文件的位置。没有设置时不写指纹文件 |
+| `OHPCD_ARTIFACTS_CONTROL_TOKEN` | `serve` | 控制接口的令牌（见「控制接口」一节） |
+
+## 每件事的细节
+
+- `registry`：按 `registry.registries` 逐个仓库列出全部包，逐个取详情，写制品仓的版本与包。在 `registry.purge_registries` 里的仓库，列表里已经没有的行按保护规则删除。`--only` 的每一项是一个仓库名（同步整个仓库），或「仓库名/包名」（只采集这一个包，不删除任何行）；「仓库名/包名」一次最多 500 项。文件列表页：版本标签变了的包、上一轮没取到的包每一轮都取；版本标签没有变的包每天（世界时）第一次运行时也取一次，当天已经取到的不再取。每轮日志里有一行「文件列表页取完」，带 `checked`、`skipped`、`failed` 三个数。调用制品仓接口与取文件列表页时遇到 429、5xx 或连不上，最多试 5 次，间隔逐次加长（1、2、4、8 秒），应答给了 `Retry-After` 时按它等，最多 60 秒。
+- `support`：两个源各自处理失败，一个失败不影响另一个，但只要有一个失败这次运行就记成失败；热门制品统计失败只记日志。读上游支持列表的表格时只取前 5 列，之后多出来的列不取。
+- `conan`：运行 `conan list '*' -r <conan.remote> -f json`。制品仓的登录信息在 conan 自己的配置里，组件不读。
+- `brew`：配方仓库的检出不存在时克隆，存在时更新到远端的最新提交；运行 `brew.gen_script` 生成 `brew.out_path`。
+- `export`：生成四个清单（`python-status.json.gz`、`python-packages.json.gz`、`npm-packages.json.gz`、`conan-packages.json.gz`；设置 `export.include_wheels` 时加 `python-wheels.json.gz`），调用 distro 检出里的 `tools/gen_manifest.py` 生成 `manifest.json`，调用 `tools/gen_brew_jws.py` 生成 `ohpcd-brew-formula.jws.json`。每个文件与 `data` 分支上一批比较：没有变的沿用上一批的文件，有变化的才换；`manifest.json` 与 brew 签名文件的两步出错时记为「跳过」。指纹只在有变化时才变；指纹文件只在指纹变化时重写，位置由 `DISCOVERY_FINGERPRINTS_PATH` 给出。推送时只提交换掉的文件。清单顶层的 `note` 只是说明文字，比较时不看它。
+- `compare`：组件这一边是库里 8 张表的映像，加上由 `registry_files` 得出的 `python_wheels`（平台标记是 `ohos_aarch64` 的 wheel）；平台那一边是对应的 9 张表。逐表比较每一行、每一列。时间列不比；平台上有而组件没有的行里，版本写作 `latest` 的行算允许的差别；`python_wheels` 不比 `size`；平台上是空的、现在也没有别的程序写的表不算差别。对平台的库只在只读事务里查询。标准错误输出里每张表一行，最后是要解释的差别的行数。
+
+## 数据目录、运行记录与状态文件
+
+| 位置 | 内容 |
+|---|---|
+| `<数据目录>/artifacts.db` | 组件自己的库。`runs` 表记每件事每次运行（编号、开始与结束时间、结果、输入与输出的指纹、错误摘要）；其余的表是采集结果与平台表的映像 |
+| `<数据目录>/lock/<事名>.lock` | 文件锁，内容是持有锁的进程号 |
+| `<数据目录>/distro-data/`（`export.checkout_dir`） | 组件自己的检出，推送 `data` 分支用 |
+| `<运行时目录>/status.json` | 状态文件（见下表）。写法是先写同目录下的 `status.json.tmp`，再改名成 `status.json` |
+| `<运行时目录>/control.sock` | 控制套接字（见「控制接口」一节） |
+
+运行编号由三段用连字符连接：开始时间（世界时，形如 `20261221T013705Z`）、事名、4 个十六进制字符的随机串。`runs` 表里一次运行的状态是 `running`、`ok`、`failed`、`interrupted` 之一；`export` 的运行另有一个结论，`unchanged`（数据没有变）或 `changed`（有变化）。
+
+状态文件的内容（时间是世界时，RFC 3339，精确到秒）：
+
+| 位置 | 键 | 内容 |
+|---|---|---|
+| 顶层 | `schema_version` | 现在是 `1` |
+| 顶层 | `updated_at` | 这份文件的写入时间 |
+| 顶层 | `jobs` | 一个对象。键是事情的名字（`support`、`registry`、`conan`、`brew`、`export`），值是下面各行组成的一项 |
+| 每件事 | `last_run_id` | 最近一次运行的编号 |
+| 每件事 | `last_started_at` | 最近一次运行的开始时间 |
+| 每件事 | `last_result` | `running`（正在运行）、`ok`、`failed` 之一 |
+| 每件事 | `last_ended_at` | 最近一次运行的结束时间。正在运行时没有这个键 |
+| 每件事 | `last_duration_seconds` | 最近一次运行的用时，单位秒。正在运行时没有这个键 |
+| 每件事 | `last_error` | 失败时的错误摘要，最多 500 个字符。没有失败时没有这个键 |
+| 每件事 | `last_outcome` | 只有 `export` 有：`unchanged`（数据没有变）或 `changed`（有变化） |
+
+```json
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-21T06:40:19Z",
+  "jobs": {
+    "registry": {
+      "last_run_id": "20261221T060001Z-registry-3f9a",
+      "last_started_at": "2026-12-21T06:00:01Z",
+      "last_result": "ok",
+      "last_ended_at": "2026-12-21T06:03:40Z",
+      "last_duration_seconds": 219
+    },
+    "export": {
+      "last_run_id": "20261221T064005Z-export-8c21",
+      "last_started_at": "2026-12-21T06:40:05Z",
+      "last_result": "ok",
+      "last_ended_at": "2026-12-21T06:40:19Z",
+      "last_duration_seconds": 14,
+      "last_outcome": "unchanged"
+    }
+  }
+}
+```
+
+进程被强制结束时，那一次运行的结束时间写不进去，条目停在 `last_result` 是 `running`、没有 `last_ended_at` 的样子。读的一方看到 `running` 而开始时间已经过去很久，按中断看待。
+
+## 控制接口
+
+`serve` 在本机的 Unix 域套接字上讲 HTTP/1.1，不监听 TCP 端口。
+
+| 项 | 取值 |
+|---|---|
+| 套接字的路径 | `<运行时目录>/control.sock`，默认 `/run/ohpcd-artifacts/control.sock` |
+| 怎样建立 | `serve` 自己建立套接字（权限 `0600`，退出时删除）。由 systemd 的套接字单元启动时（文件描述符 3，`LISTEN_FDS=1`），用交来的那个套接字 |
+| 何时退出 | 没有连接、也没有自己启动的运行在进行时，120 秒后退出；收到 `SIGTERM` 或 `SIGINT` 时结束，这时它里面正在进行的运行记成中断 |
+| 鉴权 | 请求头 `Authorization: Bearer <令牌>`。令牌从环境变量 `OHPCD_ARTIFACTS_CONTROL_TOKEN` 读；比较用恒定时间的办法。没有配置令牌时拒绝一切请求并记下错误；令牌不对时回 `401` |
+
+请求与应答（请求体与应答体都是 JSON）：
+
+| 请求 | 应答 |
+|---|---|
+| `POST /v1/runs`，请求体 `{"job": "registry", "only": ["pypi"], "wait_seconds": 20}`。`job` 现在只有 `registry`；`only` 可以省略，表示全部仓库，每一项是一个仓库名（如 `pypi`）或「仓库名/包名」（如 `pypi/numpy`）；`wait_seconds` 取 0 到 300，省略时是 0 | 运行完成：`200`，`{"run_id": "…", "job": "registry", "state": "succeeded", "started_at": "…", "finished_at": "…", "result": {…}}`。到了 `wait_seconds` 还在运行：`202`，`{"run_id": "…", "job": "registry", "state": "running", "started_at": "…"}`。同一件事已经在运行：`409`，`{"error": "already_running", "run_id": "…", "started_at": "…"}`，其中 `run_id` 是正在运行的那一次。请求不合法：`400`。没带令牌或令牌不对：`401`。运行本身出错：`500`，`{"error": "run_failed", "run_id": "…", "started_at": "…", "message": "…"}`，这次运行在 `runs` 表里记成失败，之后按编号查是 `failed`。组件没有配置令牌：`500`，`{"error": "not_configured"}`。其余组件内部出错：`500` |
+| `GET /v1/runs/{run_id}` | `200`，内容与上面运行完成的应答相同，`state` 是 `running`、`succeeded`、`failed` 或 `interrupted`；`failed` 与 `interrupted` 时带 `error`，没有 `result`。编号不存在：`404` |
+| `GET /v1/status` | `200`，每件事的上次开始时间、上次结束时间、上次结果，与状态文件的内容相同 |
+
+- `result` 的结构：`ok`、`total_pulled`、`total_written`、`total_skipped`、`total_purged`、`registries`。`registries` 里每个仓库一项：`slug`、`type`、`pulled`、`written`、`purged`、`error`。
+- 出错与不合法的应答体都是 `{"error": "<代号>", "message": "<原因>"}`，有的带 `run_id`、`started_at`；代号是 `bad_request`、`unauthorized`、`already_running`、`run_failed`、`not_configured`、`internal_error`、`not_found`、`method_not_allowed`。
+- 请求在启动运行之前核对：请求体不是 JSON、`job` 不是 `registry`、`only` 里有不认识的项、`wait_seconds` 越界、请求体超过 64 KiB，都回答 `400`，不启动运行，库里不留运行的记录。读请求头与请求体最多 10 秒。
+- 等待运行期间调用方断开，不取消运行。
+- 一条连接上 30 秒没有请求时，组件关掉这条连接。调用方每次请求用一条新的连接，或者在自己的连接被组件关掉以后重新连接再发。
+- 按编号查询时，记成「运行中」的运行是不是还在进行，看锁文件里的进程号：进程还在就是 `running`，已经不在了就是 `interrupted`；锁文件里没有进程号或读不出来时，按 `running` 回答。
+
+## contractcheck
+
+```sh
 # 核对一个目录里的发布集：每个文件的格式，以及指纹与文件是否一致
 ./contractcheck check-set --dir <目录>
 
@@ -54,14 +238,19 @@ go build -o contractcheck ./cmd/contractcheck
 | 不兼容 | 少了文件或键、改了类型、不符合模式文件、读方读不到或不接受 |
 | 基线有问题 | 旧的一批读不了 |
 
-## 测试与样例
+## 测试
 
 ```sh
-go vet ./... && go test ./...
-go run ./tools/mksamples   # 重新生成 testdata/samples
+gofmt -l .                # 不列出任何文件
+go vet ./...
+go test ./...
+GOOS=linux go vet ./...   # 文件锁的一段在 Windows 上不编译，改到它时再看一遍 Linux 的
+go run ./tools/mksamples  # 重新生成 testdata/samples
 ```
 
-测试覆盖约定里的检查用例：
+`testdata/published/data-b6cfe75` 是固定下来的一批发布文件（6 个）与它的 `baseline.json`、`fingerprints.json`；`data-b6cfe75-prev` 是它的前一批，用来测试相邻两批的比较。`testdata/samples` 里有 `valid`（有效样例）、`extended`（加了字段）、`incompatible/`（不兼容的反例）与 `incompatible.json`（每个反例应当得出的结论）。
+
+约定核对的测试覆盖约定里的检查用例：
 
 - 固定下来的一批与基线逐字节相同，并通过格式核对与发布集一致性核对（`TestPublishedBatchMatchesBaseline`、`TestBaselinePinsRecordedValues`、`TestPublishedSetPassesCheckSet`）。
 - 每个读方模型在固定下来的一批上读到的条数，与按读方源码的字符规则另外数出来的结果相同（`TestReaderModelsOnPublishedBatch`）。
@@ -73,7 +262,9 @@ go run ./tools/mksamples   # 重新生成 testdata/samples
 
 ## 约定
 
+- **发布的制品数据要与 distro、发现服务、DevBox、PolarisTerm 兼容。** 不兼容的改动（改已有字段的意思、改下载域名、改文件名或已有的键名等）不做；只增不改的改动（加字段、加新的文件）要先在约定文档里写明。推送 `data` 分支之前，组件核对这一批的每个文件都合乎《制品数据发布格式 约定》，不合就停下来，不推送。
+- **`note` 只给人看。** 清单顶层的 `note` 是说明文字，不属于要与各个读方保持兼容的那一部分数据，程序不解析它。
 - **模式文件的副本**：`catalog.schema.json` 与 `manifest.schema.json` 与 distro 仓库 `main` 分支上的文件逐字节相同；`discovery.schema.json` 只把 `$id` 里的门户主机名换成 `portal.example`（门户的地址不进本仓库，`$id` 不参与格式核对）。distro 的模式文件有改动时整份替换，更新 `sources.json`，再跑一遍测试。
 - **读方模型**是读方源码的转写，函数注释里写着来源文件与行号、对应的源码版本（见 `internal/readers/common.go` 的包注释）。读方的解析代码有改动时同步修改模型。
-- **「逐字节不变」**指固定下来的一批：`baseline.json` 记着每个文件的字节数、git blob 编号与 SHA-256，`check-baseline` 逐个核对。压缩文件 `.json.gz` 的头部带着生成时间与原文件名，同样的内容每次压缩得到的字节并不相同；两个生成程序比对时比对的是解开压缩之后的 JSON 内容。
-- 仓库里不放线上取来的发现文档（里面有门户的地址）；样例里的门户地址一律写成 `https://portal.example`。
+- **「逐字节不变」**指固定下来的一批：`baseline.json` 记着每个文件的字节数、git blob 编号与 SHA-256，`check-baseline` 逐个核对。压缩文件 `.json.gz` 的头部带着生成时间与原文件名，同样的内容每次压缩得到的字节并不相同；组件生成的清单用固定的方式压缩（头部不写时间与原文件名），比较时比的是解开压缩之后的 JSON 内容。
+- 仓库里不放线上取来的发现文档（里面有门户的地址）；样例里的门户地址一律写成 `https://portal.example`。凭据、真实的地址与用户名不写进仓库。
