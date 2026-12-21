@@ -18,7 +18,8 @@ import (
 )
 
 // brew 这件事：更新 brew 配方仓库的检出，运行仓库里的脚本生成配方清单，再把官方配方清单的条数写进去。
-// 不写数据库表。做法、失败时的处理都与平台后端现在的 collector/brew_sync.py 相同。
+// 不写数据库表。做法、失败时的处理照平台后端现在的 collector/brew_sync.py；有两处不同：
+// 硬重置这一步失败也算更新失败，遇到锁（另一个程序正在改同一个检出）时等一会儿重试一次（架构会话第 24 条第二节）。
 
 // BrewReport 是 brew 这件事的结果，键与平台后端现在的结果相同。
 type BrewReport struct {
@@ -33,7 +34,12 @@ type BrewOptions struct {
 	Run      commandRunner                                           // 运行命令行；省略时真的运行
 	FetchJWS func(url string, timeout time.Duration) ([]byte, error) // 取官方配方清单；省略时真的访问网络
 	OutPath  string                                                  // 这次把清单写到哪里；由 RunBrew 按设置决定，空时用设置里的 out_path
+	Wait     func(ctx context.Context, d time.Duration) error        // 更新配方仓库遇到锁以后等待；省略时真的等待，停止请求能打断它
 }
+
+// lockRetryWait 是取回或硬重置配方仓库的检出遇到锁（另一个程序正在改同一个检出）以后等待的时间。
+// 等旧的一次运行结束，再把取回与硬重置做一遍；只重试一次。
+const lockRetryWait = 30 * time.Second
 
 // RunBrew 做一次 brew 这件事。
 // 设置里 export.push 为假（并行运行期间）时组件不是发布者，清单不写设置里的 out_path（那是网关读的文件，
@@ -45,19 +51,22 @@ func RunBrew(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths
 	var report BrewReport
 	err := WithRun(ctx, p, "brew", log, func(ctx context.Context, st *store.Store) (Outcome, error) {
 		var err error
-		report, err = brew(cfg, opts, log)
+		report, err = brew(ctx, cfg, opts, log)
 		return Outcome{Result: report}, err
 	})
 	return report, err
 }
 
-func brew(cfg config.Config, opts BrewOptions, log *slog.Logger) (BrewReport, error) {
-	run, fetch := opts.Run, opts.FetchJWS
+func brew(ctx context.Context, cfg config.Config, opts BrewOptions, log *slog.Logger) (BrewReport, error) {
+	run, fetch, wait := opts.Run, opts.FetchJWS, opts.Wait
 	if run == nil {
 		run = defaultRunner
 	}
 	if fetch == nil {
 		fetch = fetchJWS
+	}
+	if wait == nil {
+		wait = waitForLock
 	}
 	b := cfg.Brew
 	if opts.OutPath != "" {
@@ -66,7 +75,8 @@ func brew(cfg config.Config, opts BrewOptions, log *slog.Logger) (BrewReport, er
 	report := BrewReport{}
 
 	// 1. 更新配方仓库的检出：第一次是克隆，之后是取回并硬重置到远端跟踪分支。
-	git, err := updateBrewRepo(run, b)
+	//    取回与硬重置任何一步失败都算更新失败；报错是锁时等一会儿重试一次。
+	git, err := updateBrewRepo(ctx, run, wait, b, log)
 	if err != nil {
 		// 网络抖动不致命：已有上一次的清单就沿用。
 		log.Warn("brew 配方仓库更新失败，沿用旧的清单", "err", err)
@@ -115,7 +125,9 @@ func brew(cfg config.Config, opts BrewOptions, log *slog.Logger) (BrewReport, er
 }
 
 // updateBrewRepo 镜像式更新配方仓库：对强推、改写历史都不敏感。返回状态描述。
-func updateBrewRepo(run commandRunner, b config.Brew) (string, error) {
+// 取回或硬重置失败时返回错误（不接着在更新以前的文件上生成清单）；报错是锁——另一个程序
+// （接管前一天还在运行的旧采集程序）正在改同一个检出——时等一会儿再取回、硬重置一次。
+func updateBrewRepo(ctx context.Context, run commandRunner, wait func(context.Context, time.Duration) error, b config.Brew, log *slog.Logger) (string, error) {
 	if !pathExists(filepath.Join(b.RepoDir, ".git")) {
 		res := run([]string{"git", "clone", "--quiet", b.RepoURL, b.RepoDir}, 300*time.Second)
 		if res.ExitCode != 0 {
@@ -123,20 +135,58 @@ func updateBrewRepo(run commandRunner, b config.Brew) (string, error) {
 		}
 		return "cloned", nil
 	}
-	head := func() string {
-		return strings.TrimSpace(run([]string{"git", "-C", b.RepoDir, "rev-parse", "--short", "HEAD"}, 120*time.Second).Stdout)
+	before := brewHead(run, b)
+	git, err := fetchAndResetBrew(run, b, before)
+	if err != nil && isGitLockError(err.Error()) {
+		log.Warn("brew 配方仓库的检出正被别的程序更新，稍后重试", "err", err, "wait", lockRetryWait.String())
+		if werr := wait(ctx, lockRetryWait); werr != nil {
+			return "", werr
+		}
+		git, err = fetchAndResetBrew(run, b, before)
 	}
-	before := head()
+	return git, err
+}
+
+// fetchAndResetBrew 取回远端，再硬重置到当前分支的远端跟踪分支。before 是这次更新以前的提交。
+func fetchAndResetBrew(run commandRunner, b config.Brew, before string) (string, error) {
 	res := run([]string{"git", "-C", b.RepoDir, "fetch", "--quiet", "origin"}, 120*time.Second)
 	if res.ExitCode != 0 {
 		return "", fmt.Errorf("fetch 失败（%s）: %s", commandFailure(res), snippet(res.Stderr, 300))
 	}
-	run([]string{"git", "-C", b.RepoDir, "reset", "--quiet", "--hard", "@{upstream}"}, 120*time.Second)
-	after := head()
+	res = run([]string{"git", "-C", b.RepoDir, "reset", "--quiet", "--hard", "@{upstream}"}, 120*time.Second)
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("reset 失败（%s）: %s", commandFailure(res), snippet(res.Stderr, 300))
+	}
+	after := brewHead(run, b)
 	if before == after {
 		return "up-to-date", nil
 	}
 	return fmt.Sprintf("updated %s -> %s", before, after), nil
+}
+
+func brewHead(run commandRunner, b config.Brew) string {
+	return strings.TrimSpace(run([]string{"git", "-C", b.RepoDir, "rev-parse", "--short", "HEAD"}, 120*time.Second).Stdout)
+}
+
+// isGitLockError 判断 git 的报错是不是「锁已经存在」：git 改索引或引用以前先建锁文件，
+// 另一个程序正在改时建不了（2026-12-21 用 git 2.46 核实过的两种报错：
+// "cannot lock ref 'refs/remotes/origin/main': Unable to create '…/main.lock': File exists."、
+// "Unable to create '…/index.lock': File exists."）。
+func isGitLockError(msg string) bool {
+	return strings.Contains(msg, "cannot lock ref") ||
+		(strings.Contains(msg, "lock") && strings.Contains(msg, "File exists"))
+}
+
+// waitForLock 等待 d；等待期间收到停止请求（ctx 结束）就不再等。
+func waitForLock(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func pathExists(path string) bool {
