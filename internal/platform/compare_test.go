@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -173,5 +174,33 @@ func TestLoadRowsFromSQLite(t *testing.T) {
 func TestOpenNeedsDSN(t *testing.T) {
 	if _, err := Open(context.Background(), " "); err == nil || !strings.Contains(err.Error(), "OHPCD_DB_URL") {
 		t.Fatalf("没有连接串时应当报错并写明变量名，得到 %v", err)
+	}
+}
+
+// 平台上读出来的日期是时间类型，组件库里是文字：两边要能配上，值也要相同。
+func TestCompareRowsDateColumns(t *testing.T) {
+	daily := Table{Name: "npm_daily", Mirror: "npm_daily", Keys: []string{"date"}}
+	comp := []Row{{"date": "2026-12-21", "new_adapted": int64(3)}}
+	plat := []Row{{"date": time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC), "new_adapted": int64(3)}}
+	if res := CompareRows(daily, []string{"date", "new_adapted"}, comp, plat); res.Same != 1 || res.Unexplained() != 0 {
+		t.Fatalf("每日快照按日期配对不对：%+v", res)
+	}
+	ps := Table{Name: "python_support", Mirror: "py_support", Keys: []string{"name"}}
+	comp = []Row{{"name": "a", "success_date": "2026-12-20"}, {"name": "b", "success_date": nil}}
+	plat = []Row{{"name": "a", "success_date": time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)}, {"name": "b", "success_date": nil}}
+	if res := CompareRows(ps, []string{"name", "success_date"}, comp, plat); res.Same != 2 || res.Unexplained() != 0 {
+		t.Fatalf("成功日期的比较不对：%+v", res)
+	}
+}
+
+// 组件库里的时间带毫秒时，与平台读出来的时间（精确到秒）算相同。
+func TestNormalizeTimeText(t *testing.T) {
+	a := Normalize("2024-01-02T03:04:05.000Z", false)
+	b := Normalize(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), false)
+	if a != b || a != "2024-01-02T03:04:05Z" {
+		t.Fatalf("时间的写法应当相同：%q %q", a, b)
+	}
+	if Normalize("2024-01-02T03:04:05+08:00", false) != "2024-01-01T19:04:05Z" {
+		t.Fatal("带时区的时间应当换成世界时")
 	}
 }

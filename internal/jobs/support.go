@@ -826,10 +826,13 @@ func todayUTC() string { return time.Now().UTC().Format("2006-01-02") }
 
 // RunSupport 做一次 support 这件事。两个源各自处理失败：一个失败不影响另一个，
 // 但只要有一个失败这次运行就记成失败。热门制品统计失败只记日志。
+// 设置里 platform.write 为真时，写完映像再把涉及的几张表写进平台的表。
 func RunSupport(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts SupportOptions, log *slog.Logger) (report map[string]any, err error) {
 	err = WithRun(ctx, p, "support", log, func(ctx context.Context, st *store.Store) (Outcome, error) {
 		report, err = support(ctx, cfg, sec, st, opts, log)
-		return Outcome{Result: report, Details: report}, err
+		// 一个源失败时另一个源的行已经写进映像：与旧采集一样，它们照写进平台的表。
+		pres, perr := writePlatform(ctx, cfg, sec, st, supportTargets(), log)
+		return Outcome{Result: report, Details: report}, errors.Join(err, addPlatformResult(report, pres, perr))
 	})
 	if report == nil {
 		report = map[string]any{"ok": false}

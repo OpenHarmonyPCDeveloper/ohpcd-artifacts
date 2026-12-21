@@ -145,7 +145,7 @@ func isLatestRow(t Table, r Row) bool {
 func keyOf(keys []string, r Row) string {
 	parts := make([]string, len(keys))
 	for i, k := range keys {
-		parts[i] = Normalize(r[k], false)
+		parts[i] = normalizeCol(r[k], false, isDateColumn(k))
 	}
 	return strings.Join(parts, "\x1f")
 }
@@ -162,7 +162,8 @@ func rowDiff(key string, cols []string, ignored map[string]bool, a, b Row) *Diff
 				jsonCol = true
 			}
 		}
-		av, bv := Normalize(a[c], jsonCol), Normalize(b[c], jsonCol)
+		dateCol := isDateColumn(c)
+		av, bv := normalizeCol(a[c], jsonCol, dateCol), normalizeCol(b[c], jsonCol, dateCol)
 		if av != bv {
 			if d == nil {
 				d = &Difference{Side: "both", Key: key, Columns: map[string][2]string{}}
@@ -173,9 +174,24 @@ func rowDiff(key string, cols []string, ignored map[string]bool, a, b Row) *Diff
 	return d
 }
 
+// DateColumns 是内容是日期的列：比较时两边都写成 YYYY-MM-DD（平台上读出来是时间类型，组件库里是文字）。
+var DateColumns = []string{"date", "success_date", "prev_success_date"}
+
+func isDateColumn(name string) bool {
+	for _, c := range DateColumns {
+		if c == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Normalize 把一个值化成可比的写法：空是空串；时间是世界时、精确到秒；JSON 的列按内容重新写一遍
 // （键排序、没有多余空格），文字的写法不同不算不同。
-func Normalize(v any, jsonCol bool) string {
+func Normalize(v any, jsonCol bool) string { return normalizeCol(v, jsonCol, false) }
+
+// normalizeCol 同 Normalize，日期列里的时间只写日期。
+func normalizeCol(v any, jsonCol, dateCol bool) string {
 	if v == nil {
 		return ""
 	}
@@ -183,8 +199,11 @@ func Normalize(v any, jsonCol bool) string {
 	case nil:
 		return ""
 	case []byte:
-		return Normalize(string(x), jsonCol)
+		return normalizeCol(string(x), jsonCol, dateCol)
 	case time.Time:
+		if dateCol {
+			return x.UTC().Format("2006-01-02")
+		}
 		return x.UTC().Format("2006-01-02T15:04:05Z")
 	case bool:
 		return strconv.FormatBool(x)
@@ -194,13 +213,22 @@ func Normalize(v any, jsonCol bool) string {
 		return strconv.FormatFloat(x, 'f', -1, 64)
 	case string:
 		s := strings.TrimSpace(x)
+		if dateCol && len(s) >= 10 {
+			if _, err := time.Parse("2006-01-02", s[:10]); err == nil {
+				return s[:10]
+			}
+		}
 		if jsonCol {
 			return normalizeJSON(s)
+		}
+		// 组件库里的时间是文字，可能带毫秒（如 npm 的发布时间）：与平台读出来的时间写成同一种写法。
+		if tm, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return tm.UTC().Format("2006-01-02T15:04:05Z")
 		}
 		return s
 	case driver.Valuer:
 		if y, err := x.Value(); err == nil {
-			return Normalize(y, jsonCol)
+			return normalizeCol(y, jsonCol, dateCol)
 		}
 	}
 	s := strings.TrimSpace(fmt.Sprint(v))

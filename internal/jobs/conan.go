@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -99,28 +100,37 @@ type ConanOptions struct {
 }
 
 // RunConan 做一次 conan 这件事。列不到包时这次运行记成失败，不写任何东西。
+// 设置里 platform.write 为真时，写完映像再把 reg_packages 写进平台的表。
 func RunConan(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts ConanOptions, log *slog.Logger) (map[string]any, error) {
 	report := map[string]any{"pulled": 0, "written": 0}
 	err := WithRun(ctx, p, "conan", log, func(ctx context.Context, st *store.Store) (Outcome, error) {
-		packages, err := listConanPackages(opts.Runner, cfg.Conan.Binary, cfg.Conan.Remote)
-		if err != nil {
-			log.Error("用 conan 列包失败", "err", err)
-			return Outcome{Result: report}, err
-		}
-		report["pulled"] = len(packages)
-		if len(packages) == 0 {
-			log.Info("Conan 仓为空，无包可采集")
-			return Outcome{Result: report}, nil
-		}
-		written, err := writeConanImage(ctx, st, packages, store.UTC(time.Now()))
-		if err != nil {
-			return Outcome{Result: report}, err
-		}
-		report["written"] = written
-		log.Info("Conan 采集完成", "pulled", len(packages), "written", written)
-		return Outcome{Result: report}, nil
+		jerr := conanJob(ctx, cfg, sec, st, opts, report, log)
+		pres, perr := writePlatform(ctx, cfg, sec, st, conanTargets(), log)
+		return Outcome{Result: report}, errors.Join(jerr, addPlatformResult(report, pres, perr))
 	})
 	return report, err
+}
+
+// conanJob 用 conan 列出制品仓里的全部包，写进 reg_packages 的映像。
+func conanJob(ctx context.Context, cfg config.Config, sec config.Secrets, st *store.Store, opts ConanOptions,
+	report map[string]any, log *slog.Logger) error {
+	packages, err := listConanPackages(opts.Runner, cfg.Conan.Binary, cfg.Conan.Remote)
+	if err != nil {
+		log.Error("用 conan 列包失败", "err", err)
+		return err
+	}
+	report["pulled"] = len(packages)
+	if len(packages) == 0 {
+		log.Info("Conan 仓为空，无包可采集")
+		return nil
+	}
+	written, err := writeConanImage(ctx, st, packages, store.UTC(time.Now()))
+	if err != nil {
+		return err
+	}
+	report["written"] = written
+	log.Info("Conan 采集完成", "pulled", len(packages), "written", written)
+	return nil
 }
 
 // listConanPackages 调 conan 列出制品仓里的全部包。

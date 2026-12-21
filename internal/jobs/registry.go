@@ -108,8 +108,11 @@ func runRegistry(ctx context.Context, cfg config.Config, sec config.Secrets, p P
 	onStart func(run *store.Run), log *slog.Logger) (report map[string]any, details RegistryDetails, err error) {
 	err = withRun(ctx, p, "registry", log, onStart, func(ctx context.Context, st *store.Store) (Outcome, error) {
 		var err error
-		report, err = registry(ctx, cfg, sec, st, opts, &details, log)
-		return Outcome{Result: report, Details: details}, err
+		var results []cnb.Result
+		report, results, err = registry(ctx, cfg, sec, st, opts, &details, log)
+		// 制品仓里有的仓同步成功、有的失败时，成功的那些已经写进映像：与旧采集一样，它们照写进平台的表。
+		pres, perr := writePlatform(ctx, cfg, sec, st, registryTargets(cfg, sec, opts, results), log)
+		return Outcome{Result: report, Details: details}, errors.Join(err, addPlatformResult(report, pres, perr))
 	})
 	if report == nil {
 		report = reportOf(nil)
@@ -117,10 +120,11 @@ func runRegistry(ctx context.Context, cfg config.Config, sec config.Secrets, p P
 	return report, details, err
 }
 
-func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *store.Store, opts RegistryOptions, details *RegistryDetails, log *slog.Logger) (map[string]any, error) {
+// registry 同步各个仓库，返回结果与每个仓库的同步情况（写平台的表时按它决定删不删）。
+func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *store.Store, opts RegistryOptions, details *RegistryDetails, log *slog.Logger) (map[string]any, []cnb.Result, error) {
 	target, err := parseOnly(opts.Only, cfg.Registry.Registries)
 	if err != nil {
-		return reportOf(nil), err
+		return reportOf(nil), nil, err
 	}
 	targets := cfg.Registry.Registries
 	if len(opts.Only) > 0 {
@@ -146,7 +150,7 @@ func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *st
 		for _, it := range target.packages {
 			results = append(results, cnb.Result{Slug: it.slug + "/" + it.name, Type: cnb.TypeOfSlug(it.slug), Error: "no token configured"})
 		}
-		return reportOf(results), errors.New("制品仓的令牌没有配置，同步跳过")
+		return reportOf(results), results, errors.New("制品仓的令牌没有配置，同步跳过")
 	}
 
 	now := store.UTC(time.Now())
@@ -206,17 +210,17 @@ func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *st
 			}
 		}
 		if err := storeFiles(ctx, cfg, st, opts, names, &details.Files, log); err != nil {
-			return reportOf(results), err
+			return reportOf(results), results, err
 		}
 	}
 	if pypiSynced {
 		counts, err := WheelCountsFromStore(ctx, st)
 		if err != nil {
-			return reportOf(results), err
+			return reportOf(results), results, err
 		}
 		details.Counts = &counts
 	}
-	return reportOf(results), nil
+	return reportOf(results), results, nil
 }
 
 // reportOf 把各个仓库的结果汇总成与平台后端现在相同形状的结果。

@@ -105,6 +105,7 @@ ohpcd-artifacts serve
 | `export.brew_manifest`、`export.brew_manifest_2` | `/opt/ohpcd-data/brew-manifest.json`、`/opt/ohpcd-brew/manifest.json` | 生成 brew 签名文件用的配方清单；前一个没有时用的备用清单 |
 | `export.include_wheels` | `false` | 是否生成 `python-wheels.json.gz` |
 | `export.push` | 推送 | 导出后推不推送。没有写时推送；写 `false` 时只生成、比较（与 `--no-push` 相同） |
+| `platform.write` | `false` | 切换以后为真：每件事写完自己的库以后，把这件事涉及的表写进平台的数据库（见「写平台的表」）。并行运行期间为假，组件只写自己的库 |
 
 凭据只从环境变量读，不写进设置文件，也不进命令的参数：
 
@@ -112,7 +113,7 @@ ohpcd-artifacts serve
 |---|---|---|
 | `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN` | `registry`、`support`、`serve` | 制品仓的认证。令牌没有配置时 `registry` 这件事失败 |
 | `CNB_PURGE_REGISTRIES` | `registry`、`serve` | 逗号分隔的仓库名；写了就覆盖设置里的 `registry.purge_registries` |
-| `OHPCD_DB_URL` | `compare` | 平台数据库的连接串。没有设置时 `compare` 出错 |
+| `OHPCD_DB_URL` | `compare`；设置里 `platform.write` 为真时的 `registry`、`support`、`conan` | 平台数据库的连接串。`compare` 只读；`platform.write` 为真时组件用它写平台的表。没有设置时 `compare` 出错，`platform.write` 为真时这三件事出错并说明原因 |
 | `OHPCD_GIT_PUSH_TOKEN` | `export` | 推送 `data` 分支的令牌；git 的凭据助手从这里取。仓库地址是 `http…` 而令牌没有配置时，这一次不推送并报错 |
 | `BREW_JWS_PRIVATE_KEY` | `export` | 生成 brew 签名文件的脚本用的私钥 |
 | `DISCOVERY_FINGERPRINTS_PATH` | `export` | 指纹文件的位置。没有设置时不写指纹文件 |
@@ -126,6 +127,7 @@ ohpcd-artifacts serve
 - `brew`：配方仓库的检出不存在时克隆，存在时更新到远端的最新提交；运行 `brew.gen_script` 生成 `brew.out_path`。
 - `export`：生成四个清单（`python-status.json.gz`、`python-packages.json.gz`、`npm-packages.json.gz`、`conan-packages.json.gz`；设置 `export.include_wheels` 时加 `python-wheels.json.gz`），调用 distro 检出里的 `tools/gen_manifest.py` 生成 `manifest.json`，调用 `tools/gen_brew_jws.py` 生成 `ohpcd-brew-formula.jws.json`。每个文件与 `data` 分支上一批比较：没有变的沿用上一批的文件，有变化的才换；`manifest.json` 与 brew 签名文件的两步出错时记为「跳过」。清单的来源表一行都没有时（这件事还没有运行过，或者运行失败），这个文件这一批不生成：上一批有就沿用，没有就记为 `missing`，结果里的 `reason` 写明「来源表没有行」。指纹只在有变化时才变；指纹文件只在指纹变化时重写，位置由 `DISCOVERY_FINGERPRINTS_PATH` 给出。推送时只提交换掉的文件。清单顶层的 `note` 只是说明文字，比较时不看它。
 - `compare`：组件这一边是库里 8 张表的映像，加上由 `registry_files` 得出的 `python_wheels`（平台标记是 `ohos_aarch64` 的 wheel）；平台那一边是对应的 9 张表。逐表比较每一行、每一列。时间列不比；平台上有而组件没有的行里，版本写作 `latest` 的行算允许的差别；两边都有的行里，只有 `pull_count` 一列不同、并且组件的数不小于平台的数的行记成「计数只增」，每张表写明这一类有多少行（`counter_only_rows`），不算要解释的差别，其余的不同照旧列出；`python_wheels` 不比 `size`；平台上是空的、现在也没有别的程序写的表不算差别。对平台的库只在只读事务里查询。标准错误输出里每张表一行，最后是要解释的差别的行数。
+- 写平台的表（设置里 `platform.write` 为真时；`registry`、`support`、`conan` 三件事做）：每件事结束时，把这件事涉及的几张映像写进平台对应的表——`support` 写 `python_support`、`python_support_daily`、`support_sync_state`、`npm_packages`、`npm_daily`、`hot_packages_stats`；`registry` 写 `python_packages`、`reg_packages`；`conan` 写 `reg_packages`。写法照旧采集：一张表一个事务，先按唯一键插入或更新（`pull_count` 取到的数是 0 时留平台原来的数；`python_support` 里 `api_report` 来源的行的支持标记与成功日期不动），再按这张表的删除规则删除——`python_support` 删来源是 `registry_only`、包名不在 `python_packages` 里的行；`npm_packages` 删类型是 `adapted`、名字不是 `@ohos-ports/` 开头的行；`python_packages`、`reg_packages` 只在仓库名在删除名单里时删除，并且映像里的包名不到平台里的 60% 时不删，`reg_packages` 只删网页地址里带这个仓库名的行；Conan 采集不删除。这件事自己出错时，映像里成功的部分照写；平台的表写失败时这次运行记为失败，结果里的 `platform` 一项列出每张表写了多少行、删了多少行。`python_wheels` 现在不写（文件列表页没有文件大小，平台的表要求有）。`compare` 始终只读。
 
 ## 数据目录、运行记录与状态文件
 
@@ -249,6 +251,8 @@ go test ./...
 GOOS=linux go vet ./...   # 文件锁的一段在 Windows 上不编译，改到它时再看一遍 Linux 的
 go run ./tools/mksamples  # 重新生成 testdata/samples
 ```
+
+写平台的表那一段的测试要连一个 PostgreSQL（`internal/platform/write_pg_test.go`）：设置了 `OHPCD_TEST_PG_HOST` 才运行，否则跳过。`OHPCD_TEST_PG_PORT`、`OHPCD_TEST_PG_USER`、`OHPCD_TEST_PG_NAME` 默认是 `5432`、`ohpcd_test`、`ohpcd_artifacts_test`；这个库要事先建好、是空的，测试自己按 `internal/platform/testdata/platform/schema.sql` 建表，跑完把表清掉。平台与测试机上的数据库是 PostgreSQL 16，本机只有 14 时在 14 上先跑一遍，切换前再到 16 上跑一遍。
 
 `testdata/published/data-b6cfe75` 是固定下来的一批发布文件（6 个）与它的 `baseline.json`、`fingerprints.json`；`data-b6cfe75-prev` 是它的前一批，用来测试相邻两批的比较。`testdata/samples` 里有 `valid`（有效样例）、`extended`（加了字段）、`incompatible/`（不兼容的反例）与 `incompatible.json`（每个反例应当得出的结论）。
 

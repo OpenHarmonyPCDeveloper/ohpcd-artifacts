@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"strings"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/cnb"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/store"
@@ -113,7 +114,7 @@ func WriteRegistryImage(ctx context.Context, st *store.Store, ccfg cnb.Config, s
 		deleted, err = purgeImage(ctx, tx, "py_packages", "", names, purge)
 	} else {
 		allowed := purge && out.Result.Skipped*5 <= out.Result.Pulled
-		deleted, err = purgeImage(ctx, tx, "reg_packages", "%/"+slug+"/", names, allowed)
+		deleted, err = purgeImage(ctx, tx, "reg_packages", regURLPattern(slug), names, allowed)
 	}
 	if err != nil {
 		return 0, err
@@ -123,6 +124,10 @@ func WriteRegistryImage(ctx context.Context, st *store.Store, ccfg cnb.Config, s
 	}
 	return deleted, nil
 }
+
+// regURLPattern 是「网页地址里带这个仓库名」的样式：与旧采集相同（cnb_sync_service 用 %/<仓库名>/%）。
+// 地址里仓库名的大小写不定，比较时两边都换成小写。
+func regURLPattern(slug string) string { return "%/" + strings.ToLower(slug) + "/%" }
 
 // purgeImage 删掉映像里不在本次列表中的旧行。urlPattern 非空时只看网页地址匹配它的行。
 func purgeImage(ctx context.Context, tx *sql.Tx, table, urlPattern string, names []string, allowed bool) (int, error) {

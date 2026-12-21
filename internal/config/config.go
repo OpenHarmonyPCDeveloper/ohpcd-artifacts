@@ -19,6 +19,13 @@ type Config struct {
 	Conan    Conan    `yaml:"conan"`
 	Brew     Brew     `yaml:"brew"`
 	Export   Export   `yaml:"export"`
+
+	Platform Platform `yaml:"platform"`
+}
+
+// Platform 是组件与平台数据库之间关系的设置。
+type Platform struct {
+	Write bool `yaml:"write"` // 切换以后为真：每件事写完自己的库以后，把这件事涉及的表写进平台的数据库。并行运行期间为假，组件只写自己的库
 }
 
 // Registry 是制品仓接口的设置，默认值与平台后端现在的相同。
@@ -213,7 +220,7 @@ type Secrets struct {
 	RegistryUser      string // CNB_REGISTRY_USER
 	RegistryToken     string // CNB_REGISTRY_TOKEN
 	PurgeRegistries   string // CNB_PURGE_REGISTRIES：逗号分隔，写了就覆盖设置文件里的
-	DatabaseURL       string // OHPCD_DB_URL：平台数据库，空表示不写平台的表
+	DatabaseURL       string // OHPCD_DB_URL：平台数据库。compare 用它只读；设置里 platform.write 为真时组件用它写平台的表
 	GitPushToken      string // OHPCD_GIT_PUSH_TOKEN
 	BrewJWSPrivateKey string // BREW_JWS_PRIVATE_KEY
 	FingerprintsPath  string // DISCOVERY_FINGERPRINTS_PATH：不是凭据，但只在环境里给
