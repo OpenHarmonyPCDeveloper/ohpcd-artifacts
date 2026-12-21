@@ -1,0 +1,12 @@
+[Unit]
+Description=OHPCD 制品采集的控制套接字（只有本机、只有运行用户能连接）
+
+[Socket]
+ListenStream=/run/ohpcd-artifacts/control.sock
+SocketMode=0600
+SocketUser=ohpcd
+SocketGroup=ohpcd
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

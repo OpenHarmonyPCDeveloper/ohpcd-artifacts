@@ -1,0 +1,16 @@
+[Unit]
+Description=OHPCD 制品采集：支持列表、npm 清单、每日快照、热门制品
+Documentation=file:/opt/ohpcd-artifacts/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ohpcd
+Group=ohpcd
+WorkingDirectory=/var/lib/ohpcd-artifacts
+EnvironmentFile=/etc/ohpcd-artifacts/secrets.env
+ExecStart=/opt/ohpcd-artifacts/bin/ohpcd-artifacts support
+# 已有同一件事在运行时程序以 3 退出：这不是失败，管理页不把它算成异常
+SuccessExitStatus=3
+

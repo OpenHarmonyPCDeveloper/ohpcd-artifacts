@@ -1,0 +1,10 @@
+[Unit]
+Description=OHPCD 制品采集：生态目录导出（每小时）
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=ohpcd-catalog-export.service
+
+[Install]
+WantedBy=timers.target

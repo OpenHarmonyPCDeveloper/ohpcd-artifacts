@@ -1,0 +1,11 @@
+[Unit]
+Description=OHPCD 制品采集：制品仓同步（每 6 小时）
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00
+Persistent=true
+# 与同一时刻的 Conan 采集错开 15 分钟
+Unit=ohpcd-artifacts-cnb-sync.service
+
+[Install]
+WantedBy=timers.target

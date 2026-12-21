@@ -184,6 +184,27 @@ ohpcd-artifacts serve
 
 进程收到停止请求（`SIGTERM`）时，正在进行的运行按编号查询记成 `interrupted`；状态文件里这一次记成 `failed`，`last_error` 写「运行被中断」——状态文件的结果只有运行中、成功、失败三种。导出中途被打断时，组件自己的检出里可能留下写了一半的文件；下一次导出开始时先取回并重置到远端的 `data` 分支，不接着写，也不用人工清理。
 
+## systemd 单元文件
+
+`deploy/systemd/` 下是 5 个定时器、5 个服务、控制套接字与它的服务，以及运行时目录的一条 tmpfiles 配置。
+
+| 做什么 | 定时器 | 什么时候运行 | 服务里运行的子命令 |
+|---|---|---|---|
+| 支持列表、npm 清单、每日快照、热门制品 | `ohpcd-support-sync.timer` | 每天 04:40 | `support` |
+| 制品仓同步 | `ohpcd-artifacts-cnb-sync.timer` | 每 6 小时，0 点 15 分起（与同一时刻的 Conan 采集错开） | `registry` |
+| Conan 采集 | `ohpcd-collector.timer` | 每 6 小时，0 点起 | `conan` |
+| brew 配方同步 | `ohpcd-brew-sync.timer` | 每 30 分钟 | `brew` |
+| 导出发布集 | `ohpcd-catalog-export.timer` | 每小时 | `export` |
+| 接收平台的调用 | `ohpcd-artifacts-serve.socket` | 有调用时启动 `ohpcd-artifacts-serve.service`，空闲 2 分钟后退出 | `serve` |
+
+- 与现在的采集同名的 4 个定时器（支持列表、Conan、brew、导出）名字与周期不变，只是服务里改成运行组件；制品仓同步的定时器是新增的。
+- 服务都以 `ohpcd` 用户运行，工作目录是 `/var/lib/ohpcd-artifacts`，凭据只从 `/etc/ohpcd-artifacts/secrets.env` 读（制品仓的认证 `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN` 也要写在里面；组件不读平台的 `/etc/ohpcd/secrets.env`）。这件事已有运行时程序以 3 退出，服务单元里写 `SuccessExitStatus=3`，不算失败。
+- 控制套接字 `/run/ohpcd-artifacts/control.sock` 由套接字单元建立，权限 `0600`、属于 `ohpcd`；运行时目录由 `tmpfiles.d/ohpcd-artifacts.conf` 在开机时建立（`0750 ohpcd`）。
+- 定时器都带 `Persistent=true`，停机错过的那次在开机后补跑。服务是 `oneshot`，没有启动超时（支持列表同步里 npm 下载量那一段被限流时可能运行几个小时）。
+- 单元文件在本机用 systemd 249 的 `systemd-analyze verify` 核对过；测试机与生产的 systemd 版本更新，安装时再核对一遍。
+
+安装用 `deploy/install-units.sh`：不带 `--apply` 时只列出要做什么。`--prefix test-` 把每个单元名加上前缀（测试机上用，不与管理页列出的定时器重名）；目录里已有的定时器文件默认不替换（生产上已有的 4 个定时器周期不变，安装的人先核对周期；确需替换时加 `--replace-timers`）。安装定时器就是切换：要按切换步骤的次序停旧的采集、再装组件的定时器，脚本不代劳；生产上的每一步都要事先得到同意。
+
 ## 控制接口
 
 `serve` 在本机的 Unix 域套接字上讲 HTTP/1.1，不监听 TCP 端口。

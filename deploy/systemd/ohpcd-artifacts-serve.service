@@ -1,0 +1,15 @@
+[Unit]
+Description=OHPCD 制品采集：接收平台的调用（有调用时由套接字单元启动，空闲 2 分钟后退出）
+Documentation=file:/opt/ohpcd-artifacts/README.md
+Requires=ohpcd-artifacts-serve.socket
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ohpcd
+Group=ohpcd
+WorkingDirectory=/var/lib/ohpcd-artifacts
+EnvironmentFile=/etc/ohpcd-artifacts/secrets.env
+ExecStart=/opt/ohpcd-artifacts/bin/ohpcd-artifacts serve
+TimeoutStopSec=120

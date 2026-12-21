@@ -1,0 +1,10 @@
+[Unit]
+Description=OHPCD 制品采集：brew 配方同步（每 30 分钟）
+
+[Timer]
+OnCalendar=*:00/30:00
+Persistent=true
+Unit=ohpcd-brew-sync.service
+
+[Install]
+WantedBy=timers.target

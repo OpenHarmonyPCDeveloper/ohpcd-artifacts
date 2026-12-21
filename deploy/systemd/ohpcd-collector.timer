@@ -1,0 +1,10 @@
+[Unit]
+Description=OHPCD 制品采集：制品目录采集（每 6 小时）
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+Persistent=true
+Unit=ohpcd-collector.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=OHPCD 制品采集：支持列表同步（每天 04:40）
+
+[Timer]
+OnCalendar=*-*-* 04:40:00
+Persistent=true
+Unit=ohpcd-support-sync.service
+
+[Install]
+WantedBy=timers.target
