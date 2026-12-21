@@ -241,6 +241,19 @@ func SecretsFromEnv() Secrets {
 	}
 }
 
+// Credentials 是凭据的变量名与值，每项是「变量名, 值」。组件启动时把它们登记进 redact，
+// 组件写出的文字里出现这些值的地方换成占位符。不是凭据的两项（PurgeRegistries、FingerprintsPath）不在里面。
+func (s Secrets) Credentials() [][2]string {
+	return [][2]string{
+		{"CNB_REGISTRY_TOKEN", s.RegistryToken},
+		{"OHPCD_DB_URL", s.DatabaseURL},
+		{"OHPCD_GIT_PUSH_TOKEN", s.GitPushToken},
+		{"OHPCD_ARTIFACTS_CONTROL_TOKEN", s.ControlToken},
+		{"BREW_JWS_PRIVATE_KEY", s.BrewJWSPrivateKey},
+		{"CNB_REGISTRY_USER", s.RegistryUser},
+	}
+}
+
 // PurgeRegistries 返回允许删除旧行的仓库名：环境变量写了就用它，否则用设置文件里的。
 func (c Config) PurgeRegistries(env Secrets) []string {
 	if strings.TrimSpace(env.PurgeRegistries) != "" {

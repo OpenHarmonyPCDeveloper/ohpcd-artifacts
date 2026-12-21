@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/cnb"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/redact"
 )
 
 func TestParseConanListJSON(t *testing.T) {
@@ -146,5 +148,47 @@ func TestRunConan(t *testing.T) {
 	var n int
 	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM reg_packages`).Scan(&n); err != nil || n != 3 {
 		t.Errorf("失败之后映像里的行数：%d、%v，要是 3", n, err)
+	}
+}
+
+// 远程的原话里带着令牌时（架构会话第 18 条第五节）：日志、状态文件与运行记录里写出来的是占位符。
+func TestConanRemoteErrorIsRedacted(t *testing.T) {
+	const token = "tok-0123456789abcdef"
+	redact.Reset()
+	t.Cleanup(redact.Reset)
+	redact.Register("CNB_REGISTRY_TOKEN", token)
+
+	paths := Paths{DataDir: filepath.Join(t.TempDir(), "data"), RunDir: filepath.Join(t.TempDir(), "run")}
+	var buf bytes.Buffer
+	log := slog.New(&redact.Handler{Inner: slog.NewTextHandler(&buf, nil)})
+	cfg := config.Config{}
+	cfg.Conan.Binary, cfg.Conan.Remote = "conan", "ohpcd"
+	remote := "ERROR: Remote 'ohpcd' rejected the request: token " + token + " is not valid\n"
+	_, err := RunConan(context.Background(), cfg, config.Secrets{}, paths, ConanOptions{Runner: func([]string, time.Duration) commandResult {
+		return commandResult{ExitCode: 1, Stderr: remote}
+	}}, log)
+	if err == nil {
+		t.Fatal("conan 出错时应当报错")
+	}
+	doc, err := ReadStatus(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := OpenStore(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var recorded string
+	if err := st.DB().QueryRow(`SELECT error FROM runs WHERE job = 'conan'`).Scan(&recorded); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"日志": buf.String(), "状态文件": doc.Jobs["conan"].LastError, "运行记录": recorded} {
+		if strings.Contains(text, token) {
+			t.Errorf("%s里还有令牌：%s", name, text)
+		}
+		if !strings.Contains(text, "[已遮盖:CNB_REGISTRY_TOKEN]") {
+			t.Errorf("%s里没有占位符：%s", name, text)
+		}
 	}
 }

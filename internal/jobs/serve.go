@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/redact"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/store"
 )
 
@@ -530,8 +531,13 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+// writeJSON 写出应答：先把凭据的值换成占位符。写不成 JSON 的照旧交给编码器（它写不出内容）。
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
+	if raw, err := redact.JSON(v); err == nil {
+		_, _ = w.Write(append(raw, '\n'))
+		return
+	}
 	_ = json.NewEncoder(w).Encode(v)
 }

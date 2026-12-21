@@ -13,6 +13,7 @@ import (
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/jsonorder"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/redact"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/store"
 )
 
@@ -141,7 +142,7 @@ func jobObject(s JobStatus) *jsonorder.Object {
 		o.Set("last_duration_seconds", s.LastDurationSeconds)
 	}
 	if s.LastError != "" {
-		o.Set("last_error", s.LastError)
+		o.Set("last_error", redact.String(s.LastError))
 	}
 	if s.LastOutcome != "" {
 		o.Set("last_outcome", s.LastOutcome)
@@ -241,29 +242,44 @@ func withRun(ctx context.Context, p Paths, job string, log *slog.Logger, onStart
 	if out.Inputs != nil {
 		_ = st.SetRunInputs(run, out.Inputs)
 	}
+	// 运行记录与状态文件里的文字先把凭据的值换成占位符（见 internal/redact）。
+	result, details := redactedJSON(out.Result), redactedJSON(out.Details)
 	if ctx.Err() != nil {
 		// ctx 已经结束：运行是被打断的。不管这件事有没有报错，都按中断记录；
 		// 已经做完的那一部分留在库里，这一次的结果不作数。
-		status.LastResult, status.LastError = ResultFailed, "运行被中断: "+ctx.Err().Error()
+		status.LastResult, status.LastError = ResultFailed, redact.String("运行被中断: "+ctx.Err().Error())
 		_ = st.Interrupt(run, status.LastError)
 		log.Warn("运行被中断", "job", job, "run_id", run.ID)
 		return ctx.Err()
 	}
 	if err != nil {
-		status.LastResult, status.LastError = ResultFailed, err.Error()
-		_ = st.Finish(run, out.Outputs, out.Result, out.Details, err.Error())
+		status.LastResult, status.LastError = ResultFailed, redact.String(err.Error())
+		_ = st.Finish(run, out.Outputs, result, details, status.LastError)
 		log.Error("运行出错", "job", job, "run_id", run.ID, "err", err)
 		return err
 	}
 	status.LastResult = ResultOK
 	status.LastOutcome = out.Verdict
 	if out.Verdict != "" {
-		_ = st.FinishExport(run, out.Verdict, out.Outputs, out.Result, out.Details, "")
+		_ = st.FinishExport(run, out.Verdict, out.Outputs, result, details, "")
 	} else {
-		_ = st.Finish(run, out.Outputs, out.Result, out.Details, "")
+		_ = st.Finish(run, out.Outputs, result, details, "")
 	}
 	log.Info("运行完成", "job", job, "run_id", run.ID)
 	return nil
+}
+
+// redactedJSON 把结果或细节写成 JSON 文本，并把其中的凭据值换成占位符。
+// 写不成 JSON 的原样交回：记运行记录时照旧报错。
+func redactedJSON(v any) any {
+	if v == nil {
+		return nil
+	}
+	raw, err := redact.JSON(v)
+	if err != nil {
+		return v
+	}
+	return raw
 }
 
 // LoadConfig 读设置文件。

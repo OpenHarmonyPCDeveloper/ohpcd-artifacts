@@ -44,10 +44,12 @@ import (
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/jobs"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/redact"
 )
 
 func main() {
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	// 日志里的凭据的值换成占位符（见 internal/redact）。
+	log := slog.New(&redact.Handler{Inner: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})})
 	slog.SetDefault(log)
 	if len(os.Args) < 2 {
 		usage()
@@ -89,13 +91,16 @@ func main() {
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "读设置文件出错:", err)
+		fmt.Fprintln(os.Stderr, "读设置文件出错:", redact.String(err.Error()))
 		os.Exit(1)
 	}
 	paths := jobs.Paths{DataDir: *dataDir, RunDir: *runDir}
 	// 命令行在数据目录里运行：不依赖启动程序时的当前目录（见 jobs.SetCommandWorkDir）。
 	jobs.SetCommandWorkDir(paths.DataDir)
 	sec := config.SecretsFromEnv()
+	for _, kv := range sec.Credentials() {
+		redact.Register(kv[0], kv[1])
+	}
 	ctx := context.Background()
 
 	switch job {
@@ -110,7 +115,7 @@ func main() {
 		report, details, err := jobs.RunRegistry(ctx, cfg, sec, paths, opts, log)
 		printJSON(map[string]any{"result": report, "details": details, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "registry 出错:", err)
+			printErr("registry", err)
 		}
 		os.Exit(jobs.ExitCode(err))
 	case "support":
@@ -123,7 +128,7 @@ func main() {
 		report, err := jobs.RunSupport(ctx, cfg, sec, paths, jobs.SupportOptions{Only: only}, log)
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "support 出错:", err)
+			printErr("support", err)
 		}
 		os.Exit(jobs.ExitCode(err))
 	case "conan":
@@ -131,7 +136,7 @@ func main() {
 		report, err := jobs.RunConan(ctx, cfg, sec, paths, jobs.ConanOptions{}, log)
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "conan 出错:", err)
+			printErr("conan", err)
 		}
 		os.Exit(jobs.ExitCode(err))
 	case "brew":
@@ -139,7 +144,7 @@ func main() {
 		report, err := jobs.RunBrew(ctx, cfg, sec, paths, jobs.BrewOptions{}, log)
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "brew 出错:", err)
+			printErr("brew", err)
 		}
 		os.Exit(jobs.ExitCode(err))
 	case "export":
@@ -147,7 +152,7 @@ func main() {
 		report, err := jobs.RunExport(ctx, cfg, sec, paths, jobs.ExportOptions{NoPush: noPush}, log)
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "export 出错:", err)
+			printErr("export", err)
 		}
 		os.Exit(jobs.ExitCode(err))
 	case "compare":
@@ -155,10 +160,10 @@ func main() {
 		report, err := jobs.RunCompareWith(ctx, cfg, sec, paths, jobs.CompareOptions{MaxExamples: examples}, log)
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "compare 出错:", err)
+			printErr("compare", err)
 			os.Exit(1)
 		}
-		fmt.Fprint(os.Stderr, jobs.CompareSummary(report))
+		fmt.Fprint(os.Stderr, redact.String(jobs.CompareSummary(report)))
 		// 有差别不是出错：退出码 1 表示有需要解释的差别。
 		os.Exit(jobs.CompareExitCode(report))
 	case "serve":
@@ -166,7 +171,7 @@ func main() {
 		serveCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		if err := jobs.RunServe(serveCtx, cfg, sec, paths, jobs.ServeOptions{}, log); err != nil {
-			fmt.Fprintln(os.Stderr, "serve 出错:", err)
+			printErr("serve", err)
 			os.Exit(1)
 		}
 	default:
@@ -175,12 +180,18 @@ func main() {
 	}
 }
 
+// printJSON 把结果写在标准输出：先遮盖凭据的值。
 func printJSON(v any) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	fmt.Println(string(b))
+	fmt.Println(redact.String(string(b)))
+}
+
+// printErr 把一件事的出错写在标准错误：先遮盖凭据的值。
+func printErr(job string, err error) {
+	fmt.Fprintln(os.Stderr, job+" 出错:", redact.String(err.Error()))
 }
 
 func roundSeconds(d time.Duration) float64 { return float64(int(d.Seconds()*10)) / 10 }
