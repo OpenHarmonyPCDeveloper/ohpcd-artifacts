@@ -16,6 +16,10 @@
 //	ohpcd-artifacts compare
 //	    并行运行期间，把组件将要写进平台表的内容与旧采集写进平台表的内容逐表比较。只读平台的表。
 //	    退出码 0 是没有需要解释的差别，1 是有；输出里每张表一行。
+//	ohpcd-artifacts serve
+//	    在本机的控制套接字上接收平台的调用：请组件做一次 registry，按运行编号查结果，读状态文件。
+//	    平时没有常驻进程：没有连接、也没有自己启动的运行在进行时，120 秒后退出。
+//	    鉴权用环境变量 OHPCD_ARTIFACTS_CONTROL_TOKEN 里的令牌；没有配置时拒绝一切请求。
 //
 // 每个子命令都接受：
 //
@@ -33,7 +37,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
@@ -150,6 +156,14 @@ func main() {
 		fmt.Fprint(os.Stderr, jobs.CompareSummary(report))
 		// 有差别不是出错：退出码 1 表示有需要解释的差别。
 		os.Exit(jobs.CompareExitCode(report))
+	case "serve":
+		// 收到停止的请求（systemctl stop）时结束：自己启动的运行记成中断。
+		serveCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := jobs.RunServe(serveCtx, cfg, sec, paths, jobs.ServeOptions{}, log); err != nil {
+			fmt.Fprintln(os.Stderr, "serve 出错:", err)
+			os.Exit(1)
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "%s 这件事还没有做\n", job)
 		os.Exit(2)

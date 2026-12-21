@@ -28,3 +28,13 @@ func acquire(dir, job string) (release func(), err error) {
 	f.Close()
 	return func() { os.Remove(path) }, nil
 }
+
+// processAlive 报告进程号 pid 的进程是不是还在。Windows 上打开不存在的进程会失败，以此判断。
+func processAlive(pid int) bool {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	_ = p.Release()
+	return true
+}

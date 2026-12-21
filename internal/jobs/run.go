@@ -31,6 +31,9 @@ func (p Paths) LockDir() string { return filepath.Join(p.DataDir, "lock") }
 // StatusPath 是状态文件的位置。
 func (p Paths) StatusPath() string { return filepath.Join(p.RunDir, "status.json") }
 
+// SocketPath 是控制套接字的位置（第 6.3.2 节）。
+func (p Paths) SocketPath() string { return filepath.Join(p.RunDir, "control.sock") }
+
 // 状态文件（设计第 5.3 节）：平台只读这个文件来显示各件事最近一次运行的情况，不调用组件的控制接口。
 const (
 	StatusSchemaVersion = 1         // 状态文件的版本；平台读到不认识的版本时按未知处理
@@ -184,7 +187,15 @@ type Outcome struct {
 
 // WithRun 是每件事共同的流程：加锁、打开库、记一次运行、更新状态文件。
 // fn 做这件事本身；它返回的错误不为空时，这次运行记成失败。
+// 运行是因为 ctx 结束才停下来的（控制接口所在的进程要退出）时，这次运行记成中断。
 func WithRun(ctx context.Context, p Paths, job string, log *slog.Logger,
+	fn func(ctx context.Context, st *store.Store) (Outcome, error)) error {
+	return withRun(ctx, p, job, log, nil, fn)
+}
+
+// withRun 同 WithRun，另外在记下运行的开始以后调用 onStart 一次（可以是空的）。
+// 控制接口靠它拿到运行编号，才能在运行还没有结束时先回答调用方。
+func withRun(ctx context.Context, p Paths, job string, log *slog.Logger, onStart func(run *store.Run),
 	fn func(ctx context.Context, st *store.Store) (Outcome, error)) error {
 	release, err := Acquire(p, job)
 	if err != nil {
@@ -212,6 +223,9 @@ func WithRun(ctx context.Context, p Paths, job string, log *slog.Logger,
 	// 开始时写一次（运行中），结束时再写一次：成功、失败都写结束时间与用时。
 	status := JobStatus{LastRunID: run.ID, LastStartedAt: store.UTC(run.StartedAt), LastResult: ResultRunning}
 	WriteStatus(p, job, status, log)
+	if onStart != nil {
+		onStart(run)
+	}
 	defer func() {
 		ended := time.Now()
 		status.LastEndedAt = store.UTC(ended)
@@ -226,6 +240,14 @@ func WithRun(ctx context.Context, p Paths, job string, log *slog.Logger,
 	out, err := fn(ctx, st)
 	if out.Inputs != nil {
 		_ = st.SetRunInputs(run, out.Inputs)
+	}
+	if ctx.Err() != nil {
+		// ctx 已经结束：运行是被打断的。不管这件事有没有报错，都按中断记录；
+		// 已经做完的那一部分留在库里，这一次的结果不作数。
+		status.LastResult, status.LastError = ResultFailed, "运行被中断: "+ctx.Err().Error()
+		_ = st.Interrupt(run, status.LastError)
+		log.Warn("运行被中断", "job", job, "run_id", run.ID)
+		return ctx.Err()
 	}
 	if err != nil {
 		status.LastResult, status.LastError = ResultFailed, err.Error()

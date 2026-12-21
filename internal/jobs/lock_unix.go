@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 )
 
@@ -25,8 +26,19 @@ func acquire(dir, job string) (release func(), err error) {
 		}
 		return nil, err
 	}
+	// 锁文件里记下进程号：lockHolderAlive 靠它判断拿着锁的进程是不是还在。
+	pidText := []byte(strconv.Itoa(os.Getpid()) + "\n")
+	if _, err := f.WriteAt(pidText, 0); err == nil {
+		_ = f.Truncate(int64(len(pidText)))
+	}
 	return func() {
 		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, nil
+}
+
+// processAlive 报告进程号 pid 的进程是不是还在。给别的用户的进程发信号会被拒绝，那也算还在。
+func processAlive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || err == syscall.EPERM
 }

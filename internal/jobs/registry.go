@@ -100,7 +100,13 @@ type RegistryDetails struct {
 // RunRegistry 做一次 registry 这件事：同步制品仓的各个仓库，再取 pypi 包的文件列表页。只写组件自己的库。
 // 返回的结果与平台后端现在 cnb-sync 的结果形状相同。
 func RunRegistry(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts RegistryOptions, log *slog.Logger) (report map[string]any, details RegistryDetails, err error) {
-	err = WithRun(ctx, p, "registry", log, func(ctx context.Context, st *store.Store) (Outcome, error) {
+	return runRegistry(ctx, cfg, sec, p, opts, nil, log)
+}
+
+// runRegistry 同 RunRegistry；记下运行的开始以后调用 onStart 一次（可以是空的），控制接口用它拿运行编号。
+func runRegistry(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts RegistryOptions,
+	onStart func(run *store.Run), log *slog.Logger) (report map[string]any, details RegistryDetails, err error) {
+	err = withRun(ctx, p, "registry", log, onStart, func(ctx context.Context, st *store.Store) (Outcome, error) {
 		var err error
 		report, err = registry(ctx, cfg, sec, st, opts, &details, log)
 		return Outcome{Result: report, Details: details}, err

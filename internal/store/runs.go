@@ -66,6 +66,36 @@ func (s *Store) StartRun(job string, inputs map[string]string) (*Run, error) {
 	return r, nil
 }
 
+// Interrupt 把一次还没有结束的运行记成中断：运行所在的进程要退出了，运行没有做完。
+// errMsg 是原因。已经结束的运行不改。
+func (s *Store) Interrupt(r *Run, errMsg string) error {
+	_, err := s.db.Exec(`UPDATE runs SET ended_at = ?, status = ?, error = ? WHERE run_id = ? AND status = ?`,
+		UTC(time.Now()), StatusInterrupted, errMsg, r.ID, StatusRunning)
+	if err != nil {
+		return fmt.Errorf("记运行中断: %w", err)
+	}
+	r.Status = StatusInterrupted
+	return nil
+}
+
+// RunningRun 取某一件事里记成「运行中」的最近一次运行；没有时返回 ErrNotFound。
+// 这个记录只说明有一次运行开始了、还没有写下结束，不说明它现在是不是还在进行。
+func (s *Store) RunningRun(job string) (*Run, error) {
+	row := s.db.QueryRow(`SELECT run_id, started_at FROM runs WHERE job = ? AND status = ?
+	                      ORDER BY started_at DESC, rowid DESC LIMIT 1`, job, StatusRunning)
+	var r Run
+	var started string
+	if err := row.Scan(&r.ID, &started); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	r.Job, r.Status = job, StatusRunning
+	r.StartedAt, _ = ParseUTC(started)
+	return &r, nil
+}
+
 // SetRunInputs 补记一次运行的输入指纹：有的输入要到运行过程中才算得出来。
 func (s *Store) SetRunInputs(r *Run, inputs map[string]string) error {
 	in, err := json.Marshal(orEmpty(inputs))
