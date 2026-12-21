@@ -51,6 +51,11 @@ func newExportFixture(t *testing.T) *exportFixture {
 	f.brew = filepath.Join(f.dir, "brew-manifest.json")
 	f.p = Paths{DataDir: filepath.Join(f.dir, "data"), RunDir: filepath.Join(f.dir, "run")}
 	f.sec = config.Secrets{FingerprintsPath: filepath.Join(f.dir, "fingerprints.json")}
+	// 签名脚本用的密钥文件：内容不是真的密钥，脚本由替身代替，组件只检查它在不在、能不能打开。
+	f.sec.BrewJWSPrivateKey = filepath.Join(f.dir, "brew-key.pem")
+	if err := os.WriteFile(f.sec.BrewJWSPrivateKey, []byte("not-a-real-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(f.distro, "tools"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -513,6 +518,71 @@ func TestRunExportSkippedFilesKeepPrevious(t *testing.T) {
 	if len(names) != 6 {
 		t.Fatalf("指纹文件里应当有 6 个文件，得到 %v", names)
 	}
+}
+
+// 签名脚本在密钥文件不存在时会在那个位置新生成一把密钥来签名。所以组件在运行脚本以前先检查密钥文件：
+// 没有给位置、文件不存在、不是普通文件时不运行脚本，签名文件沿用上一批，结果里写明原因；原因里不带路径
+// （架构会话第 27 条第四节）。其余的文件照常处理。
+func TestRunExportChecksSigningKeyBeforeScript(t *testing.T) {
+	cases := []struct {
+		name   string
+		key    func(f *exportFixture) string
+		reason string
+	}{
+		{"没有给位置", func(f *exportFixture) string { return "" }, "没有给出签名私钥文件的位置"},
+		{"文件不存在", func(f *exportFixture) string { return filepath.Join(f.dir, "none", "key.pem") }, "签名私钥文件不存在"},
+		{"不是普通文件", func(f *exportFixture) string { return f.dir }, "签名私钥文件不是普通文件"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newExportFixture(t)
+			f.cfg.Export.IncludeWheels = true
+			f.sec.BrewJWSPrivateKey = c.key(f)
+			st := mustOpen(t, f.p)
+			seedFromSamples(t, st)
+			st.Close()
+			rep, err := f.run(t, ExportOptions{})
+			if err != nil {
+				t.Fatalf("导出出错: %v", err)
+			}
+			if rep.JWS != "skipped: "+c.reason {
+				t.Fatalf("签名文件的来历不对: %q", rep.JWS)
+			}
+			if f.jwsRuns != 0 {
+				t.Fatalf("密钥文件不能用时不应当运行签名脚本，运行了 %d 次", f.jwsRuns)
+			}
+			if fr := rep.Files[catalog.BrewJWS]; fr.State != "unchanged" {
+				t.Fatalf("签名文件应当沿用上一批: %+v", fr)
+			}
+			if rep.Manifest != "generated" || rep.Pushed {
+				t.Fatalf("其余各项照常处理；这一批没有变化，不推送: %+v", rep)
+			}
+		})
+	}
+}
+
+// 密钥文件能用时才运行签名脚本，并且只运行一次。
+func TestRunExportRunsSigningScriptWithUsableKey(t *testing.T) {
+	f := newExportFixture(t)
+	st := mustOpen(t, f.p)
+	seedFromSamples(t, st)
+	st.Close()
+	rep, err := f.run(t, ExportOptions{})
+	if err != nil {
+		t.Fatalf("导出出错: %v", err)
+	}
+	if rep.JWS != "generated" || f.jwsRuns != 1 {
+		t.Fatalf("密钥文件能用时应当运行一次签名脚本: %q，运行了 %d 次", rep.JWS, f.jwsRuns)
+	}
+}
+
+func mustOpen(t *testing.T, p Paths) *store.Store {
+	t.Helper()
+	st, err := OpenStore(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
 }
 
 // 来源表一行都没有的清单不生成：上一批有这个文件就沿用，没有就记为 missing 并写明原因。

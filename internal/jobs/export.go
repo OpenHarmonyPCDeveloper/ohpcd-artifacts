@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -211,9 +213,15 @@ func export(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths,
 		}
 	}
 	report.JWS = "generated"
+	keyProblem := brewJWSKeyProblem(sec.BrewJWSPrivateKey)
 	switch {
 	case source == "":
 		report.JWS = "skipped: 没有配方清单"
+	case keyProblem != nil:
+		// 签名脚本在密钥文件不存在时会在那个位置新生成一把密钥来签名，这样的签名读的一方核对不过。
+		// 所以密钥文件不在、或者打不开时不运行脚本，签名文件沿用上一批（架构会话第 27 条第四节）。
+		report.JWS = "skipped: " + keyProblem.Error()
+		log.Warn("签名私钥文件不能用，不运行签名脚本", "reason", keyProblem.Error())
 	default:
 		outPath := filepath.Join(staging, catalog.BrewJWS)
 		res := run([]string{ex.Python, filepath.Join(ex.DistroDir, "tools", "gen_brew_jws.py"), "--manifest", source, "--out", outPath}, 60*time.Second)
@@ -346,6 +354,38 @@ func catalogEncode(doc any) ([]byte, error) {
 		return nil, err
 	}
 	return catalog.Gzip(raw)
+}
+
+// brewJWSKeyProblem 检查签名脚本要用的密钥文件：给了位置、是普通文件、能打开；都满足时返回 nil。
+// 原因的文字里不写路径。
+func brewJWSKeyProblem(path string) error {
+	if path == "" {
+		return errors.New("没有给出签名私钥文件的位置")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return errors.New("签名私钥文件不存在")
+		}
+		return fmt.Errorf("签名私钥文件不能查看（%v）", errnoText(err))
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("签名私钥文件不是普通文件")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("签名私钥文件打不开（%v）", errnoText(err))
+	}
+	f.Close()
+	return nil
+}
+
+// errnoText 取文件操作出错时系统的原因（例如 permission denied），不带路径。
+func errnoText(err error) string {
+	if u := errors.Unwrap(err); u != nil {
+		return u.Error()
+	}
+	return "原因不明"
 }
 
 func manifestSkipReason(res commandResult) string {
