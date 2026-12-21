@@ -10,6 +10,8 @@ User=ohpcd
 Group=ohpcd
 WorkingDirectory=/var/lib/ohpcd-artifacts
 EnvironmentFile=/etc/ohpcd-artifacts/secrets.env
+# Conan 采集用主机上现有的 conan 与它现有的配置目录（与原来的采集相同）
+Environment=CONAN_HOME=/var/lib/ohpcd/conan2
 ExecStart=/opt/ohpcd-artifacts/bin/ohpcd-artifacts conan
 # 已有同一件事在运行时程序以 3 退出：这不是失败，管理页不把它算成异常
 SuccessExitStatus=3

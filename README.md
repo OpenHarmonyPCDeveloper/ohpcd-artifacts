@@ -206,6 +206,7 @@ ohpcd-artifacts serve
 
 - 与现在的采集同名的 4 个定时器（支持列表、Conan、brew、导出）名字与周期不变，只是服务里改成运行组件；制品仓同步的定时器是新增的。
 - 服务都以 `ohpcd` 用户运行，工作目录是 `/var/lib/ohpcd-artifacts`，凭据只从 `/etc/ohpcd-artifacts/secrets.env` 读（制品仓的认证 `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN` 也要写在里面；组件不读平台的 `/etc/ohpcd/secrets.env`）。这件事已有运行时程序以 3 退出，服务单元里写 `SuccessExitStatus=3`，不算失败。
+- Conan 采集用主机上现有的 `conan` 命令（生产上是 2.30.0）与它现有的配置目录：`ohpcd-collector.service` 里设 `CONAN_HOME=/var/lib/ohpcd/conan2`，与原来的采集相同；这个目录属于 `ohpcd` 用户，权限 0750。
 - 数据库身份：设置里 `platform.write` 为真以后组件写平台的表，它连接平台数据库用的身份要有的权限见「每件事的细节」里「写平台的表」一项（9 张表的读写、使用 public 模式、建临时表，`python_packages`、`reg_packages` 两个自增序号上的查询与设值）。这个身份和 `/etc/ohpcd-artifacts/secrets.env` 里的 `OHPCD_DB_URL` 由安装的人在建单元文件以前准备好。
 - 控制套接字 `/run/ohpcd-artifacts/control.sock` 由套接字单元建立，权限 `0600`、属于 `ohpcd`；运行时目录由 `tmpfiles.d/ohpcd-artifacts.conf` 在开机时建立（`0750 ohpcd`）。
 - 定时器都带 `Persistent=true`，停机错过的那次在开机后补跑。服务是 `oneshot`，没有启动超时（支持列表同步里 npm 下载量那一段被限流时可能运行几个小时）。
