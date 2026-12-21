@@ -32,10 +32,16 @@ type BrewReport struct {
 type BrewOptions struct {
 	Run      commandRunner                                           // 运行命令行；省略时真的运行
 	FetchJWS func(url string, timeout time.Duration) ([]byte, error) // 取官方配方清单；省略时真的访问网络
+	OutPath  string                                                  // 这次把清单写到哪里；由 RunBrew 按设置决定，空时用设置里的 out_path
 }
 
 // RunBrew 做一次 brew 这件事。
+// 设置里 export.push 为假（并行运行期间）时组件不是发布者，清单不写设置里的 out_path（那是网关读的文件，
+// 由旧的同步写着），写到数据目录里的 brew-manifest.json，留着比对（架构会话第 22 条第二节第 1 点）。
 func RunBrew(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts BrewOptions, log *slog.Logger) (BrewReport, error) {
+	if !cfg.Export.PushEnabled() {
+		opts.OutPath = filepath.Join(p.DataDir, dataBrewManifestName)
+	}
 	var report BrewReport
 	err := WithRun(ctx, p, "brew", log, func(ctx context.Context, st *store.Store) (Outcome, error) {
 		var err error
@@ -54,6 +60,9 @@ func brew(cfg config.Config, opts BrewOptions, log *slog.Logger) (BrewReport, er
 		fetch = fetchJWS
 	}
 	b := cfg.Brew
+	if opts.OutPath != "" {
+		b.OutPath = opts.OutPath
+	}
 	report := BrewReport{}
 
 	// 1. 更新配方仓库的检出：第一次是克隆，之后是取回并硬重置到远端跟踪分支。

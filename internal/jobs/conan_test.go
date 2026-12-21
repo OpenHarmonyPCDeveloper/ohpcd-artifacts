@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -54,6 +56,7 @@ func TestParseConanListJSON(t *testing.T) {
 }
 
 func TestRunConan(t *testing.T) {
+	t.Setenv("CONAN_HOME", t.TempDir())
 	paths := Paths{DataDir: filepath.Join(t.TempDir(), "data"), RunDir: filepath.Join(t.TempDir(), "run")}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := config.Config{}
@@ -157,6 +160,7 @@ func TestConanRemoteErrorIsRedacted(t *testing.T) {
 	redact.Reset()
 	t.Cleanup(redact.Reset)
 	redact.Register("CNB_REGISTRY_TOKEN", token)
+	t.Setenv("CONAN_HOME", t.TempDir())
 
 	paths := Paths{DataDir: filepath.Join(t.TempDir(), "data"), RunDir: filepath.Join(t.TempDir(), "run")}
 	var buf bytes.Buffer
@@ -190,5 +194,92 @@ func TestConanRemoteErrorIsRedacted(t *testing.T) {
 		if !strings.Contains(text, "[已遮盖:CNB_REGISTRY_TOKEN]") {
 			t.Errorf("%s里没有占位符：%s", name, text)
 		}
+	}
+}
+
+// unsetenv 拿掉一个环境变量，测试结束时恢复原值。
+func unsetenv(t *testing.T, key string) {
+	t.Helper()
+	old, had := os.LookupEnv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if had {
+			os.Setenv(key, old)
+		}
+	})
+}
+
+// 运行 Conan 采集以前先检查配置目录（架构会话第 22 条第二节第 2 点）：CONAN_HOME 没有设置、或指到的目录不存在时，
+// 不调用 conan，映像与平台的表都不写，这次运行记成失败并写明原因。
+func TestRunConanChecksConanHome(t *testing.T) {
+	paths := Paths{DataDir: filepath.Join(t.TempDir(), "data"), RunDir: filepath.Join(t.TempDir(), "run")}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config.Config{}
+	cfg.Conan.Binary, cfg.Conan.Remote = "conan", "ohpcd"
+	// 设置里 platform.write 为真而没有连接串：写平台的表那一步一旦被走到，错误里就会多出「写不了平台的表」。
+	cfg.Platform.Write = true
+
+	called := 0
+	runner := func([]string, time.Duration) commandResult {
+		called++
+		return commandResult{Stdout: `{"ohpcd": {"zlib/1.2.13": {}}}`}
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, tc := range []struct {
+		name, home, want string
+		unset            bool
+	}{
+		{"没有设置", "", "CONAN_HOME 没有设置", true},
+		{"只写着空白", "  ", "CONAN_HOME 没有设置", false},
+		{"目录不存在", missing, "CONAN_HOME 指到的目录不存在（" + missing + "）", false},
+	} {
+		if tc.unset {
+			unsetenv(t, "CONAN_HOME")
+		} else {
+			t.Setenv("CONAN_HOME", tc.home)
+		}
+		report, err := RunConan(context.Background(), cfg, config.Secrets{}, paths, ConanOptions{Runner: runner}, log)
+		if !errors.Is(err, errConanNotRun) {
+			t.Errorf("%s：得到错误 %v，要带着「Conan 采集没有运行」", tc.name, err)
+		}
+		if err == nil || !strings.HasPrefix(err.Error(), "Conan 采集没有运行：") || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s：错误里要写明「%s」，得到 %v", tc.name, tc.want, err)
+		}
+		if strings.Contains(err.Error(), "写不了平台的表") {
+			t.Errorf("%s：配置目录的检查没有通过，却走到了写平台的表那一步：%v", tc.name, err)
+		}
+		if !reflect.DeepEqual(report, map[string]any{"pulled": 0, "written": 0}) {
+			t.Errorf("%s：结果 %v", tc.name, report)
+		}
+		doc, err := ReadStatus(paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := doc.Jobs["conan"]; st.LastResult != ResultFailed || !strings.Contains(st.LastError, tc.want) {
+			t.Errorf("%s：状态文件里应当记成失败并写明原因，得到 %+v", tc.name, st)
+		}
+	}
+	if called != 0 {
+		t.Errorf("配置目录的检查没有通过，conan 却被调用了 %d 次", called)
+	}
+	st, err := OpenStore(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var n int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM reg_packages`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("映像里的行数：%d、%v，要是 0", n, err)
+	}
+
+	// 配置目录在：照常运行。
+	cfg.Platform.Write = false
+	t.Setenv("CONAN_HOME", t.TempDir())
+	if report, err := RunConan(context.Background(), cfg, config.Secrets{}, paths, ConanOptions{Runner: runner}, log); err != nil {
+		t.Errorf("配置目录在时应当照常列包，得到 %v", err)
+	} else if report["pulled"] != 1 {
+		t.Errorf("结果 %v", report)
 	}
 }

@@ -138,6 +138,40 @@ func readOut(t *testing.T, path string) string {
 	return string(data)
 }
 
+// 只生成、不推送时（设置里 export.push 为假）组件不是发布者：清单不写设置里的 out_path（网关读的文件），
+// 写到数据目录里（架构会话第 22 条第二节第 1 点）。设置里推送时照旧写 out_path。
+func TestRunBrewNoPushKeepsGatewayFileUnwritten(t *testing.T) {
+	cfg, f, paths := newBrew(t)
+	gateway := f.out // 设置里的 out_path：这里当作网关读的那个文件
+	push := false
+	cfg.Export.Push = &push
+	f.out = filepath.Join(paths.DataDir, dataBrewManifestName)
+
+	report, err := runBrew(cfg, f, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Manifest != "generated 12 formulas" {
+		t.Errorf("结果：%+v", report)
+	}
+	if _, err := os.Stat(gateway); !os.IsNotExist(err) {
+		t.Errorf("不推送时不应写设置里的 out_path，检查 %s 得到 %v", gateway, err)
+	}
+	if got := readOut(t, f.out); !strings.Contains(got, `"name": "zlib"`) || !strings.Contains(got, `"core_formula_count": 2`) {
+		t.Errorf("数据目录里的清单不对：%s", got)
+	}
+
+	// 设置里推送：写设置里的 out_path。
+	cfg.Export.Push = nil
+	f.out = gateway
+	if _, err := runBrew(cfg, f, paths); err != nil {
+		t.Fatal(err)
+	}
+	if got := readOut(t, gateway); !strings.Contains(got, `"name": "zlib"`) || !strings.Contains(got, `"core_formula_count": 2`) {
+		t.Errorf("推送时 out_path 里的清单不对：%s", got)
+	}
+}
+
 func TestRunBrew(t *testing.T) {
 	cfg, f, paths := newBrew(t)
 

@@ -70,7 +70,8 @@ func publishedOrder(includeWheels bool) []string {
 	return order
 }
 
-// RunExport 做一次 export 这件事。设置里 export.push 为假、或命令行给了 --no-push 时只生成、比较，不推送。
+// RunExport 做一次 export 这件事。设置里 export.push 为假、或命令行给了 --no-push 时只生成、比较，不推送，
+// 也不写网关读的指纹文件（指纹写在数据目录里的 fingerprints.json）。
 func RunExport(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts ExportOptions, log *slog.Logger) (ExportReport, error) {
 	opts.NoPush = opts.NoPush || !cfg.Export.PushEnabled()
 	var report ExportReport
@@ -197,8 +198,13 @@ func export(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths,
 	}
 
 	// brew 签名文件：调用 distro 仓库里的脚本，输入是 brew 这件事写出的配方清单（没有时用配方仓库自带的）。
+	// 并行运行期间（设置里 export.push 为假）brew 这件事把清单写在数据目录里（见 RunBrew），先读那一份。
 	source := ""
-	for _, cand := range []string{ex.BrewManifest, ex.BrewManifest2} {
+	candidates := []string{ex.BrewManifest, ex.BrewManifest2}
+	if !ex.PushEnabled() {
+		candidates = append([]string{filepath.Join(p.DataDir, dataBrewManifestName)}, candidates...)
+	}
+	for _, cand := range candidates {
 		if pathExists(cand) {
 			source = cand
 			break
@@ -309,14 +315,29 @@ func export(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths,
 	}
 	fpDoc := fingerprintsDoc(ex.RepoSlug, generatedAt, order, report.Files)
 	outputs["fingerprints"] = contract.SHA256Hex(fpDoc)
-	report.Fingerprints, err = writeFingerprints(sec.FingerprintsPath, fpDoc)
+	// 指纹文件是网关读的，发现文档按它生成；它描述的是 data 分支上发布着的文件。这一次导出会推送时组件是发布者，
+	// 才写网关读的那一份（环境变量 DISCOVERY_FINGERPRINTS_PATH 指到的文件）。只生成、不推送时（设置里 export.push 为假，
+	// 或命令行给了 --no-push）data 分支还是旧的导出在推送，指纹文件也由它写；组件把指纹写在数据目录里留着比对
+	//（架构会话第 22 条第二节第 1 点）。
+	fpPath := filepath.Join(p.DataDir, dataFingerprintsName)
+	if !opts.NoPush {
+		fpPath = sec.FingerprintsPath
+	}
+	report.Fingerprints, err = writeFingerprints(fpPath, fpDoc)
 	if err != nil {
 		return report, inputs, outputs, err
 	}
 	log.Info("导出完成", "outcome", report.Outcome, "changed", strings.Join(report.Changed, ","),
-		"pushed", report.Pushed, "fingerprints", report.Fingerprints)
+		"pushed", report.Pushed, "fingerprints", report.Fingerprints, "fingerprints_file", fpPath)
 	return report, inputs, outputs, nil
 }
+
+// 并行运行期间（设置里 export.push 为假，或这一次导出带了 --no-push）组件不是发布者，网关读的两个文件
+// （指纹文件、配方清单）由旧的导出写着。组件把它们写在数据目录里的这两个文件里，留着比对（架构会话第 22 条第二节第 1 点）。
+const (
+	dataFingerprintsName = "fingerprints.json"
+	dataBrewManifestName = "brew-manifest.json"
+)
 
 // catalogEncode 把一份清单写成紧凑的 JSON（键按字符顺序，与现在发布的文件相同），再用固定的方式压缩。
 func catalogEncode(doc any) ([]byte, error) {

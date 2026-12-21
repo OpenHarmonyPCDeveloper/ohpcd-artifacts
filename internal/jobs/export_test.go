@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ type exportFixture struct {
 	manifestOK bool   // 替身写不写 manifest.json
 	badJWS     bool   // 替身写出不合约定的签名文件
 	jwsRuns    int
+	jwsSources []string // 每次生成签名文件时用的配方清单
 }
 
 func newExportFixture(t *testing.T) *exportFixture {
@@ -128,13 +130,17 @@ func (f *exportFixture) runPython(args []string, timeout time.Duration) commandR
 		}
 		return commandResult{ExitCode: 0}
 	case "gen_brew_jws.py":
-		var out string
+		var out, source string
 		for i := 2; i+1 < len(args); i++ {
 			if args[i] == "--out" {
 				out = args[i+1]
 			}
+			if args[i] == "--manifest" {
+				source = args[i+1]
+			}
 		}
 		f.jwsRuns++
+		f.jwsSources = append(f.jwsSources, source)
 		content := f.signedJWS()
 		if f.badJWS {
 			content = []byte(`{"payload":"W10=","signatures":[{"signature":"x"}]}`)
@@ -572,4 +578,93 @@ func TestWriteFingerprintsStates(t *testing.T) {
 	if !strings.Contains(string(data), `"blob_sha":"9"`) {
 		t.Fatalf("重写以后的内容不对: %s", data)
 	}
+}
+
+// 只生成、不推送时组件不是发布者：不写网关读的指纹文件（环境变量 DISCOVERY_FINGERPRINTS_PATH 指到的文件），
+// 指纹写在数据目录里；brew 这件事写在数据目录里的配方清单，生成签名文件时先用它。
+// 这一次导出会推送时才写网关读的那一份（架构会话第 22 条第二节第 1 点）。
+func TestRunExportNoPushKeepsGatewayFileUnwritten(t *testing.T) {
+	f := newExportFixture(t)
+	st, err := OpenStore(f.p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedFromSamples(t, st)
+	st.Close()
+	gateway := f.sec.FingerprintsPath
+	dataCopy := filepath.Join(f.p.DataDir, dataFingerprintsName)
+	if _, err := os.Stat(gateway); !os.IsNotExist(err) {
+		t.Fatalf("测试开始时网关读的文件应当还不存在：%v", err)
+	}
+	// brew 这件事在不推送时写在数据目录里的配方清单。
+	dataManifest := filepath.Join(f.p.DataDir, dataBrewManifestName)
+	if err := os.WriteFile(dataManifest, []byte("[]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 设置里 export.push 为假：指纹写在数据目录里，网关读的文件不写。
+	push := false
+	f.cfg.Export.Push = &push
+	rep, err := f.run(t, ExportOptions{})
+	if err != nil {
+		t.Fatalf("不推送的导出出错: %v", err)
+	}
+	if rep.Pushed || rep.Fingerprints != "written" {
+		t.Fatalf("不推送的导出的结果不对: %+v", rep)
+	}
+	if _, err := os.Stat(gateway); !os.IsNotExist(err) {
+		t.Fatalf("不推送时不应写网关读的指纹文件，检查 %s 得到 %v", gateway, err)
+	}
+	names, _ := readFingerprints(t, dataCopy)
+	if len(names) != 6 {
+		t.Fatalf("数据目录里的指纹文件应当有 6 个文件，得到 %v", names)
+	}
+	if len(f.jwsSources) != 1 || f.jwsSources[0] != dataManifest {
+		t.Fatalf("不推送时生成签名文件应当先用数据目录里的配方清单，得到 %v", f.jwsSources)
+	}
+
+	// 2. 设置里推送、这一次带了 --no-push：仍然不写网关读的文件；数据目录里的指纹没有变，不重写。
+	cfgPush := true
+	f.cfg.Export.Push = &cfgPush
+	before, _ := os.ReadFile(dataCopy)
+	info, _ := os.Stat(dataCopy)
+	rep, err = f.run(t, ExportOptions{NoPush: true})
+	if err != nil {
+		t.Fatalf("带 --no-push 的导出出错: %v", err)
+	}
+	if rep.Fingerprints != "unchanged" {
+		t.Fatalf("指纹没有变，数据目录里的指纹文件不应重写: %+v", rep)
+	}
+	if now, _ := os.Stat(dataCopy); !now.ModTime().Equal(info.ModTime()) || string(before) != string(mustRead(t, dataCopy)) {
+		t.Fatal("指纹没有变，数据目录里的指纹文件却被重写了")
+	}
+	if _, err := os.Stat(gateway); !os.IsNotExist(err) {
+		t.Fatalf("带 --no-push 时不应写网关读的指纹文件，检查 %s 得到 %v", gateway, err)
+	}
+	if len(f.jwsSources) != 2 || f.jwsSources[1] != f.cfg.Export.BrewManifest {
+		t.Fatalf("设置里推送时生成签名文件应当用设置里的配方清单，得到 %v", f.jwsSources)
+	}
+
+	// 3. 设置里推送、这一次没有带 --no-push：写网关读的那一份，文件与指纹和数据目录里的那一份相同（生成时间不算）。
+	rep, err = f.run(t, ExportOptions{})
+	if err != nil {
+		t.Fatalf("推送的导出出错: %v", err)
+	}
+	if rep.Fingerprints != "written" {
+		t.Fatalf("第一次写网关读的指纹文件应当是写出: %+v", rep)
+	}
+	gotNames, gotFiles := readFingerprints(t, gateway)
+	wantNames, wantFiles := readFingerprints(t, dataCopy)
+	if !reflect.DeepEqual(gotNames, wantNames) || !reflect.DeepEqual(gotFiles, wantFiles) {
+		t.Fatalf("网关读的指纹文件与数据目录里的不相同：\n%v %v\n%v %v", gotNames, gotFiles, wantNames, wantFiles)
+	}
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

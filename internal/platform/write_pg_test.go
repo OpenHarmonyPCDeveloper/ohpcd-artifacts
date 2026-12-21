@@ -1,13 +1,15 @@
 package platform
 
-// 带真数据库的测试：环境变量 OHPCD_TEST_PG_HOST 给了 PostgreSQL 的套接字目录时才运行，连接不带任何凭据。
-// 在本机的 WSL 里起一个临时的 PostgreSQL 来跑（做法见仓库 README 的「测试」）。平台与测试机上是 PostgreSQL 16，
-// 这里的写法不依赖版本。
+// 带真数据库的测试：环境变量 OHPCD_TEST_PG_HOST 给了 PostgreSQL 的地址（或套接字目录）时才运行。
+// 在本机的 WSL 里起一个临时的 PostgreSQL 来跑（做法见仓库 README 的「测试」），连接不带任何凭据。
+// 在测试机上运行时带口令：从环境变量 OHPCD_TEST_PG_PASSWORD 读（见 testDSN）。
+// 平台与测试机上是 PostgreSQL 16，这里的写法不依赖版本。
 
 import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -24,8 +26,7 @@ func testDB(t *testing.T) *sql.DB {
 	if port == "" {
 		port = "5432"
 	}
-	dsn := fmt.Sprintf("postgres://%s@/%s?host=%s&port=%s&sslmode=disable",
-		envOr("OHPCD_TEST_PG_USER", "ohpcd_test"), envOr("OHPCD_TEST_PG_NAME", "ohpcd_artifacts_test"), host, port)
+	dsn := testDSN(host, port, envOr("OHPCD_TEST_PG_USER", "ohpcd_test"), envOr("OHPCD_TEST_PG_NAME", "ohpcd_artifacts_test"))
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -37,6 +38,29 @@ func testDB(t *testing.T) *sql.DB {
 	t.Cleanup(func() { db.Close() })
 	resetSchema(t, db)
 	return db
+}
+
+// testDSN 拼测试库的连接串。口令从环境变量 OHPCD_TEST_PG_PASSWORD 来：测试机上它由凭据文件放进进程的环境，
+// 不进命令的参数、不显示；没有设置时不带口令（本机临时的 PostgreSQL 不需要）。口令里的特殊字符按地址的写法转义。
+func testDSN(host, port, user, name string) string {
+	u := url.User(user)
+	if pw := os.Getenv("OHPCD_TEST_PG_PASSWORD"); pw != "" {
+		u = url.UserPassword(user, pw)
+	}
+	return fmt.Sprintf("postgres://%s@/%s?host=%s&port=%s&sslmode=disable", u.String(), name, host, port)
+}
+
+// 连接串里的口令要转义；没有口令时不带。
+func TestTestDSN(t *testing.T) {
+	const host, port = "127.0.0.1", "5432"
+	if got, want := testDSN(host, port, "u1", "d1"), "postgres://u1@/d1?host=127.0.0.1&port=5432&sslmode=disable"; got != want {
+		t.Errorf("没有口令：得到 %s，要是 %s", got, want)
+	}
+	t.Setenv("OHPCD_TEST_PG_PASSWORD", "p@ss:w/rd ?#")
+	if got, want := testDSN(host, port, "u1", "d1"),
+		"postgres://u1:p%40ss%3Aw%2Frd%20%3F%23@/d1?host=127.0.0.1&port=5432&sslmode=disable"; got != want {
+		t.Errorf("带口令：得到 %s，要是 %s", got, want)
+	}
 }
 
 func envOr(k, def string) string {

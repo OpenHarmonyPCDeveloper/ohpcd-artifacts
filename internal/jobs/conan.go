@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -105,15 +106,42 @@ func RunConan(ctx context.Context, cfg config.Config, sec config.Secrets, p Path
 	report := map[string]any{"pulled": 0, "written": 0}
 	err := WithRun(ctx, p, "conan", log, func(ctx context.Context, st *store.Store) (Outcome, error) {
 		jerr := conanJob(ctx, cfg, sec, st, opts, report, log)
+		if errors.Is(jerr, errConanNotRun) {
+			// 配置目录的检查没有通过：映像与平台的表都不写。
+			return Outcome{Result: report}, jerr
+		}
 		pres, perr := writePlatform(ctx, cfg, sec, st, conanTargets(), log)
 		return Outcome{Result: report}, errors.Join(jerr, addPlatformResult(report, pres, perr))
 	})
 	return report, err
 }
 
+// errConanNotRun 表示 Conan 采集在列包以前就停下了：配置目录的检查没有通过，映像与平台的表都没有写。
+var errConanNotRun = errors.New("Conan 采集没有运行")
+
+// conanHomeProblem 检查 Conan 采集要用的配置目录。conan 从环境变量 CONAN_HOME 找它的配置目录（制品仓登记在那里）；
+// 没有设置时它会在运行用户的主目录里新建一个，那里没有登记制品仓，采集必然失败，还会在主目录里留下文件
+// （2026-12-21 在测试机上核对脚本漏传这个变量时发生过，架构会话第 22 条第二节第 2 点）。
+// 所以 CONAN_HOME 没有设置、或指到的目录不存在时，这件事不运行。
+func conanHomeProblem() error {
+	home := strings.TrimSpace(os.Getenv("CONAN_HOME"))
+	if home == "" {
+		return errors.New("CONAN_HOME 没有设置：服务单元文件里设置了它，手工运行时要把它带在环境里")
+	}
+	if info, err := os.Stat(home); err != nil || !info.IsDir() {
+		return fmt.Errorf("CONAN_HOME 指到的目录不存在（%s）", home)
+	}
+	return nil
+}
+
 // conanJob 用 conan 列出制品仓里的全部包，写进 reg_packages 的映像。
 func conanJob(ctx context.Context, cfg config.Config, sec config.Secrets, st *store.Store, opts ConanOptions,
 	report map[string]any, log *slog.Logger) error {
+	if err := conanHomeProblem(); err != nil {
+		err = fmt.Errorf("%w：%w", errConanNotRun, err)
+		log.Error("Conan 采集没有运行", "err", err)
+		return err
+	}
 	packages, err := listConanPackages(opts.Runner, cfg.Conan.Binary, cfg.Conan.Remote)
 	if err != nil {
 		log.Error("用 conan 列包失败", "err", err)
