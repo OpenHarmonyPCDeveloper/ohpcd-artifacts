@@ -410,6 +410,10 @@ func AsInt(v any) (int, bool) {
 		return int(i), true
 	case float64:
 		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
 	case string:
 		if strings.TrimSpace(n) == "" {
 			return 0, false

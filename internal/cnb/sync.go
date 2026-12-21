@@ -165,12 +165,7 @@ func MapToRegRow(cfg Config, slug string, listItem, detail map[string]any) (RegR
 	if version == "" {
 		return RegRow{}, false
 	}
-	pull, ok := AsInt(detail["pull_count"])
-	if !ok {
-		if pull, ok = AsInt(listItem["pull_count"]); !ok {
-			return RegRow{}, false
-		}
-	}
+	pull := pullCountOr(detail["pull_count"], listItem["pull_count"])
 	hint := AsString(detail["desc"])
 	if hint == "" {
 		hint = AsString(listItem["description"])
@@ -227,14 +222,7 @@ func PyRows(cfg Config, slug string, pkgs []Package) (rows []PyVersionRow, unnam
 				unnamed++
 				continue
 			}
-			pull, ok := AsInt(tag["pull_count"])
-			if !ok {
-				if pull, ok = AsInt(p.Detail["pull_count"]); !ok {
-					if pull, ok = AsInt(p.ListItem["pull_count"]); !ok {
-						pull = 0
-					}
-				}
-			}
+			pull := pullCountOr(tag["pull_count"], p.Detail["pull_count"], p.ListItem["pull_count"])
 			summary := AsString(p.Detail["desc"])
 			if summary == "" {
 				summary = AsString(p.ListItem["description"])
@@ -394,4 +382,16 @@ func TagsDigest(tags []map[string]any) string {
 	sort.Strings(lines)
 	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
 	return hex.EncodeToString(sum[:])
+}
+
+// pullCountOr 按给出的顺序取第一个不是 0 的拉取次数，都没有时是 0。与旧采集相同（它用 or 串起来取值）：
+// 版本标签上的拉取次数常常是 0，这时要取包的，不能把 0 写进平台的表
+// （测试机第 2 步的比对里有 96 行因此只在拉取次数上不同）。
+func pullCountOr(values ...any) int {
+	for _, v := range values {
+		if n, ok := AsInt(v); ok && n != 0 {
+			return n
+		}
+	}
+	return 0
 }
