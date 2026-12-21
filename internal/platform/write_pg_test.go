@@ -51,8 +51,10 @@ func testDSN(host, port, user, name string) string {
 }
 
 // 连接串里的口令要转义；没有口令时不带。
+// 在测试机上运行时进程的环境里带着 OHPCD_TEST_PG_PASSWORD（见 testDSN），所以「没有口令」的一例先把它清掉。
 func TestTestDSN(t *testing.T) {
 	const host, port = "127.0.0.1", "5432"
+	t.Setenv("OHPCD_TEST_PG_PASSWORD", "")
 	if got, want := testDSN(host, port, "u1", "d1"), "postgres://u1@/d1?host=127.0.0.1&port=5432&sslmode=disable"; got != want {
 		t.Errorf("没有口令：得到 %s，要是 %s", got, want)
 	}
