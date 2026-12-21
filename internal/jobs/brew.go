@@ -110,7 +110,7 @@ func updateBrewRepo(run commandRunner, b config.Brew) (string, error) {
 	if !pathExists(filepath.Join(b.RepoDir, ".git")) {
 		res := run([]string{"git", "clone", "--quiet", b.RepoURL, b.RepoDir}, 300*time.Second)
 		if res.ExitCode != 0 {
-			return "", fmt.Errorf("clone 失败: %s", snippet(res.Stderr, 300))
+			return "", fmt.Errorf("clone 失败（%s）: %s", commandFailure(res), snippet(res.Stderr, 300))
 		}
 		return "cloned", nil
 	}
@@ -120,7 +120,7 @@ func updateBrewRepo(run commandRunner, b config.Brew) (string, error) {
 	before := head()
 	res := run([]string{"git", "-C", b.RepoDir, "fetch", "--quiet", "origin"}, 120*time.Second)
 	if res.ExitCode != 0 {
-		return "", fmt.Errorf("fetch 失败: %s", snippet(res.Stderr, 300))
+		return "", fmt.Errorf("fetch 失败（%s）: %s", commandFailure(res), snippet(res.Stderr, 300))
 	}
 	run([]string{"git", "-C", b.RepoDir, "reset", "--quiet", "--hard", "@{upstream}"}, 120*time.Second)
 	after := head()

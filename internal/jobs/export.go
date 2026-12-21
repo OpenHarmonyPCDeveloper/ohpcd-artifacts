@@ -33,10 +33,11 @@ type ExportOptions struct {
 
 // FileReport 是发布集里一个文件这一次的处理结果。
 type FileReport struct {
-	Rows    int    `json:"rows,omitempty"` // 清单的条数（配方清单与签名文件是配方的个数）
-	Bytes   int    `json:"bytes"`          // 发布着的字节数
-	BlobSHA string `json:"blob_sha"`       // 发布着的 git blob 编号
-	State   string `json:"state"`          // changed（这次换了）| added（上一批里没有）| unchanged（沿用上一批）| missing（没有生成出来）
+	Rows    int    `json:"rows,omitempty"`   // 清单的条数（配方清单与签名文件是配方的个数）
+	Bytes   int    `json:"bytes"`            // 发布着的字节数
+	BlobSHA string `json:"blob_sha"`         // 发布着的 git blob 编号
+	State   string `json:"state"`            // changed（这次换了）| added（上一批里没有）| unchanged（沿用上一批）| missing（没有生成出来）
+	Reason  string `json:"reason,omitempty"` // 这一批没有生成这个文件的原因（没有生成出来时才有）
 }
 
 // ExportReport 是 export 这件事的结果。
@@ -102,6 +103,7 @@ func export(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths,
 
 	// 2. 生成这一批的文件。
 	built := map[string]exportFile{}
+	notBuilt := map[string]string{} // 这一批没有生成的文件 → 原因
 	generatedAt := store.UTC(time.Now())
 	staging := filepath.Join(p.DataDir, "export-staging")
 	if err := os.MkdirAll(staging, 0o755); err != nil {
@@ -136,6 +138,13 @@ func export(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths,
 			}
 			packages, rows = e, len(e)
 		}
+		if rows == 0 {
+			// 来源表一行都没有：这件事还没有运行过，或者运行失败了。空的清单不能换掉发布着的清单，
+			// 所以这一批不生成这个文件，上一批的文件照旧（2026-12-21 在测试机上第一次试运行时发现）。
+			notBuilt[spec.name] = "来源表没有行"
+			log.Warn("清单的来源表没有行，这一批不生成这个文件", "file", spec.name)
+			continue
+		}
 		doc := catalog.Doc{SchemaVersion: 1, GeneratedAt: generatedAt, Kind: spec.kind, Ecosystem: spec.eco,
 			RowsTotal: rows, Packages: packages, Note: catalog.Note}
 		content, err := catalogEncode(doc)
@@ -150,21 +159,26 @@ func export(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths,
 			return report, inputs, outputs, err
 		}
 		doc.GeneratedAt = generatedAt
-		slices.SortFunc(doc.Packages, func(a, b catalog.WheelsEntry) int {
-			if c := strings.Compare(a.Name, b.Name); c != 0 {
-				return c
+		if len(doc.Packages) == 0 {
+			notBuilt[catalog.PythonWheels] = "来源表没有行"
+			log.Warn("清单的来源表没有行，这一批不生成这个文件", "file", catalog.PythonWheels)
+		} else {
+			slices.SortFunc(doc.Packages, func(a, b catalog.WheelsEntry) int {
+				if c := strings.Compare(a.Name, b.Name); c != 0 {
+					return c
+				}
+				return strings.Compare(a.Version, b.Version)
+			})
+			for i := range doc.Packages {
+				slices.SortFunc(doc.Packages[i].Extra.Wheels, func(a, b catalog.WheelItem) int { return strings.Compare(a.Filename, b.Filename) })
+				slices.Sort(doc.Packages[i].Extra.Runtimes)
 			}
-			return strings.Compare(a.Version, b.Version)
-		})
-		for i := range doc.Packages {
-			slices.SortFunc(doc.Packages[i].Extra.Wheels, func(a, b catalog.WheelItem) int { return strings.Compare(a.Filename, b.Filename) })
-			slices.Sort(doc.Packages[i].Extra.Runtimes)
+			content, err := catalogEncode(doc)
+			if err != nil {
+				return report, inputs, outputs, err
+			}
+			built[catalog.PythonWheels] = exportFile{name: catalog.PythonWheels, content: content, rows: doc.RowsTotal}
 		}
-		content, err := catalogEncode(doc)
-		if err != nil {
-			return report, inputs, outputs, err
-		}
-		built[catalog.PythonWheels] = exportFile{name: catalog.PythonWheels, content: content, rows: doc.RowsTotal}
 	}
 
 	// manifest.json：调用 distro 仓库里的脚本（脚本把文件写进它所在的仓库）。
@@ -248,7 +262,7 @@ func export(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths,
 			}
 			report.Changed = append(report.Changed, name)
 		}
-		report.Files[name] = FileReport{Rows: file.rows, State: state}
+		report.Files[name] = FileReport{Rows: file.rows, State: state, Reason: notBuilt[name]}
 	}
 
 	// 4. 推送之前核对这一批：每个文件都要合乎《制品数据发布格式 约定》，不合就停下来，不推送。

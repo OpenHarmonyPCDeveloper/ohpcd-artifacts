@@ -124,7 +124,7 @@ ohpcd-artifacts serve
 - `support`：两个源各自处理失败，一个失败不影响另一个，但只要有一个失败这次运行就记成失败；热门制品统计失败只记日志。读上游支持列表的表格时只取前 5 列，之后多出来的列不取。
 - `conan`：运行 `conan list '*' -r <conan.remote> -f json`。制品仓的登录信息在 conan 自己的配置里，组件不读。
 - `brew`：配方仓库的检出不存在时克隆，存在时更新到远端的最新提交；运行 `brew.gen_script` 生成 `brew.out_path`。
-- `export`：生成四个清单（`python-status.json.gz`、`python-packages.json.gz`、`npm-packages.json.gz`、`conan-packages.json.gz`；设置 `export.include_wheels` 时加 `python-wheels.json.gz`），调用 distro 检出里的 `tools/gen_manifest.py` 生成 `manifest.json`，调用 `tools/gen_brew_jws.py` 生成 `ohpcd-brew-formula.jws.json`。每个文件与 `data` 分支上一批比较：没有变的沿用上一批的文件，有变化的才换；`manifest.json` 与 brew 签名文件的两步出错时记为「跳过」。指纹只在有变化时才变；指纹文件只在指纹变化时重写，位置由 `DISCOVERY_FINGERPRINTS_PATH` 给出。推送时只提交换掉的文件。清单顶层的 `note` 只是说明文字，比较时不看它。
+- `export`：生成四个清单（`python-status.json.gz`、`python-packages.json.gz`、`npm-packages.json.gz`、`conan-packages.json.gz`；设置 `export.include_wheels` 时加 `python-wheels.json.gz`），调用 distro 检出里的 `tools/gen_manifest.py` 生成 `manifest.json`，调用 `tools/gen_brew_jws.py` 生成 `ohpcd-brew-formula.jws.json`。每个文件与 `data` 分支上一批比较：没有变的沿用上一批的文件，有变化的才换；`manifest.json` 与 brew 签名文件的两步出错时记为「跳过」。清单的来源表一行都没有时（这件事还没有运行过，或者运行失败），这个文件这一批不生成：上一批有就沿用，没有就记为 `missing`，结果里的 `reason` 写明「来源表没有行」。指纹只在有变化时才变；指纹文件只在指纹变化时重写，位置由 `DISCOVERY_FINGERPRINTS_PATH` 给出。推送时只提交换掉的文件。清单顶层的 `note` 只是说明文字，比较时不看它。
 - `compare`：组件这一边是库里 8 张表的映像，加上由 `registry_files` 得出的 `python_wheels`（平台标记是 `ohos_aarch64` 的 wheel）；平台那一边是对应的 9 张表。逐表比较每一行、每一列。时间列不比；平台上有而组件没有的行里，版本写作 `latest` 的行算允许的差别；`python_wheels` 不比 `size`；平台上是空的、现在也没有别的程序写的表不算差别。对平台的库只在只读事务里查询。标准错误输出里每张表一行，最后是要解释的差别的行数。
 
 ## 数据目录、运行记录与状态文件

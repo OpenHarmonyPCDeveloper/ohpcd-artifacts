@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"time"
@@ -33,15 +34,34 @@ var defaultRunner commandRunner = func(args []string, timeout time.Duration) com
 	err := cmd.Run()
 	res := commandResult{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: -1}
 	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	switch {
+	case err == nil:
+		// 成功结束的命令退出码是 0。之前成功时退出码留成 -1，调用的地方都当成失败
+		//（2026-12-21 在测试机上第一次试运行时发现：brew 的克隆成功了却报「clone 失败」）。
+		res.ExitCode = 0
+	case errors.As(err, &ee):
 		res.ExitCode = ee.ExitCode()
 	}
 	if ctx.Err() == context.DeadlineExceeded {
+		// 进程是被结束的，不是自己退出的：退出码一律记 -1（Windows 上被结束时报告的是 1）。
 		res.TimedOut = true
+		res.ExitCode = -1
 	}
 	var notFound *exec.Error
 	if errors.As(err, &notFound) {
 		res.NotFound = true
 	}
 	return res
+}
+
+// commandFailure 用一句话说明一条命令为什么没有成功：到了时间、找不到命令，或者进程自己的退出码。
+func commandFailure(res commandResult) string {
+	switch {
+	case res.TimedOut:
+		return "到了时间没有结束"
+	case res.NotFound:
+		return "找不到命令"
+	default:
+		return fmt.Sprintf("退出码 %d", res.ExitCode)
+	}
 }

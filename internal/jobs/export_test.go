@@ -408,7 +408,13 @@ func TestRunExport(t *testing.T) {
 		t.Fatalf("指纹文件里 python-status 的一项与结果不一致: %+v 对 %+v", files[catalog.PythonStatus], rep.Files[catalog.PythonStatus])
 	}
 
-	// 5. 打开新文件：python-wheels.json.gz 加进发布集，排在最后。
+	// 5. 打开新文件：python-wheels.json.gz 加进发布集，排在最后。库里先放一个本平台的 wheel
+	//（来源表一行都没有时这个文件不生成，见 TestRunExportEmptySourceKeepsPrevious）。
+	f.execSQL(`INSERT INTO registry_packages (registry, name, first_seen, last_seen) VALUES ('pypi', 'numpy', '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z')`)
+	f.execSQL(`INSERT INTO registry_versions (package_id, name, first_seen, last_seen)
+		VALUES ((SELECT id FROM registry_packages WHERE registry = 'pypi' AND name = 'numpy'), '2.3.1', '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z')`)
+	f.execSQL(`INSERT INTO registry_files (package_id, version, filename, kind, python_tag, abi_tag, platform_tag, is_ohos_wheel, first_seen, last_seen)
+		VALUES ((SELECT id FROM registry_packages WHERE registry = 'pypi' AND name = 'numpy'), '2.3.1', 'numpy-2.3.1-cp312-cp312-ohos_aarch64.whl', 'wheel', 'cp312', 'cp312', 'ohos_aarch64', 1, '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z')`)
 	f.cfg.Export.IncludeWheels = true
 	rep, err = f.run(t, ExportOptions{})
 	if err != nil {
@@ -500,6 +506,39 @@ func TestRunExportSkippedFilesKeepPrevious(t *testing.T) {
 	names, _ := readFingerprints(t, f.sec.FingerprintsPath)
 	if len(names) != 6 {
 		t.Fatalf("指纹文件里应当有 6 个文件，得到 %v", names)
+	}
+}
+
+// 来源表一行都没有的清单不生成：上一批有这个文件就沿用，没有就记为 missing 并写明原因。
+// 2026-12-21 在测试机上第一次试运行时，还没有运行过 support，export 把 packages 为 null 的
+// python-status.json.gz 写了出来，被格式核对拦下、整件事出错。
+func TestRunExportEmptySourceKeepsPrevious(t *testing.T) {
+	f := newExportFixture(t)
+	f.cfg.Export.IncludeWheels = true
+	// 不往库里写任何一行：四张来源表与 wheel 的来源都是空的。
+	rep, err := f.run(t, ExportOptions{})
+	if err != nil {
+		t.Fatalf("导出出错: %v", err)
+	}
+	lists := []string{catalog.PythonStatus, catalog.PythonPackages, catalog.NpmPackages, catalog.ConanPackages}
+	for _, name := range lists {
+		fr := rep.Files[name]
+		if fr.State != "unchanged" || fr.Reason != "来源表没有行" || fr.Rows != 0 {
+			t.Fatalf("%s 应当沿用上一批并写明原因: %+v", name, fr)
+		}
+	}
+	if fr := rep.Files[catalog.PythonWheels]; fr.State != "missing" || fr.Reason != "来源表没有行" {
+		t.Fatalf("python-wheels.json.gz 上一批里没有，应当记为 missing 并写明原因: %+v", fr)
+	}
+	if rep.Outcome != store.OutcomeUnchanged || len(rep.Changed) != 0 || rep.Pushed || rep.Commit != "" {
+		t.Fatalf("空的来源表不能换掉任何文件: %+v", rep)
+	}
+	if rep.Manifest != "generated" || rep.JWS != "generated" {
+		t.Fatalf("两个脚本不受来源表影响: %q %q", rep.Manifest, rep.JWS)
+	}
+	names, _ := readFingerprints(t, f.sec.FingerprintsPath)
+	if len(names) != 6 {
+		t.Fatalf("指纹文件里应当只有发布着的 6 个文件，得到 %v", names)
 	}
 }
 

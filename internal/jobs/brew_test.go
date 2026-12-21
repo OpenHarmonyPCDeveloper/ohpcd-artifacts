@@ -204,7 +204,7 @@ func TestRunBrew(t *testing.T) {
 	if err != nil {
 		t.Errorf("取回失败时有旧清单不应该失败：%v", err)
 	}
-	if report.Git != "failed: fetch 失败: fatal: 网络不通" || report.Manifest != "kept-old" || report.CoreCount != "" {
+	if report.Git != "failed: fetch 失败（退出码 128）: fatal: 网络不通" || report.Manifest != "kept-old" || report.CoreCount != "" {
 		t.Errorf("第四次的结果：%+v", report)
 	}
 	if got := readOut(t, f.out); got != kept {
@@ -261,7 +261,7 @@ func TestRunBrewFailures(t *testing.T) {
 	// 克隆失败、又没有上一次的清单：这件事失败。
 	f.gitFail = "clone"
 	report, err := runBrew(cfg, f, paths)
-	if err == nil || !strings.HasPrefix(report.Git, "failed: clone 失败: fatal: 无法访问") {
+	if err == nil || !strings.HasPrefix(report.Git, "failed: clone 失败（退出码 128）: fatal: 无法访问") {
 		t.Errorf("克隆失败：得到 %v、%+v", err, report)
 	}
 	if _, err := os.Stat(f.out); !os.IsNotExist(err) {
