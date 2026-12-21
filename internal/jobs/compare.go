@@ -22,7 +22,7 @@ type CompareReport struct {
 	GeneratedAt  string                 `json:"generated_at"`
 	Tables       []platform.TableResult `json:"tables"`
 	Notes        []string               `json:"notes,omitempty"`
-	Unexplained  int                    `json:"unexplained_rows"`         // 不能用「latest 行」与「时间列」解释的差别的行数
+	Unexplained  int                    `json:"unexplained_rows"`         // 不能用「latest 行」「时间列」「计数只增」解释的差别的行数
 	EmptyOnOther []string               `json:"empty_on_other,omitempty"` // 平台上是空的、现在也没有别的程序写的表
 	OK           bool                   `json:"ok"`
 }
@@ -64,7 +64,7 @@ func RunCompare(ctx context.Context, cfg config.Config, sec config.Secrets, p Pa
 			rep.Tables = append(rep.Tables, res)
 			log.Info("比对了一张表", "table", t.Name, "component", res.ComponentRows, "platform", res.PlatformRows,
 				"only_component", res.OnlyComponent, "only_platform", res.OnlyPlatform, "different", res.Different,
-				"same", res.Same, "allowed_latest", res.AllowedLatest)
+				"same", res.Same, "allowed_latest", res.AllowedLatest, "counter_only", res.CounterOnly)
 		}
 		return nil
 	})
@@ -74,6 +74,7 @@ func RunCompare(ctx context.Context, cfg config.Config, sec config.Secrets, p Pa
 	rep.Notes = append(rep.Notes,
 		"不比的列：两边写入的时刻不同的时间列",
 		"允许的差别：平台上有而组件没有的行里，版本写作 latest 的行",
+		"计数只增：两边都有的行里，只有 pull_count 一列不同、并且组件的数不小于平台的数的行；每张表写明有多少行（counter_only_rows），不算需要解释",
 		"python_wheels 不比 size：文件列表页不带大小（设计第 13 节第 2 项）")
 	rep.OK = rep.Unexplained == 0
 	return rep, nil
@@ -190,6 +191,9 @@ func CompareSummary(rep CompareReport) string {
 			r.Table, r.ComponentRows, r.PlatformRows, r.OnlyComponent, r.OnlyPlatform, r.Different, r.Same)
 		if r.AllowedLatest > 0 {
 			fmt.Fprintf(&b, "；允许的 latest 行 %d", r.AllowedLatest)
+		}
+		if r.CounterOnly > 0 {
+			fmt.Fprintf(&b, "；计数只增 %d", r.CounterOnly)
 		}
 		b.WriteString("\n")
 	}

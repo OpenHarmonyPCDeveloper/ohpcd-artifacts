@@ -58,6 +58,12 @@ func ParseConanListJSON(stdout string) ([]NameVersion, error) {
 		if json.Unmarshal(data[key], &inner) != nil {
 			continue
 		}
+		// Conan 2 在远程出错时（地址不对、没有登录）退出码仍是 0，只在 JSON 里写一个 error。
+		// 这种情况要报错，不能当成「仓是空的」（2026-12-21 在测试机上试运行时发现）。
+		var errMsg string
+		if e, ok := inner["error"]; ok && json.Unmarshal(e, &errMsg) == nil && strings.TrimSpace(errMsg) != "" {
+			return nil, fmt.Errorf("conan 报告远程出错：%s", snippet(errMsg, 300))
+		}
 		if versions, ok := inner["versions"]; ok {
 			var vs map[string]json.RawMessage
 			if json.Unmarshal(versions, &vs) != nil {

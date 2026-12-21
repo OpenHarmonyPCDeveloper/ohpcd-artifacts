@@ -44,6 +44,11 @@ func TestParseConanListJSON(t *testing.T) {
 			t.Errorf("%q 应该读不出来", bad)
 		}
 	}
+	// Conan 2 在远程出错时退出码仍是 0，只在 JSON 里写一个 error：要报错，不能当成仓是空的。
+	remoteErr := `{"ohpcd": {"error": "Remote https://example.invalid/x doesn't seem like a valid Conan remote. [Remote: ohpcd]"}}`
+	if got, err := ParseConanListJSON(remoteErr); err == nil || !strings.Contains(err.Error(), "valid Conan remote") || got != nil {
+		t.Errorf("远程出错时应当报错：得到 %v、%v", got, err)
+	}
 }
 
 func TestRunConan(t *testing.T) {
@@ -127,6 +132,7 @@ func TestRunConan(t *testing.T) {
 		{"到时间没有结束", commandResult{ExitCode: -1, TimedOut: true}, "到了时间"},
 		{"找不到命令", commandResult{ExitCode: -1, NotFound: true}, "找不到命令 conan"},
 		{"输出不是 JSON", commandResult{Stdout: "Conan 2 not found"}, "不是 JSON"},
+		{"远程出错（退出码仍是 0，JSON 里写 error）", commandResult{Stdout: `{"ohpcd": {"error": "Remote doesn't seem like a valid Conan remote. [Remote: ohpcd]"}}`}, "远程出错"},
 	} {
 		runner := func([]string, time.Duration) commandResult { return tc.res }
 		report, err := RunConan(context.Background(), cfg, config.Secrets{}, paths, ConanOptions{Runner: runner}, log)

@@ -38,10 +38,13 @@ type TableResult struct {
 	Different       int          `json:"different"`
 	Same            int          `json:"same"`
 	AllowedLatest   int          `json:"allowed_latest_rows,omitempty"`
+	CounterOnly     int          `json:"counter_only_rows,omitempty"` // 两边都有的行里，只有 pull_count 一列不同、并且组件的数不小于平台的数的行数（不算需要解释）
 	Examples        []Difference `json:"examples,omitempty"`
+	// CounterExamples 是「计数只增」那一类里最多 MaxExamples 条例子。
+	CounterExamples []Difference `json:"counter_examples,omitempty"`
 }
 
-// Unexplained 是这张表里不能用「latest 行」与「时间列」解释的差别的行数。
+// Unexplained 是这张表里不能用「latest 行」「时间列」「计数只增」解释的差别的行数。
 func (r TableResult) Unexplained() int { return r.OnlyComponent + r.OnlyPlatform + r.Different }
 
 // MaxExamples 是每类差别最多列出几条。
@@ -63,7 +66,7 @@ func CompareRows(t Table, cols []string, component, platform []Row) TableResult 
 		return m
 	}
 	cKeys, pKeys := byKey(component), byKey(platform)
-	var onlyC, onlyP, diff []Difference
+	var onlyC, onlyP, diff, counter []Difference
 	for k, cr := range cKeys {
 		pr, ok := pKeys[k]
 		if !ok {
@@ -71,7 +74,12 @@ func CompareRows(t Table, cols []string, component, platform []Row) TableResult 
 			continue
 		}
 		if d := rowDiff(k, cols, ignored, cr, pr); d != nil {
-			diff = append(diff, *d)
+			if isCounterOnly(*d) {
+				// pull_count 是只增的计数，组件取到的数不小于平台的数：不算需要解释的差别。
+				counter = append(counter, *d)
+			} else {
+				diff = append(diff, *d)
+			}
 		} else {
 			res.Same++
 		}
@@ -88,7 +96,8 @@ func CompareRows(t Table, cols []string, component, platform []Row) TableResult 
 	sortDiffs(onlyC)
 	sortDiffs(onlyP)
 	sortDiffs(diff)
-	res.OnlyComponent, res.OnlyPlatform, res.Different = len(onlyC), len(onlyP), len(diff)
+	sortDiffs(counter)
+	res.OnlyComponent, res.OnlyPlatform, res.Different, res.CounterOnly = len(onlyC), len(onlyP), len(diff), len(counter)
 	for _, list := range [][]Difference{onlyC, onlyP, diff} {
 		for i, e := range list {
 			if i >= MaxExamples {
@@ -97,8 +106,29 @@ func CompareRows(t Table, cols []string, component, platform []Row) TableResult 
 			res.Examples = append(res.Examples, e)
 		}
 	}
+	for i, e := range counter {
+		if i >= MaxExamples {
+			break
+		}
+		res.CounterExamples = append(res.CounterExamples, e)
+	}
 	res.ColumnsIgnored = append(res.ColumnsIgnored, IgnoredColumns...)
 	return res
+}
+
+// isCounterOnly 判断一条差别是不是「计数只增」：只有 pull_count 一列不同，并且组件的数（写在前面）不小于平台的数。
+// 两边的数有一个读不出整数时不算。
+func isCounterOnly(d Difference) bool {
+	if len(d.Columns) != 1 {
+		return false
+	}
+	v, ok := d.Columns["pull_count"]
+	if !ok {
+		return false
+	}
+	c, err1 := strconv.ParseInt(v[0], 10, 64)
+	p, err2 := strconv.ParseInt(v[1], 10, 64)
+	return err1 == nil && err2 == nil && c >= p
 }
 
 func sortDiffs(d []Difference) {

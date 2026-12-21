@@ -96,6 +96,40 @@ func TestCompareRowsAllowsLatest(t *testing.T) {
 	}
 }
 
+// 计数只增：两边都有的行里，只有 pull_count 一列不同、并且组件的数不小于平台的数，不算需要解释的差别；
+// 其余的不同（组件的数更小、还有别的列不同、数读不出整数）照旧算。
+func TestCompareRowsCounterOnly(t *testing.T) {
+	tab := table(t, "reg_packages")
+	cols := []string{"name", "version", "pull_count", "address"}
+	res := CompareRows(tab, cols,
+		[]Row{
+			{"name": "a", "version": "1", "pull_count": int64(150), "address": "x"},
+			{"name": "b", "version": "1", "pull_count": int64(150), "address": "x"},
+			{"name": "c", "version": "1", "pull_count": int64(90), "address": "x"},
+			{"name": "d", "version": "1", "pull_count": int64(150), "address": "y"},
+			{"name": "e", "version": "1", "pull_count": "many", "address": "x"},
+			{"name": "f", "version": "1", "pull_count": int64(7), "address": "x"},
+		},
+		[]Row{
+			{"name": "a", "version": "1", "pull_count": int64(100), "address": "x"},
+			{"name": "b", "version": "1", "pull_count": int64(150), "address": "x"},
+			{"name": "c", "version": "1", "pull_count": int64(100), "address": "x"},
+			{"name": "d", "version": "1", "pull_count": int64(100), "address": "x"},
+			{"name": "e", "version": "1", "pull_count": int64(100), "address": "x"},
+			{"name": "f", "version": "1", "pull_count": int64(7), "address": "x"},
+		})
+	// a 是计数只增；b 两边相同；c 组件的数更小；d 还有别的列不同；e 读不出整数；f 没有不同。
+	if res.CounterOnly != 1 || res.Different != 3 || res.Same != 2 || res.Unexplained() != 3 {
+		t.Fatalf("计数只增的归类不对：%+v", res)
+	}
+	if len(res.CounterExamples) != 1 || len(res.Examples) != 3 {
+		t.Fatalf("两类例子应当分开列出：%+v", res)
+	}
+	if got := res.CounterExamples[0].Columns["pull_count"]; got != [2]string{"150", "100"} {
+		t.Fatalf("例子里的两个数应当是组件的在前、平台的在后：%v", got)
+	}
+}
+
 func TestNormalize(t *testing.T) {
 	if Normalize(nil, false) != "" || Normalize([]byte(nil), false) != "" {
 		t.Error("空值应当是空串")
