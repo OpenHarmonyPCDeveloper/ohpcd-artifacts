@@ -499,6 +499,9 @@ func storeFiles(ctx context.Context, cfg config.Config, st *store.Store, opts Re
 		stats.Checked++
 		stats.WithoutTag += withoutTag
 	}
+	// 每一轮都写出这一轮取了多少个包的文件列表页、因为当天已经取过而跳过多少个、没取到多少个：
+	// 在测试机和生产上只读核对「每天一次」是否属实，以及某一轮比平时长是不是因为它（架构会话第 11 条）。
+	log.Info("文件列表页取完", "checked", stats.Checked, "skipped", stats.Skipped, "failed", stats.Failed)
 	return nil
 }
 

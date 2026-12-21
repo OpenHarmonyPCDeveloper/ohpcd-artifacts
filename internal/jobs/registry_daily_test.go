@@ -2,6 +2,8 @@ package jobs
 
 import (
 	"context"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,5 +77,39 @@ func TestRunRegistryRefetchesUnchangedOnceADay(t *testing.T) {
 	}
 	if details.Files.Checked != 3 || details.Files.Skipped != 0 {
 		t.Fatalf("要求全部重取时应当取 3 页：%+v", details.Files)
+	}
+}
+
+// 每一轮的日志里写出这一轮取了多少页、跳过多少页（架构会话第 11 条）：只读核对「每天一次」时看这一行。
+func TestRunRegistryLogsFileCounts(t *testing.T) {
+	f := newFixture(t)
+	f.pypiList = []map[string]any{pkg("numpy", "2.2.6"), pkg("gsd", "5.0.1")}
+	f.pages["numpy"] = "<html><body>" + anchor("numpy-2.2.6-cp312-cp312-ohos_aarch64.whl", "a1") + "</body></html>"
+	f.pages["gsd"] = "<html><body>" + anchor("gsd-5.0.1-cp311-abi3-ohos_aarch64.whl", "d1") + "</body></html>"
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	sec := config.Secrets{RegistryToken: "t"}
+	for i := 0; i < 2; i++ {
+		if _, _, err := RunRegistry(context.Background(), f.config(), sec, f.paths, RegistryOptions{}, log); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	var counts []string
+	for _, l := range lines {
+		if strings.Contains(l, "文件列表页取完") {
+			counts = append(counts, l)
+		}
+	}
+	if len(counts) != 2 {
+		t.Fatalf("每一轮应当各有一行统计：%q", logs.String())
+	}
+	// 第一轮取 2 页；第二轮同一天再运行，两个包都取过，跳过 2 页。
+	for i, want := range []string{"checked=2 skipped=0 failed=0", "checked=0 skipped=2 failed=0"} {
+		for _, part := range strings.Fields(want) {
+			if !strings.Contains(counts[i], part) {
+				t.Errorf("第 %d 轮的统计里应当有 %s：%s", i+1, part, counts[i])
+			}
+		}
 	}
 }
