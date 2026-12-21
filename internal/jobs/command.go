@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -25,10 +26,24 @@ type commandResult struct {
 // commandRunner 运行一条命令行，分别收下标准输出与标准错误。
 type commandRunner func(args []string, timeout time.Duration) commandResult
 
+// commandWorkDir 是运行命令行时所在的工作目录（数据目录）。Conan 2 会从当前目录往上找工作区文件，
+// 当前目录读不到时它直接出错（测试机第 2 步：脚本从 /root 启动、程序以 ohpcd 运行，conan 报
+// Permission denied: '/root/conanws.yml'）；brew 与导出里的脚本都不看当前目录。没有设置、或设置的目录
+// 不存在时，用程序自己的当前目录。
+var commandWorkDir string
+
+// SetCommandWorkDir 设置运行命令行时所在的工作目录。
+func SetCommandWorkDir(dir string) { commandWorkDir = dir }
+
 var defaultRunner commandRunner = func(args []string, timeout time.Duration) commandResult {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	if commandWorkDir != "" {
+		if info, err := os.Stat(commandWorkDir); err == nil && info.IsDir() {
+			cmd.Dir = commandWorkDir
+		}
+	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()

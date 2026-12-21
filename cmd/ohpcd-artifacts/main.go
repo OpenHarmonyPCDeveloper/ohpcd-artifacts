@@ -90,6 +90,8 @@ func main() {
 		os.Exit(1)
 	}
 	paths := jobs.Paths{DataDir: *dataDir, RunDir: *runDir}
+	// 命令行在数据目录里运行：不依赖启动程序时的当前目录（见 jobs.SetCommandWorkDir）。
+	jobs.SetCommandWorkDir(paths.DataDir)
 	sec := config.SecretsFromEnv()
 	ctx := context.Background()
 
