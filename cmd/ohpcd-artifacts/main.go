@@ -13,6 +13,9 @@
 //	ohpcd-artifacts export [--no-push]
 //	    生成发布集：数据有变化的文件才换，有文件换了才推送 data 分支，指纹变了才重写指纹文件。
 //	    --no-push 只生成、比较，不推送。
+//	ohpcd-artifacts compare
+//	    并行运行期间，把组件将要写进平台表的内容与旧采集写进平台表的内容逐表比较。只读平台的表。
+//	    退出码 0 是没有需要解释的差别，1 是有；输出里每张表一行。
 //
 // 每个子命令都接受：
 //
@@ -136,6 +139,17 @@ func main() {
 			fmt.Fprintln(os.Stderr, "export 出错:", err)
 		}
 		os.Exit(jobs.ExitCode(err))
+	case "compare":
+		started := time.Now()
+		report, err := jobs.RunCompare(ctx, cfg, sec, paths, log)
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "compare 出错:", err)
+			os.Exit(1)
+		}
+		fmt.Fprint(os.Stderr, jobs.CompareSummary(report))
+		// 有差别不是出错：退出码 1 表示有需要解释的差别。
+		os.Exit(jobs.CompareExitCode(report))
 	default:
 		fmt.Fprintf(os.Stderr, "%s 这件事还没有做\n", job)
 		os.Exit(2)

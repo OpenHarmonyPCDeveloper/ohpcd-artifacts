@@ -1,0 +1,143 @@
+package platform
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+	"testing"
+
+	_ "modernc.org/sqlite"
+)
+
+func TestNormalizeDSN(t *testing.T) {
+	// 样例里只写用户名，不写口令：这里核对的是地址开头的写法。
+	for in, want := range map[string]string{
+		"postgresql+psycopg://u@h:5432/db": "postgres://u@h:5432/db",
+		"postgresql+asyncpg://u@h/db":      "postgres://u@h/db",
+		"postgresql://u@h/db":              "postgresql://u@h/db",
+		"postgres://u@h/db":                "postgres://u@h/db",
+		"host=h dbname=db user=u":          "host=h dbname=db user=u",
+		"  postgresql://u@h/db  ":          "postgresql://u@h/db",
+	} {
+		if got := NormalizeDSN(in); got != want {
+			t.Errorf("%q: 得到 %q，要是 %q", in, got, want)
+		}
+	}
+}
+
+func table(t *testing.T, name string) Table {
+	t.Helper()
+	for _, tb := range Tables {
+		if tb.Name == name {
+			return tb
+		}
+	}
+	t.Fatalf("没有表 %s", name)
+	return Table{}
+}
+
+func TestCompareRows(t *testing.T) {
+	tab := table(t, "python_support")
+	cols := []string{"name", "version", "flag", "success_date", "last_seen", "category"}
+	component := []Row{
+		{"name": "numpy", "version": "2.2.6", "flag": "是", "success_date": "2026-01-02", "last_seen": "2026-12-21T01:00:00Z", "category": "ai-ml"},
+		{"name": "requests", "version": "2.34.2", "flag": "否", "success_date": nil, "last_seen": nil, "category": "web-network"},
+		{"name": "only-c", "version": "1", "flag": "是", "category": "other"},
+		{"name": "changed", "version": "2", "flag": "否", "category": "other"},
+	}
+	plat := []Row{
+		{"name": "numpy", "version": "2.2.6", "flag": "是", "success_date": "2026-01-02", "last_seen": "2026-12-20T01:00:00Z", "category": "ai-ml"},
+		{"name": "requests", "version": "2.34.2", "flag": "否", "success_date": "", "last_seen": "", "category": "web-network"},
+		{"name": "only-p", "version": "1", "flag": "是", "category": "other"},
+		{"name": "changed", "version": "1", "flag": "是", "category": "other"},
+	}
+	res := CompareRows(tab, cols, component, plat)
+	// numpy 的 last_seen 两边不同：时间列不比。requests 的 success_date 一边是空、一边是空串：相同。
+	if res.Same != 2 || res.OnlyComponent != 1 || res.OnlyPlatform != 1 || res.Different != 1 {
+		t.Fatalf("结果不对：%+v", res)
+	}
+	if res.ComponentRows != 4 || res.PlatformRows != 4 || res.Unexplained() != 3 {
+		t.Fatalf("行数不对：%+v", res)
+	}
+	var both Difference
+	for _, e := range res.Examples {
+		if e.Side == "both" {
+			both = e
+		}
+	}
+	if both.Key != "changed" || len(both.Columns) != 2 || both.Columns["version"] != [2]string{"2", "1"} ||
+		both.Columns["flag"] != [2]string{"否", "是"} {
+		t.Fatalf("值不同的例子不对：%+v", both)
+	}
+	if len(res.ColumnsIgnored) != len(IgnoredColumns) {
+		t.Fatalf("不比的列应当列出来：%+v", res)
+	}
+}
+
+func TestCompareRowsAllowsLatest(t *testing.T) {
+	tab := table(t, "python_packages")
+	cols := []string{"name", "version", "status"}
+	res := CompareRows(tab, cols,
+		[]Row{{"name": "numpy", "version": "2.2.6", "status": "adapted"}},
+		[]Row{
+			{"name": "numpy", "version": "2.2.6", "status": "adapted"},
+			{"name": "old-a", "version": "latest", "status": "adapted"},
+			{"name": "old-b", "version": "latest", "status": "adapted"},
+			{"name": "old-c", "version": "1.0", "status": "adapted"},
+		})
+	// 平台上多出三行：两行的版本写作 latest，是允许的差别；old-c 要解释。
+	if res.AllowedLatest != 2 || res.OnlyPlatform != 1 || res.Unexplained() != 1 || res.Same != 1 {
+		t.Fatalf("latest 行应当算允许的差别：%+v", res)
+	}
+	// 别的表里版本写作 latest 的行不算允许的差别。
+	res = CompareRows(table(t, "reg_packages"), cols, nil, []Row{{"name": "x", "version": "latest"}})
+	if res.AllowedLatest != 0 || res.OnlyPlatform != 1 {
+		t.Fatalf("别的表的 latest 行不算允许的差别：%+v", res)
+	}
+}
+
+func TestNormalize(t *testing.T) {
+	if Normalize(nil, false) != "" || Normalize([]byte(nil), false) != "" {
+		t.Error("空值应当是空串")
+	}
+	if Normalize(int64(7), false) != "7" || Normalize(7.0, false) != "7" || Normalize(true, false) != "true" {
+		t.Error("数字与真假值的写法不对")
+	}
+	// JSON 的列按内容比：键的顺序、空格不同不算不同；不是 JSON 的文字原样比。
+	a, b := `{"b": 1, "a": [1, 2], "c": {"y": "x", "x": "y"}}`, `{"a":[1,2],"b":1,"c":{"x":"y","y":"x"}}`
+	if Normalize(a, true) != Normalize(b, true) {
+		t.Errorf("写法不同的同一个 JSON 应当相同：%q %q", Normalize(a, true), Normalize(b, true))
+	}
+	if Normalize(" plain ", false) != "plain" || Normalize("{not json", true) != "{not json" {
+		t.Error("普通的文字只去掉首尾空白")
+	}
+}
+
+func TestLoadRowsFromSQLite(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE "python_support" (name TEXT, version TEXT, flag TEXT, last_seen TEXT);
+	    INSERT INTO "python_support" VALUES ('numpy', '2.2.6', '是', '2026-12-21T00:00:00Z'), ('requests', NULL, '否', NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := LoadRows(context.Background(), db, "python_support", []string{"name", "version", "flag"})
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("读表：%v，%d 行", err, len(rows))
+	}
+	if rows[0]["name"] != "numpy" || rows[1]["version"] != nil {
+		t.Fatalf("读到的值不对：%v %v", rows[0], rows[1])
+	}
+	compared, ignored := CommonColumns([]string{"name", "version", "last_seen", "synced_at", "flag"})
+	if strings.Join(compared, ",") != "name,version,flag" || strings.Join(ignored, ",") != "last_seen,synced_at" {
+		t.Fatalf("列的划分不对：%v %v", compared, ignored)
+	}
+}
+
+func TestOpenNeedsDSN(t *testing.T) {
+	if _, err := Open(context.Background(), " "); err == nil || !strings.Contains(err.Error(), "OHPCD_DB_URL") {
+		t.Fatalf("没有连接串时应当报错并写明变量名，得到 %v", err)
+	}
+}
