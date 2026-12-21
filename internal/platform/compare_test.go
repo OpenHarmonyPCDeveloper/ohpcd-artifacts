@@ -204,3 +204,62 @@ func TestNormalizeTimeText(t *testing.T) {
 		t.Fatal("带时区的时间应当换成世界时")
 	}
 }
+
+// 平台上有的是 Python 的 str(datetime) 写法的时间文字：与组件写的 RFC 3339 算同一个时刻。
+func TestNormalizePythonTimeText(t *testing.T) {
+	if Normalize("2026-12-20 18:12:20.259348+00:00", false) != "2026-12-20T18:12:20Z" {
+		t.Fatal("Python 写法的时间应当换成同一种写法")
+	}
+	if Normalize("2026-12-20 18:12:20+00:00", false) != "2026-12-20T18:12:20Z" {
+		t.Fatal("没有微秒时也要认")
+	}
+	if Normalize("2026-12-20", false) != "2026-12-20" || Normalize("v1 18:12:20", false) != "v1 18:12:20" {
+		t.Fatal("不是时间的文字不改写")
+	}
+}
+
+func top50(n int) string {
+	items := make([]string, n)
+	for i := range items {
+		items[i] = `{"name":"p","downloads":1}`
+	}
+	return "[" + strings.Join(items, ",") + "]"
+}
+
+// 随运行的时刻变化的两列只比写法：下载量、排名、同步的时刻不同不算差别；写法不同（例如一边没有列到包）照旧算。
+func TestCompareRowsShapeColumns(t *testing.T) {
+	hot := table(t, "hot_packages_stats")
+	comp := []Row{{"repo": "pypi", "payload": `{"total_packages":7346,"packages_with_downloads":120,"total_downloads":999,"top50":` + top50(50) + `}`}}
+	plat := []Row{{"repo": "pypi", "payload": `{"total_packages":7345,"packages_with_downloads":119,"total_downloads":977,"top50":` + top50(50) + `}`}}
+	res := CompareRows(hot, []string{"repo", "payload"}, comp, plat)
+	if res.Same != 1 || res.Different != 0 || strings.Join(res.ColumnsShape, ",") != "payload" {
+		t.Fatalf("数值不同不算差别：%+v", res)
+	}
+	// 列不到包时写出的载荷没有包：与平台上的写法不同，要算差别。
+	comp[0]["payload"] = `{"total_packages":0,"packages_with_downloads":0,"total_downloads":0,"top50":[]}`
+	res = CompareRows(hot, []string{"repo", "payload"}, comp, plat)
+	if res.Same != 0 || res.Different != 1 || len(res.Examples) != 1 {
+		t.Fatalf("列表的项数不同应当算差别：%+v", res)
+	}
+	if got := res.Examples[0].Columns["payload"]; !strings.Contains(got[0], "top50:[0]") || !strings.Contains(got[1], "top50:[50]") {
+		t.Fatalf("例子应当写出两边的写法：%v", got)
+	}
+	// 同步的时刻：两边写入的时刻不同，只看是不是同一种时间的写法。
+	state := Table{Name: "support_sync_state", Mirror: "support_sync_state", Keys: []string{"key"}}
+	comp = []Row{{"key": "npm_last_sync_at", "value": "2026-12-21T02:40:21Z"}}
+	plat = []Row{{"key": "npm_last_sync_at", "value": "2026-12-20 18:12:20.259348+00:00"}}
+	if res := CompareRows(state, []string{"key", "value"}, comp, plat); res.Same != 1 || res.Unexplained() != 0 {
+		t.Fatalf("同步的时刻不同不算差别：%+v", res)
+	}
+	plat[0]["value"] = "昨天"
+	if res := CompareRows(state, []string{"key", "value"}, comp, plat); res.Different != 1 {
+		t.Fatalf("不是时间的文字应当算差别：%+v", res)
+	}
+	// 不是这两张表时，同名的列照常比内容。
+	other := Table{Name: "python_support", Mirror: "py_support", Keys: []string{"name"}}
+	comp = []Row{{"name": "a", "value": "2026-12-21T02:40:21Z"}}
+	plat = []Row{{"name": "a", "value": "2026-12-21T02:40:22Z"}}
+	if res := CompareRows(other, []string{"name", "value"}, comp, plat); res.Different != 1 || res.ColumnsShape != nil {
+		t.Fatalf("别的表里同名的列照常比：%+v", res)
+	}
+}

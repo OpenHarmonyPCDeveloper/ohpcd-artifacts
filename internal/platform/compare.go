@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +43,8 @@ type TableResult struct {
 	Examples        []Difference `json:"examples,omitempty"`
 	// CounterExamples 是「计数只增」那一类里最多 MaxExamples 条例子。
 	CounterExamples []Difference `json:"counter_examples,omitempty"`
+	// ColumnsShape 是只比写法的列（见 ShapeColumns）：内容随运行的时刻变化，报告里写明。
+	ColumnsShape []string `json:"columns_shape_compared,omitempty"`
 }
 
 // Unexplained 是这张表里不能用「latest 行」「时间列」「计数只增」解释的差别的行数。
@@ -58,6 +61,13 @@ func CompareRows(t Table, cols []string, component, platform []Row) TableResult 
 	for _, c := range IgnoredColumns {
 		ignored[c] = true
 	}
+	shape := map[string]bool{}
+	for _, c := range ShapeColumns[t.Name] {
+		if !ignored[c] && slices.Contains(cols, c) {
+			shape[c] = true
+			res.ColumnsShape = append(res.ColumnsShape, c)
+		}
+	}
 	byKey := func(rows []Row) map[string]Row {
 		m := make(map[string]Row, len(rows))
 		for _, r := range rows {
@@ -73,7 +83,7 @@ func CompareRows(t Table, cols []string, component, platform []Row) TableResult 
 			onlyC = append(onlyC, Difference{Side: "component", Key: k})
 			continue
 		}
-		if d := rowDiff(k, cols, ignored, cr, pr); d != nil {
+		if d := rowDiff(k, cols, ignored, shape, cr, pr); d != nil {
 			if isCounterOnly(*d) {
 				// pull_count 是只增的计数，组件取到的数不小于平台的数：不算需要解释的差别。
 				counter = append(counter, *d)
@@ -150,18 +160,23 @@ func keyOf(keys []string, r Row) string {
 	return strings.Join(parts, "\x1f")
 }
 
-func rowDiff(key string, cols []string, ignored map[string]bool, a, b Row) *Difference {
+func rowDiff(key string, cols []string, ignored, shape map[string]bool, a, b Row) *Difference {
 	var d *Difference
 	for _, c := range cols {
 		if ignored[c] {
 			continue
 		}
-		jsonCol := false
-		for _, j := range JSONColumns {
-			if j == c {
-				jsonCol = true
+		if shape[c] {
+			av, bv := columnShape(c, a[c]), columnShape(c, b[c])
+			if av != bv {
+				if d == nil {
+					d = &Difference{Side: "both", Key: key, Columns: map[string][2]string{}}
+				}
+				d.Columns[c] = [2]string{av, bv}
 			}
+			continue
 		}
+		jsonCol := isJSONColumn(c)
 		dateCol := isDateColumn(c)
 		av, bv := normalizeCol(a[c], jsonCol, dateCol), normalizeCol(b[c], jsonCol, dateCol)
 		if av != bv {
@@ -172,6 +187,89 @@ func rowDiff(key string, cols []string, ignored map[string]bool, a, b Row) *Diff
 		}
 	}
 	return d
+}
+
+func isJSONColumn(name string) bool {
+	for _, j := range JSONColumns {
+		if j == name {
+			return true
+		}
+	}
+	return false
+}
+
+// ShapeColumns 是只比写法、不比内容的列：内容随运行的时刻变化（下载量与排名、同步的时刻），
+// 两边写入的时刻不同时值必然不同。JSON 列比顶层的键、每个键下值的种类与列表的项数；
+// 其余的列（时间的文字）只看是不是同一种时间的写法。写法不同照旧算差别。
+var ShapeColumns = map[string][]string{"hot_packages_stats": {"payload"}, "support_sync_state": {"value"}}
+
+// columnShape 把一个只比写法的列的值化成写法。
+func columnShape(col string, v any) string {
+	s := normalizeCol(v, false, false)
+	if isJSONColumn(col) {
+		return jsonShape(s)
+	}
+	if _, ok := timeShape(s); ok {
+		return "time"
+	}
+	return "raw:" + s
+}
+
+// jsonShape 写出一个 JSON 的写法：对象写成 键:写法 的序列，列表写成项数，其余按种类。
+func jsonShape(s string) string {
+	if s == "" {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal([]byte(s), &v); err != nil {
+		return "raw:" + s
+	}
+	var b strings.Builder
+	writeShape(&b, v)
+	return b.String()
+}
+
+func writeShape(b *strings.Builder, v any) {
+	switch x := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteByte('{')
+		for _, k := range keys {
+			b.WriteString(k)
+			b.WriteByte(':')
+			writeShape(b, x[k])
+		}
+		b.WriteByte('}')
+	case []any:
+		b.WriteByte('[')
+		b.WriteString(strconv.Itoa(len(x)))
+		b.WriteByte(']')
+	case string:
+		b.WriteString("s")
+	case float64:
+		b.WriteString("n")
+	case bool:
+		b.WriteString("b")
+	default:
+		b.WriteString("null")
+	}
+}
+
+// pythonTimeFormat 是 Python 的 str(datetime) 的写法：平台后端把时刻写成文字时用的是它
+// （如 support_sync_state.value 里的 2026-12-20 18:12:20.259348+00:00；微秒是 0 时不写）。
+const pythonTimeFormat = "2006-01-02 15:04:05.999999-07:00"
+
+// timeShape 判断一段文字是不是时刻的写法：RFC 3339 或 Python 的 str(datetime)。
+func timeShape(s string) (time.Time, bool) {
+	if tm, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return tm, true
+	}
+	tm, err := time.Parse(pythonTimeFormat, s)
+	return tm, err == nil
 }
 
 // DateColumns 是内容是日期的列：比较时两边都写成 YYYY-MM-DD（平台上读出来是时间类型，组件库里是文字）。
@@ -221,8 +319,9 @@ func normalizeCol(v any, jsonCol, dateCol bool) string {
 		if jsonCol {
 			return normalizeJSON(s)
 		}
-		// 组件库里的时间是文字，可能带毫秒（如 npm 的发布时间）：与平台读出来的时间写成同一种写法。
-		if tm, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		// 组件库里的时间是文字，可能带毫秒（如 npm 的发布时间）；平台上有的时间也是文字（Python 的写法）：
+		// 都写成同一种写法再比。
+		if tm, ok := timeShape(s); ok {
 			return tm.UTC().Format("2006-01-02T15:04:05Z")
 		}
 		return s

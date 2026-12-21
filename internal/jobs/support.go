@@ -475,6 +475,18 @@ func SetSyncState(ctx context.Context, st *store.Store, key, value string) error
 	return err
 }
 
+// syncStateNow 是写进 support_sync_state 的时刻，写法与旧采集相同：Python 的 str(datetime)，
+// 如 2026-12-20 18:12:20.259348+00:00（微秒是 0 时不写）。这一列是文字，接口把原样带给前端，
+// 所以接管前后写法要一样。
+func syncStateNow() string {
+	now := time.Now().UTC()
+	s := now.Format("2006-01-02 15:04:05")
+	if us := now.Nanosecond() / 1000; us != 0 {
+		s += fmt.Sprintf(".%06d", us)
+	}
+	return s + "+00:00"
+}
+
 // ── 热门制品 ────────────────────────────────────────────────────────
 
 const (
@@ -770,7 +782,7 @@ func syncPython(ctx context.Context, c *fetch.Client, cfg config.Config, st *sto
 	if err != nil {
 		return nil, err
 	}
-	if err := SetSyncState(ctx, st, StatePythonLastSync, store.UTC(time.Now())); err != nil {
+	if err := SetSyncState(ctx, st, StatePythonLastSync, syncStateNow()); err != nil {
 		return nil, err
 	}
 	log.Info("python_support 同步完成", "pulled", len(rows), "registry_only", registryOnly,
@@ -810,7 +822,7 @@ func syncNPM(ctx context.Context, c *fetch.Client, cfg config.Config, st *store.
 	if err != nil {
 		return nil, err
 	}
-	if err := SetSyncState(ctx, st, StateNPMLastSync, store.UTC(time.Now())); err != nil {
+	if err := SetSyncState(ctx, st, StateNPMLastSync, syncStateNow()); err != nil {
 		return nil, err
 	}
 	log.Info("npm 同步完成", "adapted", daily["adapted_total"], "main", daily["adapted_main"],
