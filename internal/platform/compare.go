@@ -54,8 +54,17 @@ func (r TableResult) Unexplained() int { return r.OnlyComponent + r.OnlyPlatform
 const MaxExamples = 20
 
 // CompareRows 比一张表。cols 是两边都有的列；platform 里有而组件没有的行，版本写作 latest 的
-// 记成允许的差别（设计第 9.2 节），不算需要解释。
+// 记成允许的差别（设计第 9.2 节），不算需要解释。每类差别最多列 MaxExamples 条例子。
 func CompareRows(t Table, cols []string, component, platform []Row) TableResult {
+	return CompareRowsLimit(t, cols, component, platform, MaxExamples)
+}
+
+// CompareRowsLimit 与 CompareRows 相同，每类差别最多列 maxExamples 条例子（0 或负数用 MaxExamples）。
+// 核对时把数调大，能把全部差别列出来。
+func CompareRowsLimit(t Table, cols []string, component, platform []Row, maxExamples int) TableResult {
+	if maxExamples <= 0 {
+		maxExamples = MaxExamples
+	}
 	res := TableResult{Table: t.Name, Keys: t.Keys, ColumnsCompared: cols, ComponentRows: len(component), PlatformRows: len(platform)}
 	ignored := map[string]bool{}
 	for _, c := range IgnoredColumns {
@@ -110,14 +119,14 @@ func CompareRows(t Table, cols []string, component, platform []Row) TableResult 
 	res.OnlyComponent, res.OnlyPlatform, res.Different, res.CounterOnly = len(onlyC), len(onlyP), len(diff), len(counter)
 	for _, list := range [][]Difference{onlyC, onlyP, diff} {
 		for i, e := range list {
-			if i >= MaxExamples {
+			if i >= maxExamples {
 				break
 			}
 			res.Examples = append(res.Examples, e)
 		}
 	}
 	for i, e := range counter {
-		if i >= MaxExamples {
+		if i >= maxExamples {
 			break
 		}
 		res.CounterExamples = append(res.CounterExamples, e)

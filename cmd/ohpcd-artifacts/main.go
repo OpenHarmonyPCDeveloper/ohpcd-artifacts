@@ -60,6 +60,7 @@ func main() {
 	runDir := fs.String("run-dir", "/run/ohpcd-artifacts", "运行时文件的目录（状态文件、控制套接字）")
 	var only string
 	var skipFiles, refetchFiles, noPush bool
+	var examples int
 	switch job {
 	case "registry":
 		fs.StringVar(&only, "only", "", "只处理这些项，逗号分隔：仓库名（如 pypi）或「仓库名/包名」（如 pypi/numpy）")
@@ -69,7 +70,9 @@ func main() {
 		fs.StringVar(&only, "only", "", "只做其中一个源：python 或 npm")
 	case "export":
 		fs.BoolVar(&noPush, "no-push", false, "只生成、比较，不推送")
-	case "conan", "brew", "serve", "compare", "help", "-h", "--help":
+	case "compare":
+		fs.IntVar(&examples, "examples", 20, "每类差别最多列出几条例子；核对时可以调大，把全部差别列出来")
+	case "conan", "brew", "serve", "help", "-h", "--help":
 		// 这几个子命令现在没有自己的选项。
 	default:
 		fmt.Fprintf(os.Stderr, "不认识的子命令：%s\n\n", job)
@@ -149,7 +152,7 @@ func main() {
 		os.Exit(jobs.ExitCode(err))
 	case "compare":
 		started := time.Now()
-		report, err := jobs.RunCompare(ctx, cfg, sec, paths, log)
+		report, err := jobs.RunCompareWith(ctx, cfg, sec, paths, jobs.CompareOptions{MaxExamples: examples}, log)
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "compare 出错:", err)
@@ -192,7 +195,7 @@ func usage() {
   brew       brew 配方同步
   export     生成发布集，有变化才推送，写指纹文件
   serve      在本机套接字上接收平台的调用
-  compare    并行运行期间比对组件与旧采集写出的内容
+  compare    并行运行期间比对组件与旧采集写出的内容（--examples N 调大例子的条数）
 
 选项（每个子命令都接受）：
   --config <文件>     设置文件（默认 /etc/ohpcd-artifacts/config.yaml）

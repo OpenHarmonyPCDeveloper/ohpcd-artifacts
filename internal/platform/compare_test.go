@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -261,5 +262,27 @@ func TestCompareRowsShapeColumns(t *testing.T) {
 	plat = []Row{{"name": "a", "value": "2026-12-21T02:40:22Z"}}
 	if res := CompareRows(other, []string{"name", "value"}, comp, plat); res.Different != 1 || res.ColumnsShape != nil {
 		t.Fatalf("别的表里同名的列照常比：%+v", res)
+	}
+}
+
+// 例子的条数可以调大：核对时把全部差别列出来。
+func TestCompareRowsLimit(t *testing.T) {
+	tab := Table{Name: "python_support", Mirror: "py_support", Keys: []string{"name"}}
+	comp := []Row{{"name": "a"}, {"name": "b"}, {"name": "c"}}
+	if res := CompareRows(tab, []string{"name"}, comp, nil); len(res.Examples) != 3 {
+		t.Fatalf("少于上限时全部列出：%+v", res)
+	}
+	comp = make([]Row, 25)
+	for i := range comp {
+		comp[i] = Row{"name": strconv.Itoa(i)}
+	}
+	if res := CompareRows(tab, []string{"name"}, comp, nil); len(res.Examples) != MaxExamples {
+		t.Fatalf("缺省最多 %d 条，得到 %d", MaxExamples, len(res.Examples))
+	}
+	if res := CompareRowsLimit(tab, []string{"name"}, comp, nil, 100); len(res.Examples) != 25 || res.OnlyComponent != 25 {
+		t.Fatalf("调大后全部列出：%d %d", len(res.Examples), res.OnlyComponent)
+	}
+	if res := CompareRowsLimit(tab, []string{"name"}, comp, nil, 0); len(res.Examples) != MaxExamples {
+		t.Fatal("0 用缺省值")
 	}
 }

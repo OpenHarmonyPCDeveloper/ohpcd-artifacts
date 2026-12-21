@@ -91,7 +91,7 @@ func TestCompareTables(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := compareOne(ctx, st.DB(), pdb, tb, pcols)
+			res, err := compareOne(ctx, st.DB(), pdb, tb, pcols, 0)
 			if err != nil {
 				t.Fatalf("比对 %s：%v", tb.Name, err)
 			}

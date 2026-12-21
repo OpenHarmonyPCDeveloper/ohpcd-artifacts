@@ -27,8 +27,18 @@ type CompareReport struct {
 	OK           bool                   `json:"ok"`
 }
 
+// CompareOptions 是比对的选项。
+type CompareOptions struct {
+	MaxExamples int // 每类差别最多列几条例子；0 用缺省的 20
+}
+
 // RunCompare 做一次比对。差别本身不是错误：有差别时报告里 ok 是假，函数不返回错误。
 func RunCompare(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, log *slog.Logger) (CompareReport, error) {
+	return RunCompareWith(ctx, cfg, sec, p, CompareOptions{}, log)
+}
+
+// RunCompareWith 按给出的选项做一次比对。
+func RunCompareWith(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths, opts CompareOptions, log *slog.Logger) (CompareReport, error) {
 	rep := CompareReport{GeneratedAt: store.UTC(time.Now())}
 	if sec.DatabaseURL == "" {
 		return rep, fmt.Errorf("没有设置 OHPCD_DB_URL，不能比对：这个子命令要读平台的表")
@@ -50,7 +60,7 @@ func RunCompare(ctx context.Context, cfg config.Config, sec config.Secrets, p Pa
 			if err != nil {
 				return err
 			}
-			res, err := compareOne(ctx, st.DB(), tx, t, pcols)
+			res, err := compareOne(ctx, st.DB(), tx, t, pcols, opts.MaxExamples)
 			if err != nil {
 				return err
 			}
@@ -80,9 +90,9 @@ func RunCompare(ctx context.Context, cfg config.Config, sec config.Secrets, p Pa
 	return rep, nil
 }
 
-// compareOne 比一张表。pcols 是平台上一张表实际有的列（RunCompare 查好交进来，测试里可以直接给）。
-// 两边的列取都有并且不比的列以外的部分，按组件库里映像的列的顺序。
-func compareOne(ctx context.Context, sdb *sql.DB, pq platform.Queryer, t platform.Table, pcols []string) (platform.TableResult, error) {
+// compareOne 比一张表。pcols 是平台上一张表实际有的列（RunCompare 查好交进来，测试里可以直接给）；
+// maxExamples 是每类差别最多列几条例子。两边的列取都有并且不比的列以外的部分，按组件库里映像的列的顺序。
+func compareOne(ctx context.Context, sdb *sql.DB, pq platform.Queryer, t platform.Table, pcols []string, maxExamples int) (platform.TableResult, error) {
 	var ccols []string
 	var err error
 	if t.Mirror != "" {
@@ -123,7 +133,7 @@ func compareOne(ctx context.Context, sdb *sql.DB, pq platform.Queryer, t platfor
 	if err != nil {
 		return platform.TableResult{}, err
 	}
-	return platform.CompareRows(t, compared, crows, prows), nil
+	return platform.CompareRowsLimit(t, compared, crows, prows, maxExamples), nil
 }
 
 // wheelRows 从 registry_files 得出将要写进 python_wheels 的行：平台标记是 ohos_aarch64 的 wheel。
