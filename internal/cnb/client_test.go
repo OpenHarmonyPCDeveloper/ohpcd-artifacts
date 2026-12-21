@@ -274,3 +274,21 @@ func TestNoTokenMeansNoAuth(t *testing.T) {
 		t.Error("HasToken 应当是假")
 	}
 }
+
+// ListPackagesStrict 在接口失败时把错误交给调用的地方；ListPackages 照旧返回空的一页。
+func TestListPackagesStrict(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	c := New(testConfig(srv), slog.New(slog.NewTextHandler(&strings.Builder{}, nil)))
+	if _, err := c.ListPackagesStrict(context.Background(), "pypi", "pypi", 1, 100); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Errorf("应答 401 时应当返回带状态码的错误，得到 %v", err)
+	}
+	if n, res := c.ListPackages(context.Background(), "pypi", "pypi", 1, 100); n != 0 || res != nil {
+		t.Errorf("ListPackages 照旧返回空的一页：%d %v", n, res)
+	}
+	if _, err := c.ListPackagesStrict(context.Background(), "pypi", "nope", 1, 100); err == nil {
+		t.Error("不支持的类型也是错误")
+	}
+}

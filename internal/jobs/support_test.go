@@ -401,3 +401,49 @@ func TestRunSupportEmptyListFails(t *testing.T) {
 		t.Errorf("状态文件里应当记成失败：%v %s", err, status)
 	}
 }
+
+// 制品仓列不到包（例如没有带凭据，应答 401）：热门制品统计这一次不写，上一次的统计原样留着，
+// 报告里写明原因；不把「没有取到」写成 0（2026-12-21 在测试机上试运行时发现的）。
+func TestRunSupportHotListingFailsKeepsPreviousStats(t *testing.T) {
+	f := newFixture(t)
+	w := newWebFake(t)
+	old := fetchSleep
+	fetchSleep = func(time.Duration) {}
+	t.Cleanup(func() { fetchSleep = old })
+	f.listStatus = http.StatusUnauthorized
+	cfg := f.config()
+	cfg.Support.NpmSearchURL = w.srv.URL + "/search"
+	cfg.Support.GhContentsURL = w.srv.URL + "/contents"
+	cfg.Support.GhRawBase = w.srv.URL + "/data"
+	cfg.Support.NpmDownloadsBase = w.srv.URL + "/downloads/point/last-month"
+	st, err := OpenStore(f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`INSERT INTO hot_packages_stats (repo, stats_date, payload, generated_at)
+		VALUES ('pypi', '2026-12-20', '{"total_packages": 2}', '2026-12-20T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	report, err := RunSupport(context.Background(), cfg, config.Secrets{}, f.paths, SupportOptions{Only: "npm"}, f.log)
+	if err != nil || report["ok"] != true {
+		t.Fatalf("热门制品统计失败只记进报告，这次运行本身照旧成功：%v %v", err, report)
+	}
+	if e, _ := report["hot_error"].(string); !strings.Contains(e, "制品仓 pypi 的第 1 页没有取到") || !strings.Contains(e, "HTTP 401") {
+		t.Errorf("报告里应当写明哪一页没有取到：%q", report["hot_error"])
+	}
+	if report["hot"] != nil {
+		t.Errorf("没有写统计时不应当有统计结果：%v", report["hot"])
+	}
+	st, err = OpenStore(f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var n int
+	var payload string
+	if err := st.DB().QueryRow(`SELECT COUNT(*), COALESCE(MAX(payload), '') FROM hot_packages_stats`).Scan(&n, &payload); err != nil || n != 1 || payload != `{"total_packages": 2}` {
+		t.Errorf("上一次的统计应当原样留着、不添新行：%v %d %s", err, n, payload)
+	}
+}

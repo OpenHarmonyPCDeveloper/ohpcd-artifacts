@@ -20,14 +20,15 @@ import (
 
 // fixture 是一次测试用的替身服务与数据目录。
 type fixture struct {
-	cnb      *httptest.Server
-	index    *httptest.Server
-	paths    Paths
-	log      *slog.Logger
-	pypiList []map[string]any
-	pages    map[string]string // 包名 → 文件列表页
-	missing  map[string]bool   // 详情接口对它回答 404 的包名
-	authSeen bool
+	cnb        *httptest.Server
+	index      *httptest.Server
+	paths      Paths
+	log        *slog.Logger
+	pypiList   []map[string]any
+	pages      map[string]string // 包名 → 文件列表页
+	missing    map[string]bool   // 详情接口对它回答 404 的包名
+	authSeen   bool
+	listStatus int // 不是 0 时列包接口用这个状态码应答
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -37,6 +38,10 @@ func newFixture(t *testing.T) *fixture {
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		name := parts[len(parts)-1]
 		if strings.HasSuffix(r.URL.Path, "/-/packages") {
+			if f.listStatus != 0 {
+				w.WriteHeader(f.listStatus)
+				return
+			}
 			// conan 仓是空的；pypi 仓返回测试给定的包。
 			results := f.pypiList
 			if !strings.Contains(r.URL.Path, "/pypi/") {

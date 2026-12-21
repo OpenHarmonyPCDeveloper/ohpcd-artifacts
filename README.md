@@ -121,7 +121,7 @@ ohpcd-artifacts serve
 ## 每件事的细节
 
 - `registry`：按 `registry.registries` 逐个仓库列出全部包，逐个取详情，写制品仓的版本与包。在 `registry.purge_registries` 里的仓库，列表里已经没有的行按保护规则删除。`--only` 的每一项是一个仓库名（同步整个仓库），或「仓库名/包名」（只采集这一个包，不删除任何行）；「仓库名/包名」一次最多 500 项。文件列表页：版本标签变了的包、上一轮没取到的包每一轮都取；版本标签没有变的包每天（世界时）第一次运行时也取一次，当天已经取到的不再取。每轮日志里有一行「文件列表页取完」，带 `checked`、`skipped`、`failed` 三个数。调用制品仓接口与取文件列表页时遇到 429、5xx 或连不上，最多试 5 次，间隔逐次加长（1、2、4、8 秒），应答给了 `Retry-After` 时按它等，最多 60 秒。
-- `support`：两个源各自处理失败，一个失败不影响另一个，但只要有一个失败这次运行就记成失败；热门制品统计失败只记日志。读上游支持列表的表格时只取前 5 列，之后多出来的列不取。
+- `support`：两个源各自处理失败，一个失败不影响另一个，但只要有一个失败这次运行就记成失败；热门制品统计失败只记日志。热门制品统计要列制品仓的两个仓库，用到 `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN`；列不到包时这一次不写统计（上一次的留着），报告的 `hot_error` 里写明哪一页没有取到，不把「没有取到」写成 0。读上游支持列表的表格时只取前 5 列，之后多出来的列不取。
 - `conan`：运行 `conan list '*' -r <conan.remote> -f json`。制品仓的登录信息在 conan 自己的配置里，组件不读。Conan 2 在远程出错时（地址不对、没有登录）退出码仍是 0，只在输出的 JSON 里写一个 `error`；组件把这种情况当作这件事出错，不当作仓是空的。
 - `brew`：配方仓库的检出不存在时克隆，存在时更新到远端的最新提交；运行 `brew.gen_script` 生成 `brew.out_path`。
 - `export`：生成四个清单（`python-status.json.gz`、`python-packages.json.gz`、`npm-packages.json.gz`、`conan-packages.json.gz`；设置 `export.include_wheels` 时加 `python-wheels.json.gz`），调用 distro 检出里的 `tools/gen_manifest.py` 生成 `manifest.json`，调用 `tools/gen_brew_jws.py` 生成 `ohpcd-brew-formula.jws.json`。每个文件与 `data` 分支上一批比较：没有变的沿用上一批的文件，有变化的才换；`manifest.json` 与 brew 签名文件的两步出错时记为「跳过」。清单的来源表一行都没有时（这件事还没有运行过，或者运行失败），这个文件这一批不生成：上一批有就沿用，没有就记为 `missing`，结果里的 `reason` 写明「来源表没有行」。指纹只在有变化时才变；指纹文件只在指纹变化时重写，位置由 `DISCOVERY_FINGERPRINTS_PATH` 给出。推送时只提交换掉的文件。清单顶层的 `note` 只是说明文字，比较时不看它。

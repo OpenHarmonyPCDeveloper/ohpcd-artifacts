@@ -493,10 +493,15 @@ func CollectHotPackages(ctx context.Context, cfg config.Config, sec config.Secre
 	client := cnb.New(ccfg, log)
 	defer client.CloseIdleConnections()
 
-	listCNB := func(slug, typ string) ordered {
+	// 列包失败时返回错误，不把「没有取到」写成「没有包」（2026-12-21 在测试机上试运行时发现：
+	// 没有带制品仓的凭据，两个仓库都列不到包，统计里写的是 0）。
+	listCNB := func(slug, typ string) (ordered, error) {
 		var items []map[string]any
 		for page := 1; page <= 200; page++ {
-			_, batch := client.ListPackages(ctx, slug, typ, page, hotCNBPageSize)
+			batch, err := client.ListPackagesStrict(ctx, slug, typ, page, hotCNBPageSize)
+			if err != nil {
+				return nil, fmt.Errorf("制品仓 %s 的第 %d 页没有取到：%w", slug, page, err)
+			}
 			if len(batch) == 0 {
 				break
 			}
@@ -515,10 +520,16 @@ func CollectHotPackages(ctx context.Context, cfg config.Config, sec config.Secre
 			}
 		}
 		return ordered{{"total_packages", len(items)}, {"packages_with_downloads", withDownloads},
-			{"total_downloads", total}, {"top50", hotTop(items)}}
+			{"total_downloads", total}, {"top50", hotTop(items)}}, nil
 	}
-	pypi := listCNB("pypi", "pypi")
-	conan := listCNB("Conan", "conan")
+	pypi, err := listCNB("pypi", "pypi")
+	if err != nil {
+		return nil, err
+	}
+	conan, err := listCNB("Conan", "conan")
+	if err != nil {
+		return nil, err
+	}
 	npm, err := collectNPMDownloads(ctx, cfg.Support.NpmDownloadsBase, st, c)
 	if err != nil {
 		return nil, err

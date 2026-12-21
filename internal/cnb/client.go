@@ -181,9 +181,31 @@ func decodeJSON(body []byte) (any, error) {
 
 // ListPackages 列出一个仓库里的包（单页）。失败时返回空的一页。
 func (c *Client) ListPackages(ctx context.Context, slug, typ string, page, pageSize int) (count int, results []map[string]any) {
-	if !SupportedTypes[typ] {
-		c.log.Warn("制品仓：不支持的类型", "type", typ)
+	count, results, err := c.listPackages(ctx, slug, typ, page, pageSize)
+	if err != nil {
+		if errors.Is(err, errUnsupportedType) {
+			c.log.Warn("制品仓：不支持的类型", "type", typ)
+		} else {
+			c.log.Warn("制品仓：列包失败", "registry", slug, "page", page, "err", err)
+		}
 		return 0, nil
+	}
+	return count, results
+}
+
+// ListPackagesStrict 与 ListPackages 取同一页，但失败时把错误返回给调用的地方。
+// 要把「取到的包」写成数据的地方用它：没有取到不能当成「没有包」
+// （2026-12-21 在测试机上试运行时，热门制品统计没有带制品仓的凭据，两个仓库都列不到包，写进去的是 0）。
+func (c *Client) ListPackagesStrict(ctx context.Context, slug, typ string, page, pageSize int) ([]map[string]any, error) {
+	_, results, err := c.listPackages(ctx, slug, typ, page, pageSize)
+	return results, err
+}
+
+var errUnsupportedType = errors.New("不支持的包类型")
+
+func (c *Client) listPackages(ctx context.Context, slug, typ string, page, pageSize int) (count int, results []map[string]any, err error) {
+	if !SupportedTypes[typ] {
+		return 0, nil, fmt.Errorf("%w：%s", errUnsupportedType, typ)
 	}
 	if pageSize <= 0 {
 		pageSize = c.cfg.PageSize
@@ -192,26 +214,24 @@ func (c *Client) ListPackages(ctx context.Context, slug, typ string, page, pageS
 		url.QueryEscape(typ), page, pageSize)
 	body, err := c.get(ctx, u)
 	if err != nil {
-		c.log.Warn("制品仓：列包失败", "registry", slug, "page", page, "err", err)
-		return 0, nil
+		return 0, nil, err
 	}
 	v, err := decodeJSON(body)
 	if err != nil {
-		c.log.Warn("制品仓：列包的应答不是 JSON", "registry", slug, "page", page, "err", err)
-		return 0, nil
+		return 0, nil, err
 	}
 	switch data := v.(type) {
 	case []any:
-		return len(data), toMaps(data)
+		return len(data), toMaps(data), nil
 	case map[string]any:
 		results := firstList(data, "results", "data", "items")
 		count := len(results)
 		if n, ok := firstNumber(data, "count", "total"); ok {
 			count = n
 		}
-		return count, toMaps(results)
+		return count, toMaps(results), nil
 	}
-	return 0, nil
+	return 0, nil, nil
 }
 
 // ListAllPackages 翻页取一个仓库里的全部包。
