@@ -13,20 +13,41 @@ import (
 
 func TestUpsertSQL(t *testing.T) {
 	sp := specs["support_sync_state"]
-	got := upsertSQL("support_sync_state", sp, 2)
+	got := upsertSQL("support_sync_state", sp, 2, ApplyOptions{})
 	want := `INSERT INTO "support_sync_state" ("key", "value") VALUES ($1,$2),($3,$4)` +
 		` ON CONFLICT ("key") DO UPDATE SET value = excluded.value`
 	if got != want {
 		t.Fatalf("语句不对：\n%s\n要的是\n%s", got, want)
 	}
 	sp = specs["python_packages"]
-	got = upsertSQL("python_packages", sp, 2)
+	got = upsertSQL("python_packages", sp, 2, ApplyOptions{})
 	if !strings.Contains(got, `ON CONFLICT ("name", "version") DO UPDATE SET version = excluded.version,`) ||
 		!strings.Contains(got, "$40)") || strings.Contains(got, "$41") {
 		t.Fatalf("两行、每行 20 列的语句不对：\n%s", got)
 	}
 	if strings.Contains(got, `"created_at"`) || strings.Contains(got, "created_at =") {
 		t.Fatalf("created_at 不该写：%s", got)
+	}
+}
+
+// reg_packages 的说明一列：制品仓同步用映像里的值改写；conan 这件事（KeepEmptyDescription）在映像里是空时
+// 保留平台里的值（架构会话第 20 条第三节第 1 点）。别的表不受这个开关影响。
+func TestUpsertSQLKeepDescription(t *testing.T) {
+	sp := specs["reg_packages"]
+	plain := upsertSQL("reg_packages", sp, 1, ApplyOptions{})
+	if !strings.Contains(plain, "description = excluded.description,") || strings.Contains(plain, "NULLIF") {
+		t.Fatalf("制品仓同步的写法应当是用映像里的值改写：%s", plain)
+	}
+	keep := upsertSQL("reg_packages", sp, 1, ApplyOptions{KeepEmptyDescription: true})
+	if !strings.Contains(keep, descriptionUpdate+", deps = excluded.deps,") || strings.Contains(keep, "description = excluded.description,") {
+		t.Fatalf("conan 这件事的写法应当是映像里为空就保留平台里的值：%s", keep)
+	}
+	// 除了说明一列，其余相同。
+	if strings.Replace(keep, descriptionUpdate, "description = excluded.description", 1) != plain {
+		t.Fatalf("两种写法只应当差说明一列：\n%s\n%s", plain, keep)
+	}
+	if got := upsertSQL("python_packages", specs["python_packages"], 1, ApplyOptions{KeepEmptyDescription: true}); strings.Contains(got, "NULLIF") {
+		t.Fatalf("别的表不受这个开关影响：%s", got)
 	}
 }
 

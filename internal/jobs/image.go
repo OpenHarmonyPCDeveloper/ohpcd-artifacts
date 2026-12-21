@@ -43,8 +43,9 @@ const pyPackagesInsert = `INSERT INTO py_packages
     pusher = COALESCE(excluded.pusher, py_packages.pusher),
     synced_at = excluded.synced_at`
 
-// regPackagesInsert 写 reg_packages 的一行。许可、主页、依赖列表按现行代码写成空。
-const regPackagesInsert = `INSERT INTO reg_packages
+// regPackagesInsertHead 是 reg_packages 的插入语句与更新语句里说明以前的部分（两种写法共用）。
+// 许可、主页、依赖列表按现行代码写成空。
+const regPackagesInsertHead = `INSERT INTO reg_packages
     (name, version, category, license, homepage, description, deps,
      created_at, updated_at, registry_address, pull_count, web_url, pusher, synced_at)
   VALUES (?, ?, ?, NULL, NULL, ?, '[]', ?, ?, NULLIF(?, ''), ?, NULLIF(?, ''), NULLIF(?, ''), ?)
@@ -52,7 +53,10 @@ const regPackagesInsert = `INSERT INTO reg_packages
     category = excluded.category,
     license = excluded.license,
     homepage = excluded.homepage,
-    description = excluded.description,
+    description = `
+
+// regPackagesUpdateTail 是 reg_packages 更新语句里说明以后的部分（两种写法共用）。
+const regPackagesUpdateTail = `,
     deps = excluded.deps,
     updated_at = excluded.updated_at,
     registry_address = COALESCE(excluded.registry_address, reg_packages.registry_address),
@@ -60,6 +64,15 @@ const regPackagesInsert = `INSERT INTO reg_packages
     web_url = COALESCE(excluded.web_url, reg_packages.web_url),
     pusher = COALESCE(excluded.pusher, reg_packages.pusher),
     synced_at = excluded.synced_at`
+
+// regPackagesInsert 写 reg_packages 的一行：制品仓同步用，说明用取到的值改写（与旧采集相同）。
+// 拉取次数、网页地址、推送者、仓库地址新值为空时保留旧值。
+const regPackagesInsert = regPackagesInsertHead + `excluded.description` + regPackagesUpdateTail
+
+// regPackagesInsertKeepDescription 与 regPackagesInsert 只差说明一列：取到的说明是空（NULL 或空串）时保留原来的值，
+// 取到了新的说明才改写。conan 这件事用它——conan 的命令行列不出说明（架构会话第 20 条第三节第 1 点）。
+const regPackagesInsertKeepDescription = regPackagesInsertHead +
+	`COALESCE(NULLIF(excluded.description, ''), reg_packages.description)` + regPackagesUpdateTail
 
 // WriteRegistryImage 把一个仓库这次同步到的包写进平台表的映像，返回删掉的旧行数。
 //

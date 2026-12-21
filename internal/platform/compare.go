@@ -25,33 +25,64 @@ type Difference struct {
 	Columns map[string][2]string `json:"columns,omitempty"`
 }
 
+// Explained 是一类已经解释的差别（架构会话第 20 条第三节第 2 点）。这些行单独列出，
+// 不计入 OnlyComponent、OnlyPlatform、Different，不算需要解释的差别。
+type Explained struct {
+	Kind     string       `json:"kind"`  // category_update、latest_version、daily_snapshot、sample_row
+	Label    string       `json:"label"` // 给人看的名字
+	Rows     int          `json:"rows"`
+	Reason   string       `json:"reason"`
+	Examples []Difference `json:"examples,omitempty"`
+}
+
 // TableResult 是一张表的比对结果。OnlyComponent、OnlyPlatform、Different、Same 是行数；
-// Examples 是每类差别的前几条，供人看清差在哪里。
+// Examples 是每类差别的前几条，供人看清差在哪里。已经解释的差别（Explained）与允许的 latest 行不计入前三项。
 type TableResult struct {
-	Table           string       `json:"table"`
-	Keys            []string     `json:"keys"`
-	ColumnsCompared []string     `json:"columns_compared"`
-	ColumnsIgnored  []string     `json:"columns_ignored"`
-	ComponentRows   int          `json:"component_rows"`
-	PlatformRows    int          `json:"platform_rows"`
-	OnlyComponent   int          `json:"only_component"`
-	OnlyPlatform    int          `json:"only_platform"`
-	Different       int          `json:"different"`
-	Same            int          `json:"same"`
-	AllowedLatest   int          `json:"allowed_latest_rows,omitempty"`
-	CounterOnly     int          `json:"counter_only_rows,omitempty"` // 两边都有的行里，只有 pull_count 一列不同、并且组件的数不小于平台的数的行数（不算需要解释）
-	Examples        []Difference `json:"examples,omitempty"`
+	Table           string   `json:"table"`
+	Keys            []string `json:"keys"`
+	ColumnsCompared []string `json:"columns_compared"`
+	ColumnsIgnored  []string `json:"columns_ignored"`
+	ComponentRows   int      `json:"component_rows"`
+	PlatformRows    int      `json:"platform_rows"`
+	OnlyComponent   int      `json:"only_component"`
+	OnlyPlatform    int      `json:"only_platform"`
+	Different       int      `json:"different"`
+	Same            int      `json:"same"`
+	AllowedLatest   int      `json:"allowed_latest_rows,omitempty"`
+	// AllowedLatestKeys 是允许的 latest 行的键，按键排序：只在组件的行可以按包名在这里对上。
+	AllowedLatestKeys []string     `json:"allowed_latest_keys,omitempty"`
+	CounterOnly       int          `json:"counter_only_rows,omitempty"` // 两边都有的行里，只有 pull_count 一列不同、并且组件的数不小于平台的数的行数（不算需要解释）
+	Examples          []Difference `json:"examples,omitempty"`
 	// CounterExamples 是「计数只增」那一类里最多 MaxExamples 条例子。
 	CounterExamples []Difference `json:"counter_examples,omitempty"`
+	// Explained 是已经解释的差别，按类别分开列出（见 explainedKinds）。
+	Explained []Explained `json:"explained,omitempty"`
 	// ColumnsShape 是只比写法的列（见 ShapeColumns）：内容随运行的时刻变化，报告里写明。
 	ColumnsShape []string `json:"columns_shape_compared,omitempty"`
 }
 
-// Unexplained 是这张表里不能用「latest 行」「时间列」「计数只增」解释的差别的行数。
+// Unexplained 是这张表里需要解释的差别的行数：不能用「latest 行」「时间列」「计数只增」与已经解释的几类
+// （Explained）解释的差别。
 func (r TableResult) Unexplained() int { return r.OnlyComponent + r.OnlyPlatform + r.Different }
 
 // MaxExamples 是每类差别最多列出几条。
 const MaxExamples = 20
+
+// explainedKinds 是已经解释的差别的几类，报告里按这个顺序列出。
+// 前两类写平台的表时会被更新，切换后第一次写入就消失；后两类两边各留各的，一直留着。
+var explainedKinds = []struct{ kind, label, reason string }{
+	{"category_update", "分类更新", "组件取到的分类比平台上的新（分类文件更新了）；写平台的表时更新成组件的值"},
+	{"latest_version", "平台上版本写作 latest", "平台上这一行是旧采集取不到版本号时写下的（设计第 9.2 节）；组件有具体的版本号，写平台的表时更新"},
+	{"daily_snapshot", "每日快照各留各的", "两边各自留下自己运行过的日期的快照；写平台的表只写组件有的日期，平台原有的日期不动"},
+	{"sample_row", "样例库模板带的示例行", "按样例库的模板建的库（测试环境）里自带的示例行，不是采集写进去的"},
+}
+
+// SampleRows 是样例库的模板自带的示例行：平台的表名 → 示例行的包名。比对时只在平台一边的这些行单独列出
+// （见 explainedKinds 的 sample_row）。
+var SampleRows = map[string][]string{
+	"python_support": {"purepy-ref", "pyexample", "pyexample-tools"},
+	"reg_packages":   {"example-tools", "libexample", "libexample-core"},
+}
 
 // CompareRows 比一张表。cols 是两边都有的列；platform 里有而组件没有的行，版本写作 latest 的
 // 记成允许的差别（设计第 9.2 节），不算需要解释。每类差别最多列 MaxExamples 条例子。
@@ -86,32 +117,49 @@ func CompareRowsLimit(t Table, cols []string, component, platform []Row, maxExam
 	}
 	cKeys, pKeys := byKey(component), byKey(platform)
 	var onlyC, onlyP, diff, counter []Difference
+	classes := map[string][]Difference{} // 已经解释的差别：类别 → 这一类里的行
 	for k, cr := range cKeys {
 		pr, ok := pKeys[k]
 		if !ok {
+			if kind := explainedOnly(t, "component", cr); kind != "" {
+				classes[kind] = append(classes[kind], Difference{Side: "component", Key: k})
+				continue
+			}
 			onlyC = append(onlyC, Difference{Side: "component", Key: k})
 			continue
 		}
-		if d := rowDiff(k, cols, ignored, shape, cr, pr); d != nil {
-			if isCounterOnly(*d) {
-				// pull_count 是只增的计数，组件取到的数不小于平台的数：不算需要解释的差别。
-				counter = append(counter, *d)
+		d := rowDiff(k, cols, ignored, shape, cr, pr)
+		switch {
+		case d == nil:
+			res.Same++
+		case isCounterOnly(*d):
+			// pull_count 是只增的计数，组件取到的数不小于平台的数：不算需要解释的差别。
+			counter = append(counter, *d)
+		default:
+			if kind := explainedDiff(t, *d); kind != "" {
+				classes[kind] = append(classes[kind], *d)
 			} else {
 				diff = append(diff, *d)
 			}
-		} else {
-			res.Same++
 		}
 	}
 	for k, pr := range pKeys {
-		if _, ok := cKeys[k]; !ok {
-			if isLatestRow(t, pr) {
-				res.AllowedLatest++
+		if _, ok := cKeys[k]; ok {
+			continue
+		}
+		switch {
+		case isLatestRow(t, pr):
+			res.AllowedLatest++
+			res.AllowedLatestKeys = append(res.AllowedLatestKeys, k)
+		default:
+			if kind := explainedOnly(t, "platform", pr); kind != "" {
+				classes[kind] = append(classes[kind], Difference{Side: "platform", Key: k})
 				continue
 			}
 			onlyP = append(onlyP, Difference{Side: "platform", Key: k})
 		}
 	}
+	sort.Strings(res.AllowedLatestKeys)
 	sortDiffs(onlyC)
 	sortDiffs(onlyP)
 	sortDiffs(diff)
@@ -131,8 +179,48 @@ func CompareRowsLimit(t Table, cols []string, component, platform []Row, maxExam
 		}
 		res.CounterExamples = append(res.CounterExamples, e)
 	}
+	for _, k := range explainedKinds {
+		list := classes[k.kind]
+		if len(list) == 0 {
+			continue
+		}
+		sortDiffs(list)
+		e := Explained{Kind: k.kind, Label: k.label, Rows: len(list), Reason: k.reason}
+		for i := 0; i < len(list) && i < maxExamples; i++ {
+			e.Examples = append(e.Examples, list[i])
+		}
+		res.Explained = append(res.Explained, e)
+	}
 	res.ColumnsIgnored = append(res.ColumnsIgnored, IgnoredColumns...)
 	return res
+}
+
+// explainedDiff 判断两边都有、值不同的一行属不属于已经解释的差别；不属于时返回空。
+// 只认看得出原因的两种：python_support 里只有分类不同、并且组件的分类不是 other（写平台的表时会更新成组件的值）；
+// 只有版本不同、并且平台上的版本写作 latest。
+func explainedDiff(t Table, d Difference) string {
+	if t.Name != "python_support" || len(d.Columns) != 1 {
+		return ""
+	}
+	if v, ok := d.Columns["category"]; ok && v[0] != "other" {
+		return "category_update"
+	}
+	if v, ok := d.Columns["version"]; ok && strings.EqualFold(strings.TrimSpace(v[1]), "latest") {
+		return "latest_version"
+	}
+	return ""
+}
+
+// explainedOnly 判断只在一边的一行属不属于已经解释的差别；不属于时返回空。
+// 每日快照的两张表按日期各留各的行；只在平台一边的示例行是样例库模板带的。
+func explainedOnly(t Table, side string, r Row) string {
+	switch {
+	case t.Name == "python_support_daily" || t.Name == "npm_daily":
+		return "daily_snapshot"
+	case side == "platform" && slices.Contains(SampleRows[t.Name], asText(r["name"])):
+		return "sample_row"
+	}
+	return ""
 }
 
 // isCounterOnly 判断一条差别是不是「计数只增」：只有 pull_count 一列不同，并且组件的数（写在前面）不小于平台的数。

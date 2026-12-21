@@ -393,3 +393,50 @@ func TestApplyKeepsOldValues(t *testing.T) {
 		t.Fatalf("拉取次数的新值不是 0 时应当改：%v", r)
 	}
 }
+
+// reg_packages 的说明（架构会话第 20 条第三节第 1 点）：conan 这件事写这张表时（KeepEmptyDescription），映像里的说明
+// 是空（NULL 或空串）就保留平台里的说明，有新的说明才改写；制品仓同步写这张表时不带这个开关，照旧用映像里的值改写。
+func TestApplyKeepsDescriptionWhenEmpty(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	tb := namedTable(t, "reg_packages")
+	ts := "2026-12-21T02:30:14Z"
+	exec(t, db, `INSERT INTO reg_packages (name, version, category, deps, description) VALUES
+	    ('zlib', '1.2.13', 'ui', '[]', '制品仓同步写的说明'), ('openssl', '3.2.1', 'ui', '[]', '制品仓同步写的说明')`)
+	row := func(name, version string, description any) Row {
+		return Row{"name": name, "version": version, "category": "compression", "license": nil, "homepage": nil, "description": description,
+			"deps": "[]", "registry_address": nil, "pull_count": int64(0), "web_url": nil, "pusher": nil, "synced_at": ts}
+	}
+	conan := ApplyOptions{SkipDelete: "Conan 采集不删除", KeepEmptyDescription: true}
+	if _, err := Apply(ctx, db, tb, []Row{row("zlib", "1.2.13", nil), row("openssl", "3.2.1", "")}, conan); err != nil {
+		t.Fatal(err)
+	}
+	rows := platformRows(t, ctx, db, "reg_packages")
+	if r := one(t, rows, "name", "zlib"); r["description"] != "制品仓同步写的说明" || r["category"] != "compression" {
+		t.Fatalf("映像里的说明是 NULL 时应当保留平台里的说明：%v", r)
+	}
+	if r := one(t, rows, "name", "openssl"); r["description"] != "制品仓同步写的说明" {
+		t.Fatalf("映像里的说明是空串时应当保留平台里的说明：%v", r)
+	}
+	// 映像里有新的说明：改写。
+	if _, err := Apply(ctx, db, tb, []Row{row("zlib", "1.2.13", "conan 采集写不出的说明")}, conan); err != nil {
+		t.Fatal(err)
+	}
+	if r := one(t, platformRows(t, ctx, db, "reg_packages"), "name", "zlib"); r["description"] != "conan 采集写不出的说明" {
+		t.Fatalf("映像里有新的说明时应当改写：%v", r)
+	}
+	// 新插进去的行：映像里的说明是空就是空。
+	if _, err := Apply(ctx, db, tb, []Row{row("new-pkg", "1.0", nil)}, conan); err != nil {
+		t.Fatal(err)
+	}
+	if r := one(t, platformRows(t, ctx, db, "reg_packages"), "name", "new-pkg"); r["description"] != nil {
+		t.Fatalf("新插进去的行的说明应当是空：%v", r)
+	}
+	// 制品仓同步写这张表（不带开关）：照旧用映像里的值改写，映像里是空就写成空。
+	if _, err := Apply(ctx, db, tb, []Row{row("openssl", "3.2.1", nil)}, ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if r := one(t, platformRows(t, ctx, db, "reg_packages"), "name", "openssl"); r["description"] != nil {
+		t.Fatalf("制品仓同步的写法不变，映像里是空就写成空：%v", r)
+	}
+}

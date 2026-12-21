@@ -154,8 +154,9 @@ func listConanPackages(runner commandRunner, binary, remote string) ([]NameVersi
 	return ParseConanListJSON(res.Stdout)
 }
 
-// writeConanImage 把 Conan 仓里的包写进 reg_packages 的映像：分类按包名判断，许可、主页、描述、依赖都写成空
-// （现行代码就是这样），已有的行保留拉取次数、网页地址、推送者与仓库地址。不删除任何行。
+// writeConanImage 把 Conan 仓里的包写进 reg_packages 的映像：分类按包名判断，许可、主页、依赖都写成空
+// （现行代码就是这样）。conan 的命令行列不出说明：已有的行保留原来的说明（制品仓同步写进去的），
+// 也保留拉取次数、网页地址、推送者与仓库地址。不删除任何行。
 func writeConanImage(ctx context.Context, st *store.Store, packages []NameVersion, ts string) (int, error) {
 	tx, err := st.DB().BeginTx(ctx, nil)
 	if err != nil {
@@ -163,7 +164,7 @@ func writeConanImage(ctx context.Context, st *store.Store, packages []NameVersio
 	}
 	defer tx.Rollback()
 	for _, pkg := range packages {
-		if _, err := tx.ExecContext(ctx, regPackagesInsert,
+		if _, err := tx.ExecContext(ctx, regPackagesInsertKeepDescription,
 			pkg.Name, pkg.Version, cnb.Classify(pkg.Name, ""), nil, ts, ts,
 			"", 0, "", "", ts); err != nil {
 			return 0, fmt.Errorf("写入 %s %s: %w", pkg.Name, pkg.Version, err)

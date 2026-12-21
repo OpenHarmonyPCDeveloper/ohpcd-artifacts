@@ -74,7 +74,8 @@ func RunCompareWith(ctx context.Context, cfg config.Config, sec config.Secrets, 
 			rep.Tables = append(rep.Tables, res)
 			log.Info("比对了一张表", "table", t.Name, "component", res.ComponentRows, "platform", res.PlatformRows,
 				"only_component", res.OnlyComponent, "only_platform", res.OnlyPlatform, "different", res.Different,
-				"same", res.Same, "allowed_latest", res.AllowedLatest, "counter_only", res.CounterOnly)
+				"same", res.Same, "allowed_latest", res.AllowedLatest, "counter_only", res.CounterOnly,
+				"explained", explainedRows(res))
 		}
 		return nil
 	})
@@ -83,11 +84,21 @@ func RunCompareWith(ctx context.Context, cfg config.Config, sec config.Secrets, 
 	}
 	rep.Notes = append(rep.Notes,
 		"不比的列：两边写入的时刻不同的时间列",
-		"允许的差别：平台上有而组件没有的行里，版本写作 latest 的行",
+		"允许的差别：平台上有而组件没有的行里，版本写作 latest 的行；这些行的键按包名列在 allowed_latest_keys",
+		"已经解释的差别（每张表的 explained）：分类更新、平台上版本写作 latest 的行、每日快照各留各的行、样例库模板带的示例行；不算需要解释的差别",
 		"计数只增：两边都有的行里，只有 pull_count 一列不同、并且组件的数不小于平台的数的行；每张表写明有多少行（counter_only_rows），不算需要解释",
 		"python_wheels 不比 size：文件列表页不带大小（设计第 13 节第 2 项）")
 	rep.OK = rep.Unexplained == 0
 	return rep, nil
+}
+
+// explainedRows 是一张表里已经解释的差别的行数（各类的和）。
+func explainedRows(r platform.TableResult) int {
+	n := 0
+	for _, e := range r.Explained {
+		n += e.Rows
+	}
+	return n
 }
 
 // compareOne 比一张表。pcols 是平台上一张表实际有的列（RunCompare 查好交进来，测试里可以直接给）；
@@ -204,6 +215,9 @@ func CompareSummary(rep CompareReport) string {
 		}
 		if r.CounterOnly > 0 {
 			fmt.Fprintf(&b, "；计数只增 %d", r.CounterOnly)
+		}
+		for _, e := range r.Explained {
+			fmt.Fprintf(&b, "；已解释：%s %d", e.Label, e.Rows)
 		}
 		b.WriteString("\n")
 	}

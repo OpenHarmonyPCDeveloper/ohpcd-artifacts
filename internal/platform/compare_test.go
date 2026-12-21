@@ -91,10 +91,106 @@ func TestCompareRowsAllowsLatest(t *testing.T) {
 	if res.AllowedLatest != 2 || res.OnlyPlatform != 1 || res.Unexplained() != 1 || res.Same != 1 {
 		t.Fatalf("latest 行应当算允许的差别：%+v", res)
 	}
+	// 允许的 latest 行的键列出来（架构会话第 20 条第三节第 2 点）：只在组件的行能按包名在这里对上。
+	if got := strings.Join(res.AllowedLatestKeys, ","); got != "old-a\x1flatest,old-b\x1flatest" {
+		t.Fatalf("允许的 latest 行的键不对：%q", got)
+	}
 	// 别的表里版本写作 latest 的行不算允许的差别。
 	res = CompareRows(table(t, "reg_packages"), cols, nil, []Row{{"name": "x", "version": "latest"}})
 	if res.AllowedLatest != 0 || res.OnlyPlatform != 1 {
 		t.Fatalf("别的表的 latest 行不算允许的差别：%+v", res)
+	}
+}
+
+// explained 按类别取一张表里已经解释的差别；没有这一类时返回空。
+func explained(res TableResult, kind string) *Explained {
+	for i := range res.Explained {
+		if res.Explained[i].Kind == kind {
+			return &res.Explained[i]
+		}
+	}
+	return nil
+}
+
+// 已经解释的差别（架构会话第 20 条第三节第 2 点）：分类更新、平台上版本写作 latest 的行、每日快照各留各的行、
+// 样例库模板带的示例行。四类分开列出、各有行数与例子，不算需要解释的差别；别的差别照旧算。
+func TestCompareRowsExplained(t *testing.T) {
+	ps := table(t, "python_support")
+	cols := []string{"name", "version", "flag", "category"}
+	res := CompareRows(ps, cols,
+		[]Row{
+			{"name": "cat-a", "version": "1", "flag": "是", "category": "ai-ml"},
+			{"name": "cat-b", "version": "1", "flag": "是", "category": "other"},
+			{"name": "lat-a", "version": "1.4.0", "flag": "是", "category": "other"},
+			{"name": "both-a", "version": "1.4.0", "flag": "是", "category": "ai-ml"},
+			{"name": "flag-a", "version": "1", "flag": "否", "category": "other"},
+			{"name": "same", "version": "1", "flag": "是", "category": "other"},
+		},
+		[]Row{
+			{"name": "cat-a", "version": "1", "flag": "是", "category": "other"},
+			{"name": "cat-b", "version": "1", "flag": "是", "category": "ai-ml"},
+			{"name": "lat-a", "version": "latest", "flag": "是", "category": "other"},
+			{"name": "both-a", "version": "latest", "flag": "是", "category": "other"},
+			{"name": "flag-a", "version": "1", "flag": "是", "category": "other"},
+			{"name": "same", "version": "1", "flag": "是", "category": "other"},
+			{"name": "pyexample", "version": "1", "flag": "是", "category": "other"},
+			{"name": "real-only-p", "version": "1", "flag": "是", "category": "other"},
+		})
+	// 分类更新：cat-a（组件的分类不是 other，写平台的表时会更新）。cat-b 组件是 other，写平台的表时平台上的不变：要解释。
+	// 版本写作 latest：lat-a。both-a 的分类与版本都不同：要解释。flag-a 的 flag 不同：要解释。
+	if e := explained(res, "category_update"); e == nil || e.Rows != 1 || e.Examples[0].Key != "cat-a" ||
+		e.Examples[0].Columns["category"] != [2]string{"ai-ml", "other"} {
+		t.Fatalf("分类更新不对：%+v", res.Explained)
+	}
+	if e := explained(res, "latest_version"); e == nil || e.Rows != 1 || e.Examples[0].Key != "lat-a" ||
+		e.Examples[0].Columns["version"] != [2]string{"1.4.0", "latest"} {
+		t.Fatalf("版本写作 latest 的行不对：%+v", res.Explained)
+	}
+	if e := explained(res, "sample_row"); e == nil || e.Rows != 1 || e.Examples[0].Key != "pyexample" {
+		t.Fatalf("示例行不对：%+v", res.Explained)
+	}
+	if res.Same != 1 || res.Different != 3 || res.OnlyPlatform != 1 || res.Unexplained() != 4 || len(res.Examples) != 4 {
+		t.Fatalf("没有解释的差别不对：%+v", res)
+	}
+	if len(res.Explained) != 3 {
+		t.Fatalf("应当只列出有的三类：%+v", res.Explained)
+	}
+	for _, e := range res.Explained {
+		if e.Label == "" || e.Reason == "" {
+			t.Errorf("每一类都要有名字与原因：%+v", e)
+		}
+	}
+
+	// 每日快照：按日期各留各的行（两边各有只在一边的日期）；同一个日期、数值不同的行要解释。
+	daily := table(t, "npm_daily")
+	dcols := []string{"date", "adapted_total"}
+	res = CompareRows(daily, dcols,
+		[]Row{{"date": "2026-12-21", "adapted_total": int64(5068)}, {"date": "2026-12-20", "adapted_total": int64(5061)}, {"date": "2026-12-18", "adapted_total": int64(5)}},
+		[]Row{{"date": "2026-12-20", "adapted_total": int64(5061)}, {"date": "2026-12-19", "adapted_total": int64(5060)}, {"date": "2026-12-18", "adapted_total": int64(4)}})
+	if e := explained(res, "daily_snapshot"); e == nil || e.Rows != 2 || e.Examples[0].Side != "platform" || e.Examples[0].Key != "2026-12-19" ||
+		e.Examples[1].Side != "component" || e.Examples[1].Key != "2026-12-21" {
+		t.Fatalf("每日快照不对：%+v", res.Explained)
+	}
+	if res.Same != 1 || res.Different != 1 || res.Unexplained() != 1 {
+		t.Fatalf("同一个日期数值不同的行要解释：%+v", res)
+	}
+
+	// reg_packages 的示例行按包名认（键是包名与版本）；别的只在平台的行照旧列出。
+	reg := table(t, "reg_packages")
+	rcols := []string{"name", "version"}
+	res = CompareRows(reg, rcols, nil, []Row{
+		{"name": "example-tools", "version": "2.0.0"}, {"name": "libexample", "version": "1.0.0"}, {"name": "libexample", "version": "1.2.3"},
+		{"name": "zlib", "version": "1.3.1"}})
+	if e := explained(res, "sample_row"); e == nil || e.Rows != 3 {
+		t.Fatalf("reg_packages 的示例行不对：%+v", res.Explained)
+	}
+	if res.OnlyPlatform != 1 || res.Unexplained() != 1 {
+		t.Fatalf("不是示例行的行要解释：%+v", res)
+	}
+	// 只在组件的行里有示例行的包名：不算示例行（组件的库里没有样例数据）。
+	res = CompareRows(reg, rcols, []Row{{"name": "libexample", "version": "1.0.0"}}, nil)
+	if len(res.Explained) != 0 || res.OnlyComponent != 1 {
+		t.Fatalf("只在组件的行不该算示例行：%+v", res)
 	}
 }
 

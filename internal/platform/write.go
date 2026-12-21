@@ -19,11 +19,14 @@ import (
 //
 // python_wheels 没有映像，现在不写：文件列表页不带文件大小，而这张表的 size 不能为空（设计第 13 节第 2 项）。
 
-// ApplyOptions 是写一张表时的两个开关。
+// ApplyOptions 是写一张表时的开关。
 type ApplyOptions struct {
 	Purge      bool   // 仓库名在删除名单里。python_packages、reg_packages 的删除还要过这一道，为假时不删
 	URLPattern string // reg_packages 删除时只看网页地址匹配这个样式的行（不分大小写），如 %/conan/%
 	SkipDelete string // Purge 为假时写在结果里的原因；空表示「仓库名不在删除名单里」
+	// KeepEmptyDescription：reg_packages 的说明一列，映像里的值是空（NULL 或空串）时保留平台里的值，与拉取次数的写法相同。
+	// conan 这件事写 reg_packages 时为真（conan 的命令行列不出说明）；制品仓同步不用它，说明用取到的值改写。
+	KeepEmptyDescription bool
 }
 
 // ApplyResult 是写一张表的结果。
@@ -187,7 +190,7 @@ func Apply(ctx context.Context, db *sql.DB, t Table, mirror []Row, opts ApplyOpt
 	if missing := missingColumns(cols, append(append([]string{}, t.Keys...), sp.insert...)); len(missing) > 0 {
 		return res, fmt.Errorf("平台的表 %s 没有这些列，不能写：%s", t.Name, strings.Join(missing, "、"))
 	}
-	res.Rows, err = upsertMirror(ctx, tx, t, sp, cols, mirror)
+	res.Rows, err = upsertMirror(ctx, tx, t, sp, cols, mirror, opts)
 	if err != nil {
 		return res, fmt.Errorf("写平台的表 %s: %w", t.Name, err)
 	}
@@ -201,7 +204,7 @@ func Apply(ctx context.Context, db *sql.DB, t Table, mirror []Row, opts ApplyOpt
 }
 
 // upsertMirror 把映像的行分成几段，每段一条语句插入或更新。返回插入或更新的行数。
-func upsertMirror(ctx context.Context, tx *sql.Tx, t Table, sp writeSpec, cols []column, mirror []Row) (int, error) {
+func upsertMirror(ctx context.Context, tx *sql.Tx, t Table, sp writeSpec, cols []column, mirror []Row, opts ApplyOptions) (int, error) {
 	per := maxParams / len(sp.insert)
 	if per < 1 {
 		return 0, fmt.Errorf("表 %s 的列太多", t.Name)
@@ -222,7 +225,7 @@ func upsertMirror(ctx context.Context, tx *sql.Tx, t Table, sp writeSpec, cols [
 				args = append(args, v)
 			}
 		}
-		n, err := tx.ExecContext(ctx, upsertSQL(t.Name, sp, end-start), args...)
+		n, err := tx.ExecContext(ctx, upsertSQL(t.Name, sp, end-start, opts), args...)
 		if err != nil {
 			return total, err
 		}
@@ -235,8 +238,22 @@ func upsertMirror(ctx context.Context, tx *sql.Tx, t Table, sp writeSpec, cols [
 	return total, nil
 }
 
-// upsertSQL 生成一条插入或更新的语句，n 是这一条语句里的行数。
-func upsertSQL(table string, sp writeSpec, n int) string {
+// descriptionUpdate 是 reg_packages 的说明一列的写法：映像里的值是空时保留平台里的值（ApplyOptions.KeepEmptyDescription）。
+const descriptionUpdate = "description = COALESCE(NULLIF(excluded.description, ''), reg_packages.description)"
+
+// upsertSQL 生成一条插入或更新的语句，n 是这一条语句里的行数。opts.KeepEmptyDescription 为真时，
+// reg_packages 的说明一列改成「映像里是空就保留平台里的值」。
+func upsertSQL(table string, sp writeSpec, n int, opts ApplyOptions) string {
+	updates := sp.update
+	if opts.KeepEmptyDescription && table == "reg_packages" {
+		updates = make([]string, len(sp.update))
+		copy(updates, sp.update)
+		for i, u := range updates {
+			if u == "description = excluded.description" {
+				updates[i] = descriptionUpdate
+			}
+		}
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "INSERT INTO %s (%s) VALUES ", Quote(table), quoteList(sp.insert))
 	for i := 0; i < n; i++ {
@@ -252,7 +269,7 @@ func upsertSQL(table string, sp writeSpec, n int) string {
 		}
 		b.WriteString(")")
 	}
-	fmt.Fprintf(&b, " ON CONFLICT (%s) DO UPDATE SET %s", quoteList(keysOf(table)), strings.Join(sp.update, ", "))
+	fmt.Fprintf(&b, " ON CONFLICT (%s) DO UPDATE SET %s", quoteList(keysOf(table)), strings.Join(updates, ", "))
 	return b.String()
 }
 

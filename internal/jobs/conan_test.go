@@ -59,13 +59,13 @@ func TestRunConan(t *testing.T) {
 	cfg := config.Config{}
 	cfg.Conan.Binary, cfg.Conan.Remote = "conan", "ohpcd"
 
-	// 先在映像里放一行：拉取次数、网页地址是平台自己填的，同步后要留着。
+	// 先在映像里放一行：拉取次数、网页地址是平台自己填的，说明是制品仓同步写进去的，同步后都要留着。
 	st, err := OpenStore(paths)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = st.DB().Exec(`INSERT INTO reg_packages (name, version, category, pull_count, web_url, pusher, created_at, updated_at)
-	    VALUES ('zlib', '1.2.13', 'old', 42, 'https://example.test/zlib', 'someone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
+	_, err = st.DB().Exec(`INSERT INTO reg_packages (name, version, category, description, pull_count, web_url, pusher, created_at, updated_at)
+	    VALUES ('zlib', '1.2.13', 'old', '制品仓同步写进去的说明', 42, 'https://example.test/zlib', 'someone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
 	st.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -114,10 +114,10 @@ func TestRunConan(t *testing.T) {
 		got = append(got, fmt.Sprintf("%s %s 分类=%s 许可=%v 主页=%v 描述=%v 依赖=%s 拉取=%d 网页=%s 推送者=%s 仓库=%v",
 			name, version, category, license.Valid, homepage.Valid, description.Valid, deps, pull, web.String, pusher.String, registry.Valid))
 	}
-	// 已有的一行（zlib 1.2.13）：分类跟着同步更新，拉取次数、网页地址、推送者留着。
+	// 已有的一行（zlib 1.2.13）：分类跟着同步更新，说明、拉取次数、网页地址、推送者留着（conan 取不到说明）。
 	want := []string{
 		fmt.Sprintf("openssl 3.2.1 分类=%s 许可=false 主页=false 描述=false 依赖=[] 拉取=0 网页= 推送者= 仓库=false", cnb.Classify("openssl", "")),
-		fmt.Sprintf("zlib 1.2.13 分类=%s 许可=false 主页=false 描述=false 依赖=[] 拉取=42 网页=https://example.test/zlib 推送者=someone 仓库=false", cnb.Classify("zlib", "")),
+		fmt.Sprintf("zlib 1.2.13 分类=%s 许可=false 主页=false 描述=true 依赖=[] 拉取=42 网页=https://example.test/zlib 推送者=someone 仓库=false", cnb.Classify("zlib", "")),
 		fmt.Sprintf("zlib 1.3 分类=%s 许可=false 主页=false 描述=false 依赖=[] 拉取=0 网页= 推送者= 仓库=false", cnb.Classify("zlib", "")),
 	}
 	if !reflect.DeepEqual(got, want) {

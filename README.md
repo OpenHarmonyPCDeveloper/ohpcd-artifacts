@@ -16,7 +16,7 @@
 | `cmd/ohpcd-artifacts` | 采集组件的命令行程序 |
 | `cmd/contractcheck` | 核对发布集的命令行程序 |
 | `internal/config` | 设置文件与环境变量里的凭据 |
-| `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`serve`；运行记录、文件锁、状态文件 |
+| `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`seed-adapted`、`serve`；运行记录、文件锁、状态文件 |
 | `internal/store` | 组件自己的库（SQLite，表结构在 `schema_1.sql`、`schema_2.sql`） |
 | `internal/cnb`、`internal/pipindex`、`internal/wheel` | 制品仓接口的客户端；pip 索引文件列表页的读取；wheel 文件名的解析 |
 | `internal/platform` | 平台 9 张表的列定义，逐行比较两边的内容，连接平台的库（只读） |
@@ -45,6 +45,7 @@ go build -o contractcheck ./cmd/contractcheck
 | `brew` | 更新 brew 配方仓库的检出，运行仓库里的脚本生成配方清单，写入官方配方清单的条数 | 配方仓库的检出、配方清单文件；库里只记运行记录 |
 | `export` | 生成发布集：数据有变化的文件才换；`--no-push` 只生成、比较，不推送 | 组件自己的检出发往 `data` 分支（设置里允许推送时）、指纹文件 |
 | `compare` | 把组件将要写进平台表的内容与旧采集写进平台表的内容逐表比较 | 不写任何库；只读平台的表 |
+| `seed-adapted` | 切换的时候运行一次：把平台的表 `npm_packages` 里现有的适配包行（`@ohos-ports/` 下、类型是 `adapted`）抄进组件自己的库，只抄组件的库里没有的行 | 组件自己的库；只读平台的表 |
 | `serve` | 在本机的控制套接字上接收平台的调用（见「控制接口」一节） | 组件自己的库、运行记录、状态文件 |
 
 每个子命令都接受：
@@ -113,25 +114,27 @@ ohpcd-artifacts serve
 |---|---|---|
 | `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN` | `registry`、`support`、`serve` | 制品仓的认证。令牌没有配置时 `registry` 这件事失败 |
 | `CNB_PURGE_REGISTRIES` | `registry`、`serve` | 逗号分隔的仓库名；写了就覆盖设置里的 `registry.purge_registries` |
-| `OHPCD_DB_URL` | `compare`；设置里 `platform.write` 为真时的 `registry`、`support`、`conan` | 平台数据库的连接串。`compare` 只读；`platform.write` 为真时组件用它写平台的表。没有设置时 `compare` 出错，`platform.write` 为真时这三件事出错并说明原因 |
+| `OHPCD_DB_URL` | `compare`、`seed-adapted`；设置里 `platform.write` 为真时的 `registry`、`support`、`conan` | 平台数据库的连接串。`compare`、`seed-adapted` 只读；`platform.write` 为真时组件用它写平台的表。没有设置时 `compare`、`seed-adapted` 出错，`platform.write` 为真时这三件事出错并说明原因 |
 | `OHPCD_GIT_PUSH_TOKEN` | `export` | 推送 `data` 分支的令牌；git 的凭据助手从这里取。仓库地址是 `http…` 而令牌没有配置时，这一次不推送并报错 |
 | `BREW_JWS_PRIVATE_KEY` | `export` | 生成 brew 签名文件的脚本用的私钥 |
 | `DISCOVERY_FINGERPRINTS_PATH` | `export` | 指纹文件的位置。没有设置时不写指纹文件 |
 | `OHPCD_ARTIFACTS_CONTROL_TOKEN` | `serve` | 控制接口的令牌（见「控制接口」一节） |
 
-凭据遮盖：组件启动时把本轮载入的凭据值（非空、不少于 8 个字符的）登记下来；写日志、报告、运行记录、状态文件和控制接口的应答以前，把这些值原样出现的地方换成占位符 `[已遮盖:变量名]`（JSON 文本里的转义写法也认得）。少于 8 个字符的值不遮盖：太短的文字也会出现在别处，例如制品仓的用户名也出现在域名里。原样以外的写法（例如编码过的）不认得。
+凭据遮盖：组件启动时把本轮载入的凭据值（非空、不少于 8 个字符的）登记下来；写日志、报告、运行记录、状态文件和控制接口的应答以前，把这些值原样出现的地方换成占位符 `[已遮盖:变量名]`（JSON 文本里的转义写法也认得）。少于 8 个字符的值不遮盖，这是一处已知的限制：太短的文字也会出现在别处，例如制品仓的用户名也出现在域名里，遮盖它会把正常的内容也改掉。原样以外的写法（例如编码过的）不认得。
 
 ## 每件事的细节
 
 - `registry`：按 `registry.registries` 逐个仓库列出全部包，逐个取详情，写制品仓的版本与包。在 `registry.purge_registries` 里的仓库，列表里已经没有的行按保护规则删除。`--only` 的每一项是一个仓库名（同步整个仓库），或「仓库名/包名」（只采集这一个包，不删除任何行）；「仓库名/包名」一次最多 500 项。文件列表页：版本标签变了的包、上一轮没取到的包每一轮都取；版本标签没有变的包每天（世界时）第一次运行时也取一次，当天已经取到的不再取。每轮日志里有一行「文件列表页取完」，带 `checked`、`skipped`、`failed` 三个数。调用制品仓接口与取文件列表页时遇到 429、5xx 或连不上，最多试 5 次，间隔逐次加长（1、2、4、8 秒），应答给了 `Retry-After` 时按它等，最多 60 秒。
 - `support`：两个源各自处理失败，一个失败不影响另一个，但只要有一个失败这次运行就记成失败；热门制品统计失败只记日志。热门制品统计要列制品仓的两个仓库，用到 `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN`；列不到包时这一次不写统计（上一次的留着），报告的 `hot_error` 里写明哪一页没有取到，不把「没有取到」写成 0。读上游支持列表的表格时只取前 5 列，之后多出来的列不取。同步完成的时刻写进 `support_sync_state`，写法与旧采集相同（Python 的 `str(datetime)`，如 `2026-12-20 18:12:20.259348+00:00`）——这一列是文字，接口原样带给前端。
-- `conan`：运行 `conan list '*' -r <conan.remote> -f json`。制品仓的登录信息在 conan 自己的配置里，组件不读。Conan 2 在远程出错时（地址不对、没有登录）退出码仍是 0，只在输出的 JSON 里写一个 `error`；组件把这种情况当作这件事出错，不当作仓是空的。组件调用命令行（conan、git、python3）时都在数据目录里运行，不依赖启动程序时的当前目录：Conan 2 会从当前目录往上找工作区文件，当前目录读不到时它直接出错。
+- `conan`：运行 `conan list '*' -r <conan.remote> -f json`。制品仓的登录信息在 conan 自己的配置里，组件不读。Conan 2 在远程出错时（地址不对、没有登录）退出码仍是 0，只在输出的 JSON 里写一个 `error`；组件把这种情况当作这件事出错，不当作仓是空的。组件调用命令行（conan、git、python3）时都在数据目录里运行，不依赖启动程序时的当前目录：Conan 2 会从当前目录往上找工作区文件，当前目录读不到时它直接出错。conan 的列表里没有说明（description）：写组件的库和写平台的表时，取到的说明是空就保留原来的值，取到了说明才改写；新插入的行说明是空。
 - `brew`：配方仓库的检出不存在时克隆，存在时更新到远端的最新提交；运行 `brew.gen_script` 生成 `brew.out_path`。
 - `export`：生成四个清单（`python-status.json.gz`、`python-packages.json.gz`、`npm-packages.json.gz`、`conan-packages.json.gz`；设置 `export.include_wheels` 时加 `python-wheels.json.gz`），调用 distro 检出里的 `tools/gen_manifest.py` 生成 `manifest.json`，调用 `tools/gen_brew_jws.py` 生成 `ohpcd-brew-formula.jws.json`。每个文件与 `data` 分支上一批比较：没有变的沿用上一批的文件，有变化的才换；`manifest.json` 与 brew 签名文件的两步出错时记为「跳过」。清单的来源表一行都没有时（这件事还没有运行过，或者运行失败），这个文件这一批不生成：上一批有就沿用，没有就记为 `missing`，结果里的 `reason` 写明「来源表没有行」。指纹只在有变化时才变；指纹文件只在指纹变化时重写，位置由 `DISCOVERY_FINGERPRINTS_PATH` 给出。推送时只提交换掉的文件。清单顶层的 `note` 只是说明文字，比较时不看它。
-- `compare`：组件这一边是库里 8 张表的映像，加上由 `registry_files` 得出的 `python_wheels`（平台标记是 `ohos_aarch64` 的 wheel）；平台那一边是对应的 9 张表。逐表比较每一行、每一列。时间列不比；平台上有而组件没有的行里，版本写作 `latest` 的行算允许的差别；两边都有的行里，只有 `pull_count` 一列不同、并且组件的数不小于平台的数的行记成「计数只增」，每张表写明这一类有多少行（`counter_only_rows`），不算要解释的差别，其余的不同照旧列出；`python_wheels` 不比 `size`；随运行的时刻变化的两列只比写法、不比内容——`hot_packages_stats` 的 `payload`（比顶层的键与每个列表的项数，下载量与排名不比）与 `support_sync_state` 的 `value`（比是不是同一种时间的写法），报告里每张表的 `columns_shape_compared` 列出这样的列，写法不同（例如一边没有列到包、列表是空的）照旧算差别；平台上是空的、现在也没有别的程序写的表不算差别。对平台的库只在只读事务里查询。标准错误输出里每张表一行，最后是要解释的差别的行数。核对某几行差别时用 `--examples N` 调大每类差别列出的条数（缺省 20）。
-- 写平台的表（设置里 `platform.write` 为真时；`registry`、`support`、`conan` 三件事做）：每件事结束时，把这件事涉及的几张映像写进平台对应的表——`support` 写 `python_support`、`python_support_daily`、`support_sync_state`、`npm_packages`、`npm_daily`、`hot_packages_stats`；`registry` 写 `python_packages`、`reg_packages`；`conan` 写 `reg_packages`。写法照旧采集：一张表一个事务，先按唯一键插入或更新（`pull_count` 取到的数是 0 时留平台原来的数；`python_support` 里 `api_report` 来源的行的支持标记与成功日期不动），再按这张表的删除规则删除——`python_support` 删来源是 `registry_only`、包名不在 `python_packages` 里的行；`npm_packages` 删类型是 `adapted`、名字不是 `@ohos-ports/` 开头的行；`python_packages`、`reg_packages` 只在仓库名在删除名单里时删除，并且映像里的包名不到平台里的 60% 时不删，`reg_packages` 只删网页地址里带这个仓库名的行；Conan 采集不删除。这件事自己出错时，映像里成功的部分照写；平台的表写失败时这次运行记为失败，结果里的 `platform` 一项列出每张表写了多少行、删了多少行。`python_wheels` 现在不写（文件列表页没有文件大小，平台的表要求有）。`compare` 始终只读。
+- `compare`：组件这一边是库里 8 张表的映像，加上由 `registry_files` 得出的 `python_wheels`（平台标记是 `ohos_aarch64` 的 wheel）；平台那一边是对应的 9 张表。逐表比较每一行、每一列。时间列不比；平台上有而组件没有的行里，版本写作 `latest` 的行算允许的差别，这些行的键按包名列在这张表的 `allowed_latest_keys`；两边都有的行里，只有 `pull_count` 一列不同、并且组件的数不小于平台的数的行记成「计数只增」，每张表写明这一类有多少行（`counter_only_rows`），不算要解释的差别，其余的不同照旧列出；另有四类已经有解释的差别分开列在每张表的 `explained` 里，也不算要解释的差别——分类更新（组件取到的分类比平台上的新）、平台上版本写作 `latest` 的行、每日快照各留各的行（`python_support_daily`、`npm_daily`）、样例库模板带的示例行（按样例库的模板建的库里自带的行，`python_support` 的 `purepy-ref`、`pyexample`、`pyexample-tools` 与 `reg_packages` 的 `example-tools`、`libexample`、`libexample-core`），每一类写明行数、原因与几条例子；`python_wheels` 不比 `size`；随运行的时刻变化的两列只比写法、不比内容——`hot_packages_stats` 的 `payload`（比顶层的键与每个列表的项数，下载量与排名不比）与 `support_sync_state` 的 `value`（比是不是同一种时间的写法），报告里每张表的 `columns_shape_compared` 列出这样的列，写法不同（例如一边没有列到包、列表是空的）照旧算差别；平台上是空的、现在也没有别的程序写的表不算差别。对平台的库只在只读事务里查询。标准错误输出里每张表一行，最后是要解释的差别的行数。核对某几行差别时用 `--examples N` 调大每类差别列出的条数（缺省 20）。
+- 写平台的表（设置里 `platform.write` 为真时；`registry`、`support`、`conan` 三件事做）：每件事结束时，把这件事涉及的几张映像写进平台对应的表——`support` 写 `python_support`、`python_support_daily`、`support_sync_state`、`npm_packages`、`npm_daily`、`hot_packages_stats`；`registry` 写 `python_packages`、`reg_packages`；`conan` 写 `reg_packages`。写法照旧采集：一张表一个事务，先按唯一键插入或更新（`pull_count` 取到的数是 0 时留平台原来的数；`python_support` 里 `api_report` 来源的行的支持标记与成功日期不动），再按这张表的删除规则删除——`python_support` 删来源是 `registry_only`、包名不在 `python_packages` 里的行；`npm_packages` 删类型是 `adapted`、名字不是 `@ohos-ports/` 开头的行；`python_packages`、`reg_packages` 只在仓库名在删除名单里时删除，并且映像里的包名不到平台里的 60% 时不删，`reg_packages` 只删网页地址里带这个仓库名的行；Conan 采集不删除，说明是空时保留平台原来的说明。这件事自己出错时，映像里成功的部分照写；平台的表写失败时这次运行记为失败，结果里的 `platform` 一项列出每张表写了多少行、删了多少行。`python_wheels` 现在不写（文件列表页没有文件大小，平台的表要求有）。`compare` 始终只读。
 
   组件写平台的表用的数据库身份（连接串在 `OHPCD_DB_URL` 里）要有的权限：使用 public 模式；建临时表（写 `python_packages`、`reg_packages` 时，删除规则用临时表记下这一次列表里的包名）；这 9 张表的查询、插入、更新、删除。另外 `python_packages`、`reg_packages` 上有平台的触发器 `_tg_sync_id_seq`：插入以前它读这张表自增序号的当前值，并把序号对齐到新插入的编号，所以身份在这两个序号上还要有查询与设值的权限（序号上的 `SELECT` 与 `UPDATE`）；没有这项权限时插入被触发器拦住，这件事以失败结束。平台的 `python_wheels` 上也有这个触发器，组件现在不写这张表。
+
+- `seed-adapted`：切换的时候运行一次，不放进定时运行。读平台的表 `npm_packages` 里 `@ohos-ports/` 下、类型是 `adapted` 的行，把组件的库里没有的包名抄进组件自己的库，已有的行不覆盖；抄进来的行各列照平台上的值（版本、是否平台二进制、发布时间、第一次与最后一次见到的时间），以后与搜索取到的适配包行一样处理。为什么要抄：旧采集从不删除 `@ohos-ports/` 下的适配包行，npm 的搜索接口返回不全，平台的表里留着搜索现在不返回的包；组件的库是从空开始的，不抄的话切换后发布的 npm 清单会少这些包。旧采集在切换以前还在往平台的表里加行，所以这一步放在切换的步骤里运行一次，不重复运行。这一步与 `support` 互斥（两者都写组件库里的 `npm_packages`），`support` 正在运行时退出码是 3，等它结束以后再运行。结果里是三个数：`platform_adapted_rows`（平台的表里的适配包行）、`inserted`（抄进来的）、`already_present`（组件的库里已有的）；运行记录的细节里记着抄进去的包名（`inserted_names`）。这一步不写状态文件。对平台的表只在只读事务里查询。
 
 ## 数据目录、运行记录与状态文件
 
@@ -208,7 +211,7 @@ ohpcd-artifacts serve
 - 定时器都带 `Persistent=true`，停机错过的那次在开机后补跑。服务是 `oneshot`，没有启动超时（支持列表同步里 npm 下载量那一段被限流时可能运行几个小时）。
 - 单元文件在本机用 systemd 249 的 `systemd-analyze verify` 核对过；测试机与生产的 systemd 版本更新，安装时再核对一遍。
 
-安装用 `deploy/install-units.sh`：不带 `--apply` 时只列出要做什么。`--prefix test-` 把每个单元名加上前缀（测试机上用，不与管理页列出的定时器重名）；目录里已有的定时器文件默认不替换（生产上已有的 4 个定时器周期不变，安装的人先核对周期；确需替换时加 `--replace-timers`）。安装定时器就是切换：要按切换步骤的次序停旧的采集、再装组件的定时器，脚本不代劳；生产上的每一步都要事先得到同意。
+安装用 `deploy/install-units.sh`：不带 `--apply` 时只列出要做什么。`--prefix test-` 把每个单元名加上前缀（测试机上用，不与管理页列出的定时器重名）；目录里已有的定时器文件默认不替换（生产上已有的 4 个定时器周期不变，安装的人先核对周期；确需替换时加 `--replace-timers`）。安装定时器就是切换：要按切换步骤的次序停旧的采集、再装组件的定时器，脚本不代劳；生产上的每一步都要事先得到同意。切换的步骤里，停掉旧的采集以后、装组件的定时器以前，以 `ohpcd` 用户运行一次 `ohpcd-artifacts seed-adapted`，把平台表里现有的适配包行抄进组件的库（见「每件事的细节」里 `seed-adapted` 一项）。
 
 ## 控制接口
 

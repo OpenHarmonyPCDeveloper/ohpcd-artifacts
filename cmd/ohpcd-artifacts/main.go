@@ -16,6 +16,9 @@
 //	ohpcd-artifacts compare
 //	    并行运行期间，把组件将要写进平台表的内容与旧采集写进平台表的内容逐表比较。只读平台的表。
 //	    退出码 0 是没有需要解释的差别，1 是有；输出里每张表一行。
+//	ohpcd-artifacts seed-adapted
+//	    切换的时候运行一次：把平台的表 npm_packages 里现有的适配包行（@ohos-ports/ 下、类型是 adapted）
+//	    抄进组件自己的库，只抄组件的库里没有的行。只读平台的表。
 //	ohpcd-artifacts serve
 //	    在本机的控制套接字上接收平台的调用：请组件做一次 registry，按运行编号查结果，读状态文件。
 //	    平时没有常驻进程：没有连接、也没有自己启动的运行在进行时，120 秒后退出。
@@ -74,7 +77,7 @@ func main() {
 		fs.BoolVar(&noPush, "no-push", false, "只生成、比较，不推送")
 	case "compare":
 		fs.IntVar(&examples, "examples", 20, "每类差别最多列出几条例子；核对时可以调大，把全部差别列出来")
-	case "conan", "brew", "serve", "help", "-h", "--help":
+	case "conan", "brew", "serve", "seed-adapted", "help", "-h", "--help":
 		// 这几个子命令现在没有自己的选项。
 	default:
 		fmt.Fprintf(os.Stderr, "不认识的子命令：%s\n\n", job)
@@ -166,6 +169,14 @@ func main() {
 		fmt.Fprint(os.Stderr, redact.String(jobs.CompareSummary(report)))
 		// 有差别不是出错：退出码 1 表示有需要解释的差别。
 		os.Exit(jobs.CompareExitCode(report))
+	case "seed-adapted":
+		started := time.Now()
+		report, err := jobs.RunSeedAdapted(ctx, sec, paths, log)
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			printErr("seed-adapted", err)
+		}
+		os.Exit(jobs.ExitCode(err))
 	case "serve":
 		// 收到停止的请求（systemctl stop）时结束：自己启动的运行记成中断。
 		serveCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -207,6 +218,7 @@ func usage() {
   export     生成发布集，有变化才推送，写指纹文件
   serve      在本机套接字上接收平台的调用
   compare    并行运行期间比对组件与旧采集写出的内容（--examples N 调大例子的条数）
+  seed-adapted 切换时运行一次：把平台表里现有的适配包行抄进组件的库，只抄没有的行
 
 选项（每个子命令都接受）：
   --config <文件>     设置文件（默认 /etc/ohpcd-artifacts/config.yaml）

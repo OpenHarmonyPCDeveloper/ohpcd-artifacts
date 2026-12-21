@@ -2,8 +2,62 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 )
+
+// reg_packages 的说明（架构会话第 20 条第三节第 1 点）：conan 这件事取不到说明，取到的说明是空（NULL 或空串）时
+// 保留原来的值；取到了新的说明时改写。制品仓同步的写法不变：用取到的值改写。
+func TestRegPackagesDescription(t *testing.T) {
+	f := newFixture(t)
+	st, err := OpenStore(f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ts := "2026-12-21T00:00:00Z"
+	exec := func(stmt string, name, version string, description any) {
+		t.Helper()
+		if _, err := st.DB().ExecContext(ctx, stmt, name, version, "compression", description, ts, ts, "", 0, "", "", ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	description := func(name, version string) (string, bool) {
+		t.Helper()
+		var d sql.NullString
+		if err := st.DB().QueryRowContext(ctx, `SELECT description FROM reg_packages WHERE name = ? AND version = ?`, name, version).Scan(&d); err != nil {
+			t.Fatal(err)
+		}
+		return d.String, d.Valid
+	}
+	exec(regPackagesInsert, "zlib", "1.2.13", "制品仓同步写的说明")
+	exec(regPackagesInsert, "openssl", "3.2.1", "制品仓同步写的说明")
+	exec(regPackagesInsert, "curl", "8.5.0", "制品仓同步写的说明")
+	// 取到的说明是空：保留原来的值。
+	exec(regPackagesInsertKeepDescription, "zlib", "1.2.13", "")
+	if d, ok := description("zlib", "1.2.13"); !ok || d != "制品仓同步写的说明" {
+		t.Fatalf("说明是空串时应当保留原值：%q %v", d, ok)
+	}
+	exec(regPackagesInsertKeepDescription, "openssl", "3.2.1", nil)
+	if d, ok := description("openssl", "3.2.1"); !ok || d != "制品仓同步写的说明" {
+		t.Fatalf("说明是 NULL 时应当保留原值：%q %v", d, ok)
+	}
+	// 取到了新的说明：改写。
+	exec(regPackagesInsertKeepDescription, "zlib", "1.2.13", "新的说明")
+	if d, _ := description("zlib", "1.2.13"); d != "新的说明" {
+		t.Fatalf("取到了新的说明时应当改写：%q", d)
+	}
+	// 制品仓同步的写法不变：用取到的值改写（取到空就写成空）。
+	exec(regPackagesInsert, "curl", "8.5.0", "新的说明")
+	if d, _ := description("curl", "8.5.0"); d != "新的说明" {
+		t.Fatalf("制品仓同步取到了新的说明时应当改写：%q", d)
+	}
+	exec(regPackagesInsert, "curl", "8.5.0", "")
+	if d, _ := description("curl", "8.5.0"); d != "" {
+		t.Fatalf("制品仓同步取到空串时照旧写成空：%q", d)
+	}
+}
 
 // 旧采集清理 reg_packages 时看的是「网页地址里带这个仓库名」的行（%/conan/%）。
 // 映像里的样式曾经写成 %/conan/（要求地址以它结尾），一行也匹配不到。

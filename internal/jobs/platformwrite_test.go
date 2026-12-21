@@ -38,6 +38,21 @@ func TestWritePlatformSwitch(t *testing.T) {
 	}
 }
 
+// conan 这件事涉及的表：reg_packages，不删除；映像里的说明是空时保留平台里的说明（架构会话第 20 条第三节第 1 点）。
+// 制品仓同步写 reg_packages 时不带这个开关。
+func TestConanTargets(t *testing.T) {
+	got := conanTargets()
+	want := []platformTarget{{table: "reg_packages", opts: platform.ApplyOptions{SkipDelete: "Conan 采集不删除", KeepEmptyDescription: true}}}
+	if len(got) != 1 || got[0] != want[0] {
+		t.Fatalf("conan 这件事的表不对：得到 %+v，要的是 %+v", got, want)
+	}
+	for _, tg := range registryTargets(config.Default(), config.Secrets{}, RegistryOptions{}, []cnb.Result{{Slug: "conan", Type: "conan", Pulled: 10}}) {
+		if tg.table == "reg_packages" && tg.opts.KeepEmptyDescription {
+			t.Errorf("制品仓同步写 reg_packages 时不该带保留说明的开关：%+v", tg)
+		}
+	}
+}
+
 // 写不了平台的表时，这件事的运行记为失败，结果里没有 platform 一项；并行运行期间也没有这一项。
 func TestRegistryJobReportsPlatformWriteFailure(t *testing.T) {
 	f := newFixture(t)

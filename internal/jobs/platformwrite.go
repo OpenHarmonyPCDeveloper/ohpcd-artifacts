@@ -101,10 +101,12 @@ func registryTargets(cfg config.Config, sec config.Secrets, opts RegistryOptions
 	return append(out, rt)
 }
 
-// conanTargets 是 conan 这件事涉及的表。Conan 采集不删除（设计第 5.1 节）。
+// conanTargets 是 conan 这件事涉及的表。Conan 采集不删除（设计第 5.1 节）。conan 的命令行列不出说明：
+// 映像里的说明是空时保留平台里的说明（架构会话第 20 条第三节第 1 点）。
 func conanTargets() []platformTarget {
 	rt := target("reg_packages")
 	rt.opts.SkipDelete = "Conan 采集不删除"
+	rt.opts.KeepEmptyDescription = true
 	return []platformTarget{rt}
 }
 
