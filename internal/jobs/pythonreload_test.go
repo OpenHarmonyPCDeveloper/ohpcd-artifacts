@@ -58,7 +58,8 @@ func TestPythonLoadOutputUnchanged(t *testing.T) {
 
 // python-reload：从组件库生成再次装载用的装载、核对、撤回三个脚本，清单，wheel 文件的清单。文件名与 python-load 相同，
 // 内容不同：装载脚本带 expect_db 与 expect_wheels 两个参数的检查，更新已有的行（uploaded_at、size、sha256），记三个台账；
-// 核对脚本有逐行核对，有不相同的行时按类别列出文件名，没有 gzip 时明确报出「第 6 节没有运行」；撤回脚本把更新过的行改回去。
+// 核对脚本有逐行核对，有不相同的行时按类别列出文件名，没有 gzip 时明确报出「第 6 节没有运行」，每一节没有发现不对时打印一行「第 N 节：通过」；
+// 撤回脚本把更新过的行改回去。装载脚本自己不回显语句的执行回执，加 -q 运行时输出不变（架构会话第 59 条）。
 // python-load 的清单里没有 mode 一项。
 func TestPythonReloadGeneratesFiles(t *testing.T) {
 	f := wheelsFixture(t)
@@ -122,10 +123,18 @@ func TestPythonReloadGeneratesFiles(t *testing.T) {
 		"python_wheels：已有的行里没有改（这次的数据里是未知的值，或者与平台里的相同）",
 		"python_wheels：文件名相同、包的版本不同、没有改",
 		"python_wheels：平台里的行里这次的数据没有给的（没有动）",
+		// 开头的说明与实际一致：台账写进 -v ledger_dir 指定的目录，是三个文件；脚本自己不回显语句的执行回执（架构会话第 59 条）。
+		"记进 -v ledger_dir 指定的台账目录里的三个台账文件",
+		"python_packages.inserted.csv、python_wheels.inserted.csv、python_wheels.updated.csv",
+		"运行时不加 -q 也是这样；加了 -q 输出也不变。",
+		"\\set ON_ERROR_STOP on\n\\set QUIET on\n",
 	} {
 		if !strings.Contains(load, want) {
 			t.Errorf("装载脚本里应当有 %q", want)
 		}
+	}
+	if strings.Contains(load, "当前目录里的两个台账文件") || strings.Contains(load, "\\set QUIET off") {
+		t.Error("装载脚本开头的说明应当写台账目录与三个台账文件，并且不把回显打开")
 	}
 	// 再次装载不要求 python_wheels 是空的；不删除任何行。
 	if strings.Contains(load, "ld_is_production") || strings.Contains(load, "python_wheels 应当是空的") {
@@ -168,11 +177,26 @@ func TestPythonReloadGeneratesFiles(t *testing.T) {
 		"SELECT (SELECT count(*) FROM v_diff) > 0 AS ld_has_diff",
 		"WHERE d.rn <= 20",
 		"\\echo （每一类最多列 20 个文件名。）",
+		"\\echo 第 1 节：通过",
+		"\\echo 第 2 节：通过",
+		"\\echo 第 3 节：通过",
+		"\\echo 第 4 节：通过",
+		"\\echo 第 5 节：通过",
+		"\\echo 第 6 节：通过",
 		"SELECT '核对完成' AS 结果;",
 	} {
 		if !strings.Contains(verify, want) {
 			t.Errorf("核对脚本里应当有 %q", want)
 		}
+	}
+	// 每一节结束处打印一行「第 N 节：通过」（架构会话第 59 条）：六行各一处；带「结果」一栏的查询只剩最后的「核对完成」。
+	for n := 1; n <= 6; n++ {
+		if c := strings.Count(verify, fmt.Sprintf("\\echo 第 %d 节：通过\n", n)); c != 1 {
+			t.Errorf("核对脚本里「第 %d 节：通过」应当恰好打印一处，现在是 %d 处", n, c)
+		}
+	}
+	if strings.Count(verify, " AS 结果;") != 1 {
+		t.Error("核对脚本里带「结果」一栏的查询应当只剩最后的「核对完成」")
 	}
 	// 「核对完成」只在第 6 节以后打印；核对脚本不写表。
 	if strings.Index(verify, "第 6 节没有运行：") > strings.Index(verify, "SELECT '核对完成'") {
@@ -410,6 +434,13 @@ func TestPythonReloadScriptsRoundTrip(t *testing.T) {
 	if strings.Contains(got, "ERROR") {
 		t.Errorf("装载的输出里不该有出错的信息：\n%s", got)
 	}
+	// 装载脚本自己不回显语句的执行回执（架构会话第 59 条）：输出里没有 CREATE TABLE、INSERT 0 …、COPY、BEGIN、COMMIT 这些回执，
+	// 只有「这一次的结果」。
+	for _, tag := range []string{"CREATE TABLE", "INSERT 0 ", "COPY ", "BEGIN", "COMMIT", "UPDATE "} {
+		if strings.Contains(got, tag) {
+			t.Errorf("装载的输出里不该有语句的执行回执 %q；输出是：\n%s", tag, got)
+		}
+	}
 	loaded := state()
 	one := func(q string) {
 		t.Helper()
@@ -488,7 +519,8 @@ func TestPythonReloadScriptsRoundTrip(t *testing.T) {
 	for _, want := range []string{
 		"python_wheels：装载以前的行数（-v expect_wheels）|6", "python_wheels：这次插入的行（台账）|2", "python_wheels：现在的行数|8",
 		"python_wheels：这次更新的行（台账）|4", "python_packages：这次插入的行（台账）|3", "python_packages：现在的行数|7",
-		"第 2 节：台账里的行都在，值没有变",
+		// 每一节没有发现不对时打印一行「第 N 节：通过」，六节都有，最后一行是「核对完成」（架构会话第 59 条）。
+		"第 1 节：通过", "第 2 节：通过", "第 3 节：通过", "第 4 节：通过", "第 5 节：通过", "第 6 节：通过",
 		"3.12|5|4", "3.13|2|2", "3.14|2|2", "3.15|2|2", "11|10",
 		"python_wheels：这次更新的行里 uploaded_at 与 size 都改了|1", "python_wheels：这次更新的行里只改了 uploaded_at|1",
 		"python_wheels：这次更新的行里只改了 size|1", "python_wheels：这次更新的行里只改了 sha256|1",
@@ -496,7 +528,7 @@ func TestPythonReloadScriptsRoundTrip(t *testing.T) {
 		"数据里的文件数|7", "数据里有、表里没有的文件|0", "大小与表里不同的文件（数据里的大小是 0 的不比）|0",
 		"sha256 与表里不同的文件（数据里没有 sha256 的不比）|0", "python_tag、abi_tag、platform_tag 或 arch 与表里不同的文件|0",
 		"表里有、数据里没有的文件（这次的数据没有给的行，装载不改它们）|1",
-		"第 6 节：逐行核对完成", "核对完成",
+		"核对完成",
 		"包的版本与表里不同的文件（装载不改它们，单列出来）|1",
 		// 包的版本不同的那一行按类别列出文件名。
 		"包的版本与表里不同的文件（装载不改它们，单列出来）|gsd-5.0.1-cp311-abi3-ohos_aarch64.whl",
@@ -552,8 +584,8 @@ func TestPythonReloadScriptsRoundTrip(t *testing.T) {
 	// 没有 gzip 的机器上：前 5 节照常，第 6 节明确报出「第 6 节没有运行」，脚本以出错结束，没有「核对完成」。
 	got, err = runPsqlNoGzip(t, ledger, verifyScript, verifyArgs...)
 	if err == nil || !strings.Contains(got, "第 6 节没有运行：这台机器上没有 gzip，解不开 python-wheels.tsv.gz。核对没有完成。") ||
-		!strings.Contains(got, "第 2 节：台账里的行都在，值没有变") || strings.Contains(got, "核对完成") {
-		t.Errorf("没有 gzip 时核对应当报出「第 6 节没有运行」并以出错结束；出错：%v；输出：\n%s", err, got)
+		!strings.Contains(got, "第 5 节：通过") || strings.Contains(got, "第 6 节：通过") || strings.Contains(got, "核对完成") {
+		t.Errorf("没有 gzip 时核对应当报出「第 6 节没有运行」并以出错结束（前 5 节有「通过」，第 6 节没有）；出错：%v；输出：\n%s", err, got)
 	}
 
 	// 撤回脚本参数不对时不做任何事。
@@ -591,6 +623,13 @@ func TestPythonReloadScriptsRoundTrip(t *testing.T) {
 	if got, err := runPsql(t, ledger, loadScript, replace(full, "expect_wheels=8")...); err == nil ||
 		!strings.Contains(got, "台账目录里已经有一次装载记下的行") {
 		t.Errorf("同一个台账目录里再装载应当被挡住：%v\n%s", err, got)
+	}
+	// 加 -q 运行装载脚本时输出不变（脚本自己已经不回显执行回执；架构会话第 59 条）。同一个被挡住的装载运行两次来比。
+	args8 := replace(full, "expect_wheels=8")
+	plain, errPlain := runPsql(t, ledger, loadScript, args8...)
+	withQ, errQ := runPsql(t, ledger, loadScript, append([]string{"-q"}, args8...)...)
+	if errPlain == nil || errQ == nil || plain != withQ {
+		t.Errorf("装载脚本加 -q 运行时输出应当与不加相同：\n不加：\n%s\n加 -q：\n%s", plain, withQ)
 	}
 	same("第二次装载被挡住以后", loaded)
 	// 撤回：两张表回到装载以前的样子（按内容比较）。

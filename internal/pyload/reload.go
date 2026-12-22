@@ -12,6 +12,8 @@ import (
 // 这个文件是再次装载（python-reload）用的装载脚本、核对脚本与撤回脚本（架构会话 2026-12-23 的第 54 条、第 56 条、第 57 条）。
 // 用在平台的表里已经有数据的时候：只插入平台里没有的行，并在同一次操作里把已有的 wheel 文件行的 uploaded_at、size 与 sha256
 // 改成这次数据里的值；撤回时删掉这次插入的行，并把更新过的行改回台账里记的值。三个脚本都要带 -v expect_db=<库名>。
+// 装载脚本自己不回显语句的执行回执（输出只有检查运行参数时的信息、出错信息与结果表）；核对脚本每一节没有发现不对时打印一行
+// 「第 N 节：通过」（架构会话 2026-12-23 的第 59 条）。
 
 // dbCheckBlock 是三个脚本开头共有的一段：连到的库不是 -v expect_db 给的库时不做任何事，并报出实际连到的库名。
 // 变量 ld_db_ok 由前面的 SELECT … \gset 取得。
@@ -105,6 +107,8 @@ SELECT (:'ld_wheel_rows'::bigint = :'expect_wheels'::bigint) AS ld_exp_match
 }
 
 // reloadLoadSQL 生成再次装载用的装载脚本。uploaded 与 wheels 一一对应（与 loadSQL 相同）。
+// 脚本自己关掉命令回执的回显（开头的 \set QUIET on）：数据写在脚本里，逐批插入临时表的回执（INSERT 0 100）有几百行，
+// 结果表在最后；关掉以后只打印检查运行参数时的信息、出错信息与结果表。运行时加不加 -q 输出都一样（架构会话第 59 条）。
 func reloadLoadSQL(generatedAt string, pkgs []platform.Row, cols []string, wheels []platform.WheelRow, uploaded []any) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "-- 装载脚本（再次装载）：把 Python 两张表装进平台的数据库，表里已经有数据时用。由 ohpcd-artifacts python-reload 生成（%s）。\n", generatedAt)
@@ -122,12 +126,15 @@ func reloadLoadSQL(generatedAt string, pkgs []platform.Row, cols []string, wheel
 --      size 改成这次的数据里文件的大小，sha256 改成这次的数据里文件的 sha256。这次的数据里没有推送时间、大小没有取到（0）、
 --      或没有 sha256 的那一项不改，保留平台里原来的值。文件名相同、包的版本不同的行不改。
 --   3. 包版本不在 python_packages 里的 wheel 文件不写（装载以后它也不在），行数在结果里。
---   4. 把实际插入的行记进当前目录里的两个台账文件，把更新过的行连同改以前的值记进 python_wheels.updated.csv
---      （撤回脚本 rollback.sql 只动台账里的行），并打印「这一次的结果」。
+--   4. 把实际插入的行与更新过的行（连同改以前的值）记进 -v ledger_dir 指定的台账目录里的三个台账文件
+--      （python_packages.inserted.csv、python_wheels.inserted.csv、python_wheels.updated.csv；撤回脚本 rollback.sql 只动台账里的行），
+--      并打印「这一次的结果」。
 -- 需要本机的 shell（读台账文件用）：Linux 上都有。
+-- 输出：脚本自己不回显每条语句的执行回执（数据写在脚本里，逐批插入临时表的回执有几百行），只打印检查运行参数时的信息、
+--      出错信息与最后的结果表。运行时不加 -q 也是这样；加了 -q 输出也不变。
 -- 这次的数据：python_packages %d 行，python_wheels %d 行。
 `, len(pkgs), len(wheels))
-	b.WriteString("\\set ON_ERROR_STOP on\nSET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\nSET lock_timeout = '30s';\n")
+	b.WriteString("\\set ON_ERROR_STOP on\n\\set QUIET on\nSET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\nSET lock_timeout = '30s';\n")
 	b.WriteString(reloadParamsBlock(true))
 	fmt.Fprintf(&b, `
 BEGIN;
@@ -263,8 +270,9 @@ SELECT * FROM (
   UNION ALL SELECT 'python_wheels：装载以后的行', (SELECT count(*) FROM python_wheels)::text
 ) r;
 
--- 7. 记台账：把实际插入的行写进台账目录里的两个台账文件，把更新过的行连同改以前的值写进 python_wheels.updated.csv
---    （编号、文件名，改以前的与改成的 uploaded_at、size、sha256；提交以前写，写不成时整个事务撤回，什么都没有装进去）。
+-- 7. 记台账：把实际插入的行写进台账目录里的 python_packages.inserted.csv 与 python_wheels.inserted.csv，
+--    把更新过的行连同改以前的值写进 python_wheels.updated.csv（三个台账文件都在 -v ledger_dir 指定的目录里；
+--    编号、文件名，改以前的与改成的 uploaded_at、size、sha256；提交以前写，写不成时整个事务撤回，什么都没有装进去）。
 `)
 	b.WriteString("\\copy ld_pkg_ids TO '" + pkgLedger + "' CSV HEADER\n")
 	b.WriteString("\\copy ld_wheel_ids TO '" + wheelLedger + "' CSV HEADER\n")
@@ -279,6 +287,8 @@ const maxListedFiles = 20
 // reloadVerifySQL 生成再次装载用的核对脚本（只读）。六个节：行数、台账里的行都在、适配单元、参考数、uploaded_at、size 与 sha256、逐行核对。
 // 逐行核对有不相同的行时报错，并列出文件名（每一类最多 maxListedFiles 个）。台账读进这次连接自己的临时表（PostgreSQL 的只读事务里
 // 不能建表，所以临时表在事务以前建，脚本不改平台的表），核对的语句都在后面的一个只读事务里。
+// 每一节没有发现不对时用 \echo 打印一行「第 N 节：通过」（架构会话第 59 条）：第 1、2、6 节有不相同的地方时报错，没有这一行；
+// 第 3 节到第 5 节只报告数、不设出错条件，打印这一行表示这一节算完了。
 func reloadVerifySQL(generatedAt string, m *Manifest) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "-- 核对脚本（只读）：再次装载以后核对行数、台账里的行、适配单元数、uploaded_at、size 与 sha256，并逐行核对。由 ohpcd-artifacts python-reload 生成（%s）。\n", generatedAt)
@@ -298,6 +308,8 @@ func reloadVerifySQL(generatedAt string, m *Manifest) (string, error) {
 	b.WriteString(` 个）。三个标记装载时不更新，这里只比对、报告。
 --    需要本机的 gzip。没有 gzip 时前 5 节照常，这一节不运行，并明确报出「第 6 节没有运行」，脚本以出错结束：
 --    核对没有完成，不能算作通过。
+-- 每一节没有发现不对时打印一行「第 N 节：通过」。第 1、2、6 节有不相同的地方时报错，没有这一行；第 3 节到第 5 节只报告数、
+--    不设出错条件，打印「通过」表示这一节算完了（数在上面的表里，要与期望对照时看表）。没有 gzip 时第 6 节没有这一行。
 -- 平台的表一行不改：台账与数据读进这次连接自己的临时表，核对的语句在一个只读事务里。全部核对完时最后一行是「核对完成」。
 \set ON_ERROR_STOP on
 SET client_encoding = 'UTF8';
@@ -386,6 +398,7 @@ BEGIN
   END IF;
 END
 $verify$;
+\echo 第 1 节：通过
 
 -- 2. 台账里的行都在，值没有变
 DO $verify$
@@ -411,7 +424,7 @@ BEGIN
   END IF;
 END
 $verify$;
-SELECT '第 2 节：台账里的行都在，值没有变' AS 结果;
+\echo 第 2 节：通过
 
 `)
 	// 期望值：按运行时版本列出。
@@ -428,6 +441,7 @@ ORDER BY 1;
 
 %s
 SELECT count(*) AS 适配单元数, %d AS 期望 FROM covered;
+\echo 第 3 节：通过
 
 -- 4. 参考数：「验证通过」（状态清单里无需适配的包，去掉有本平台 wheel 的包；按包名数，不分大小写）与合计
 SELECT x.验证通过, x.验证通过 + y.已适配 AS 合计
@@ -438,6 +452,7 @@ FROM (SELECT count(DISTINCT lower(trim(ps.name))) AS 验证通过
                         WHERE lower(p.name) = lower(trim(ps.name)))) x
 CROSS JOIN (%s
             SELECT count(*) AS 已适配 FROM covered) y;
+\echo 第 4 节：通过
 
 -- 5. uploaded_at、size 与 sha256：这次插入的行里写装载时刻的行数（没有版本标签的推送时间的行）、大小未知的行数；
 --    这次更新的行里的几个数；全部行的合计。装载的时刻不早于这次数据的生成时间，所以按生成时间区分。
@@ -459,6 +474,7 @@ UNION ALL SELECT 'python_wheels：全部行里有大小的行数', (SELECT count
 UNION ALL SELECT 'python_wheels：全部行里大小的合计（字节）', (SELECT COALESCE(sum(size), 0)::text FROM python_wheels)
 UNION ALL SELECT 'python_wheels：全部行里 uploaded_at 最早的值', (SELECT min(uploaded_at)::text FROM python_wheels)
 UNION ALL SELECT 'python_wheels：全部行里 uploaded_at 最晚的值', (SELECT max(uploaded_at)::text FROM python_wheels);
+\echo 第 5 节：通过
 
 `, unitsCTE, strings.Join(expected, ", "), unitsCTE, m.Units, unitsCTE, generatedAt)
 	// 这一段里的 % 是 PL/pgSQL 报错信息里的占位符，所以不用 fmt。
@@ -534,7 +550,7 @@ BEGIN
   END IF;
 END
 $verify$;
-SELECT '第 6 节：逐行核对完成' AS 结果;
+\echo 第 6 节：通过
 \else
   \echo 第 6 节没有运行：这台机器上没有 gzip，解不开 python-wheels.tsv.gz。核对没有完成。
   DO $verify$ BEGIN RAISE EXCEPTION '第 6 节没有运行：这台机器上没有 gzip，解不开 python-wheels.tsv.gz。核对没有完成。'; END $verify$;
