@@ -22,9 +22,9 @@
 // （组件库 registry_versions.push_at，换成世界时；架构会话第 49 条、第 51 条）；没有推送时间的行取装载的时刻，
 // 行数记在清单的 python_wheels_without_push_time 里。
 //
-// python-reload（再次装载；架构会话第 54 条、第 56 条）用在平台的表里已经有数据的时候，生成同名的五个文件（reload.go）：
-// 只插入平台里没有的行，并在同一次操作里把已有的 wheel 文件行的 uploaded_at 与 size 改成这次数据里的值（这次的数据里是未知的值
-// 不改），改以前的值记进第三个台账文件 python_wheels.updated.csv；撤回时删掉这次插入的行，并把更新过的行改回台账里记的值。
+// python-reload（再次装载；架构会话第 54 条、第 56 条、第 57 条）用在平台的表里已经有数据的时候，生成同名的五个文件（reload.go）：
+// 只插入平台里没有的行，并在同一次操作里把已有的 wheel 文件行的 uploaded_at、size 与 sha256 改成这次数据里的值（这次的数据里
+// 是未知的值不改），改以前的值记进第三个台账文件 python_wheels.updated.csv；撤回时删掉这次插入的行，并把更新过的行改回台账里记的值。
 // 这三个脚本都要带 -v expect_db=<库名>：连到的库不是这个名字时不做任何事。装载脚本与核对脚本还要带 -v expect_wheels=<装载以前
 // python_wheels 的行数>，与表里的行数不相等时不装。python-load 与它生成的五个文件不变。
 package pyload
@@ -60,7 +60,7 @@ const (
 	// 两个台账文件：装载时记下插入的行（编号、包名、版本；编号、文件名），写在运行 psql 时的当前目录里。
 	pkgLedger   = "python_packages.inserted.csv"
 	wheelLedger = "python_wheels.inserted.csv"
-	// 再次装载（python-reload）多一个台账文件：记下更新过的 wheel 文件行（编号、文件名、改以前的 uploaded_at 与 size、改成的值）。
+	// 再次装载（python-reload）多一个台账文件：记下更新过的 wheel 文件行（编号、文件名、改以前的 uploaded_at、size 与 sha256、改成的值）。
 	updLedger = "python_wheels.updated.csv"
 
 	// rowsPerInsert 是装载脚本里一条 INSERT 语句带的行数。

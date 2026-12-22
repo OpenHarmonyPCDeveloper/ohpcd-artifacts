@@ -2,14 +2,15 @@ package pyload
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/platform"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/wheel"
 )
 
-// 这个文件是再次装载（python-reload）用的装载脚本、核对脚本与撤回脚本（架构会话 2026-12-23 的第 54 条、第 56 条）。
-// 用在平台的表里已经有数据的时候：只插入平台里没有的行，并在同一次操作里把已有的 wheel 文件行的 uploaded_at 与 size
+// 这个文件是再次装载（python-reload）用的装载脚本、核对脚本与撤回脚本（架构会话 2026-12-23 的第 54 条、第 56 条、第 57 条）。
+// 用在平台的表里已经有数据的时候：只插入平台里没有的行，并在同一次操作里把已有的 wheel 文件行的 uploaded_at、size 与 sha256
 // 改成这次数据里的值；撤回时删掉这次插入的行，并把更新过的行改回台账里记的值。三个脚本都要带 -v expect_db=<库名>。
 
 // dbCheckBlock 是三个脚本开头共有的一段：连到的库不是 -v expect_db 给的库时不做任何事，并报出实际连到的库名。
@@ -118,8 +119,8 @@ func reloadLoadSQL(generatedAt string, pkgs []platform.Row, cols []string, wheel
 -- 做什么（一个事务，任何一步出错就整体撤回，平台的表不变）：
 --   1. python_packages 按包名与版本、python_wheels 按文件名：平台里没有的行插入，已有的行不删。
 --   2. 平台里已有的 wheel 文件行里，文件名与这次的数据相同、包的版本也相同的行：uploaded_at 改成这次的数据里版本标签的推送时间，
---      size 改成这次的数据里文件的大小。这次的数据里没有推送时间（或是 0，表示大小没有取到）的那一项不改，保留平台里原来的值。
---      文件名相同、包的版本不同的行不改。
+--      size 改成这次的数据里文件的大小，sha256 改成这次的数据里文件的 sha256。这次的数据里没有推送时间、大小没有取到（0）、
+--      或没有 sha256 的那一项不改，保留平台里原来的值。文件名相同、包的版本不同的行不改。
 --   3. 包版本不在 python_packages 里的 wheel 文件不写（装载以后它也不在），行数在结果里。
 --   4. 把实际插入的行记进当前目录里的两个台账文件，把更新过的行连同改以前的值记进 python_wheels.updated.csv
 --      （撤回脚本 rollback.sql 只动台账里的行），并打印「这一次的结果」。
@@ -137,7 +138,8 @@ CREATE TEMP TABLE ld_seen_pkg (id bigint, name text, version text) ON COMMIT DRO
 \copy ld_seen_pkg FROM PROGRAM '%s' CSV HEADER
 CREATE TEMP TABLE ld_seen_wheel (id bigint, filename text) ON COMMIT DROP;
 \copy ld_seen_wheel FROM PROGRAM '%s' CSV HEADER
-CREATE TEMP TABLE ld_seen_upd (id bigint, filename text, old_uploaded_at text, old_size text, new_uploaded_at text, new_size text) ON COMMIT DROP;
+CREATE TEMP TABLE ld_seen_upd (id bigint, filename text, old_uploaded_at text, old_size text, new_uploaded_at text, new_size text,
+                               old_sha256 text, new_sha256 text) ON COMMIT DROP;
 \copy ld_seen_upd FROM PROGRAM '%s' CSV HEADER
 DO $guard$
 BEGIN
@@ -155,7 +157,7 @@ DROP TABLE ld_seen_upd;
 CREATE TEMP TABLE ld_before ON COMMIT DROP AS
 SELECT (SELECT count(*) FROM python_packages)::bigint AS pkgs, (SELECT count(*) FROM python_wheels)::bigint AS wheels;
 `, ledgerCommand(pkgLedger, "id,name,version"), ledgerCommand(wheelLedger, "id,filename"),
-		ledgerCommand(updLedger, "id,filename,old_uploaded_at,old_size,new_uploaded_at,new_size"))
+		ledgerCommand(updLedger, "id,filename,old_uploaded_at,old_size,new_uploaded_at,new_size,old_sha256,new_sha256"))
 	b.WriteString(pkgTempDDL)
 	if err := packageDataSQL(&b, pkgs, cols); err != nil {
 		return "", err
@@ -186,13 +188,15 @@ SELECT id, filename FROM ins;
 	// 这一段里的 % 是注释里的字，不用 fmt。
 	b.WriteString(`
 -- 3. 平台里已有的行里，文件名与这次的数据相同、包的版本也相同的行（这次没有插入的）。
---    new_uploaded_at、new_size 是按规则改成的值：这次的数据里是未知的值时就是平台里原来的值。
+--    new_uploaded_at、new_size、new_sha256 是按规则改成的值：这次的数据里是未知的值时就是平台里原来的值。
 CREATE TEMP TABLE ld_match ON COMMIT DROP AS
-SELECT w.id, w.filename, w.uploaded_at AS old_uploaded_at, w.size AS old_size,
+SELECT w.id, w.filename, w.uploaded_at AS old_uploaded_at, w.size AS old_size, w.sha256 AS old_sha256,
        COALESCE(d.uploaded_at, w.uploaded_at) AS new_uploaded_at,
        CASE WHEN d.size > 0 THEN d.size ELSE w.size END AS new_size,
+       CASE WHEN d.sha256 <> '' THEN d.sha256 ELSE w.sha256 END AS new_sha256,
        (d.uploaded_at IS NOT NULL) AS data_has_time,
-       (d.size > 0) AS data_has_size
+       (d.size > 0) AS data_has_size,
+       (d.sha256 <> '') AS data_has_sha
 FROM python_wheels w
 JOIN python_packages p ON p.id = w.package_id
 JOIN ld_wheels d ON d.filename = w.filename AND d.name = p.name AND d.version = p.version
@@ -207,14 +211,14 @@ JOIN ld_wheels d ON d.filename = w.filename
 WHERE (p.name IS DISTINCT FROM d.name OR p.version IS DISTINCT FROM d.version)
   AND NOT EXISTS (SELECT 1 FROM ld_wheel_ids i WHERE i.id = w.id);
 
--- 5. 第 3 步的行里，uploaded_at 与 size 至少一项与改成的值不同的行：改，并把改以前的值记下来。
+-- 5. 第 3 步的行里，uploaded_at、size、sha256 至少一项与改成的值不同的行：改，并把改以前的值记下来。
 CREATE TEMP TABLE ld_upd ON COMMIT DROP AS
-SELECT id, filename, old_uploaded_at, old_size, new_uploaded_at, new_size
+SELECT id, filename, old_uploaded_at, old_size, new_uploaded_at, new_size, old_sha256, new_sha256
 FROM ld_match
-WHERE old_uploaded_at IS DISTINCT FROM new_uploaded_at OR old_size <> new_size;
+WHERE old_uploaded_at IS DISTINCT FROM new_uploaded_at OR old_size <> new_size OR old_sha256 <> new_sha256;
 
 UPDATE python_wheels w
-SET uploaded_at = u.new_uploaded_at, size = u.new_size::integer
+SET uploaded_at = u.new_uploaded_at, size = u.new_size::integer, sha256 = u.new_sha256
 FROM ld_upd u
 WHERE w.id = u.id;
 
@@ -242,6 +246,11 @@ SELECT * FROM (
                    (SELECT count(*) FROM ld_upd WHERE old_uploaded_at <> new_uploaded_at AND old_size = new_size)::text
   UNION ALL SELECT 'python_wheels：已有的行里只改了 size',
                    (SELECT count(*) FROM ld_upd WHERE old_uploaded_at = new_uploaded_at AND old_size <> new_size)::text
+  UNION ALL SELECT 'python_wheels：已有的行里只改了 sha256',
+                   (SELECT count(*) FROM ld_upd WHERE old_uploaded_at = new_uploaded_at AND old_size = new_size)::text
+  UNION ALL SELECT 'python_wheels：已有的行里 sha256 改了', (SELECT count(*) FROM ld_upd WHERE old_sha256 <> new_sha256)::text
+  UNION ALL SELECT 'python_wheels：已有的行里这次的数据没有 sha256、sha256 没有改',
+                   (SELECT count(*) FROM ld_match WHERE NOT data_has_sha)::text
   UNION ALL SELECT 'python_wheels：已有的行里没有改（这次的数据里是未知的值，或者与平台里的相同）',
                    ((SELECT count(*) FROM ld_match) - (SELECT count(*) FROM ld_upd))::text
   UNION ALL SELECT 'python_wheels：已有的行里这次的数据没有版本标签的推送时间、uploaded_at 没有改',
@@ -255,7 +264,7 @@ SELECT * FROM (
 ) r;
 
 -- 7. 记台账：把实际插入的行写进台账目录里的两个台账文件，把更新过的行连同改以前的值写进 python_wheels.updated.csv
---    （提交以前写；写不成时整个事务撤回，什么都没有装进去）。
+--    （编号、文件名，改以前的与改成的 uploaded_at、size、sha256；提交以前写，写不成时整个事务撤回，什么都没有装进去）。
 `)
 	b.WriteString("\\copy ld_pkg_ids TO '" + pkgLedger + "' CSV HEADER\n")
 	b.WriteString("\\copy ld_wheel_ids TO '" + wheelLedger + "' CSV HEADER\n")
@@ -264,12 +273,15 @@ SELECT * FROM (
 	return b.String(), nil
 }
 
-// reloadVerifySQL 生成再次装载用的核对脚本（只读）。六个节：行数、台账里的行都在、适配单元、参考数、uploaded_at 与 size、逐行核对。
-// 台账读进这次连接自己的临时表（PostgreSQL 的只读事务里不能建表，所以临时表在事务以前建；脚本不改平台的表），
-// 核对的语句都在后面的一个只读事务里。
+// maxListedFiles 是核对脚本第 6 节里每一类不相同的行最多列出的文件名个数（架构会话第 57 条）。
+const maxListedFiles = 20
+
+// reloadVerifySQL 生成再次装载用的核对脚本（只读）。六个节：行数、台账里的行都在、适配单元、参考数、uploaded_at、size 与 sha256、逐行核对。
+// 逐行核对有不相同的行时报错，并列出文件名（每一类最多 maxListedFiles 个）。台账读进这次连接自己的临时表（PostgreSQL 的只读事务里
+// 不能建表，所以临时表在事务以前建，脚本不改平台的表），核对的语句都在后面的一个只读事务里。
 func reloadVerifySQL(generatedAt string, m *Manifest) (string, error) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "-- 核对脚本（只读）：再次装载以后核对行数、台账里的行、适配单元数、uploaded_at 与 size，并逐行核对。由 ohpcd-artifacts python-reload 生成（%s）。\n", generatedAt)
+	fmt.Fprintf(&b, "-- 核对脚本（只读）：再次装载以后核对行数、台账里的行、适配单元数、uploaded_at、size 与 sha256，并逐行核对。由 ohpcd-artifacts python-reload 生成（%s）。\n", generatedAt)
 	b.WriteString(`-- 用法（四个参数都要带；有一个不带或不对时不做任何事）：
 --     psql -X -v ON_ERROR_STOP=1 -d <平台的库> -v expect_db=<库名> -v expect_wheels=<装载以前 python_wheels 的行数> -v ledger_dir=<装载时的台账目录> -v data_dir=<这个脚本所在的目录> -f verify.sql
 --   连接参数由执行的一方给出。expect_db 与装载时相同：连到的库不是它时不做任何事，并报出实际连到的库名。
@@ -278,9 +290,12 @@ func reloadVerifySQL(generatedAt string, m *Manifest) (string, error) {
 -- 第 3 节 适配单元数：按设计稿第 8.2 节的七条规则从 python_wheels 算出来的数，与这次的数据算出来的「期望」并列。
 --    平台的 python_wheels 里有这次的数据没有给的行时，「适配单元数」可以比「期望」多，多出来的是那些行算出来的数。
 -- 第 4 节 参考数：「验证通过」与「合计」（与网站相同的算法，架构会话第 43 条；网站的实现以平台门户会话的为准）。
--- 第 5 节 uploaded_at 与 size 的几个数。
+-- 第 5 节 uploaded_at、size 与 sha256 的几个数。
 -- 第 6 节 逐行核对：用同目录里的 python-wheels.tsv.gz 比对表里的每一行（包的版本、大小、uploaded_at、sha256、三个标记）。
 --    文件名相同、包的版本不同的行和表里有而数据里没有的行只列出数目（装载不改它们），不算不相同的行。
+--    有不相同的行时报错，并按类别列出文件名（每一类最多 `)
+	b.WriteString(strconv.Itoa(maxListedFiles))
+	b.WriteString(` 个）。三个标记装载时不更新，这里只比对、报告。
 --    需要本机的 gzip。没有 gzip 时前 5 节照常，这一节不运行，并明确报出「第 6 节没有运行」，脚本以出错结束：
 --    核对没有完成，不能算作通过。
 -- 平台的表一行不改：台账与数据读进这次连接自己的临时表，核对的语句在一个只读事务里。全部核对完时最后一行是「核对完成」。
@@ -329,7 +344,8 @@ CREATE TEMP TABLE v_wheel (id bigint PRIMARY KEY, filename text NOT NULL);
 	b.WriteString(wheelLedger)
 	b.WriteString(`' CSV HEADER
 CREATE TEMP TABLE v_upd (id bigint PRIMARY KEY, filename text NOT NULL, old_uploaded_at timestamptz NOT NULL,
-                         old_size integer NOT NULL, new_uploaded_at timestamptz NOT NULL, new_size integer NOT NULL);
+                         old_size integer NOT NULL, new_uploaded_at timestamptz NOT NULL, new_size integer NOT NULL,
+                         old_sha256 text NOT NULL, new_sha256 text NOT NULL);
 \copy v_upd FROM '`)
 	b.WriteString(updLedger)
 	b.WriteString(`' CSV HEADER
@@ -341,6 +357,7 @@ SELECT (state = 'ok') AS ld_gzip_ok FROM v_gzip
 \gset
 CREATE TEMP TABLE v_data (name text, version text, python_tag text, abi_tag text, platform_tag text, arch text,
                           filename text, uploaded_at text, size bigint, sha256 text);
+CREATE TEMP TABLE v_diff (kind text NOT NULL, filename text NOT NULL);
 CREATE TEMP TABLE v_bad (data_rows bigint, missing bigint, other_version bigint, size_diff bigint,
                          time_diff bigint, sha_diff bigint, tag_diff bigint, extra bigint);
 
@@ -387,9 +404,10 @@ BEGIN
   END IF;
   SELECT count(*) INTO bad FROM v_upd r LEFT JOIN python_wheels w ON w.id = r.id
     WHERE w.id IS NULL OR w.filename <> r.filename
-       OR w.uploaded_at IS DISTINCT FROM r.new_uploaded_at OR w.size IS DISTINCT FROM r.new_size;
+       OR w.uploaded_at IS DISTINCT FROM r.new_uploaded_at OR w.size IS DISTINCT FROM r.new_size
+       OR w.sha256 <> r.new_sha256;
   IF bad > 0 THEN
-    RAISE EXCEPTION '第 2 节：这次更新的 python_wheels 的行里有 % 行已经不在了，或者文件名、uploaded_at、size 与这次装载写进去的不同', bad;
+    RAISE EXCEPTION '第 2 节：这次更新的 python_wheels 的行里有 % 行已经不在了，或者文件名、uploaded_at、size、sha256 与这次装载写进去的不同', bad;
   END IF;
 END
 $verify$;
@@ -421,7 +439,7 @@ FROM (SELECT count(DISTINCT lower(trim(ps.name))) AS 验证通过
 CROSS JOIN (%s
             SELECT count(*) AS 已适配 FROM covered) y;
 
--- 5. uploaded_at 与 size：这次插入的行里写装载时刻的行数（没有版本标签的推送时间的行）、大小未知的行数；
+-- 5. uploaded_at、size 与 sha256：这次插入的行里写装载时刻的行数（没有版本标签的推送时间的行）、大小未知的行数；
 --    这次更新的行里的几个数；全部行的合计。装载的时刻不早于这次数据的生成时间，所以按生成时间区分。
 SELECT 'python_wheels：这次插入的行里没有版本标签的推送时间、uploaded_at 是装载的时刻' AS 项目,
        (SELECT count(*) FROM v_wheel i JOIN python_wheels w ON w.id = i.id WHERE w.uploaded_at >= '%s'::timestamptz)::text AS 值
@@ -433,6 +451,9 @@ UNION ALL SELECT 'python_wheels：这次更新的行里只改了 uploaded_at',
        (SELECT count(*) FROM v_upd WHERE old_uploaded_at <> new_uploaded_at AND old_size = new_size)::text
 UNION ALL SELECT 'python_wheels：这次更新的行里只改了 size',
        (SELECT count(*) FROM v_upd WHERE old_uploaded_at = new_uploaded_at AND old_size <> new_size)::text
+UNION ALL SELECT 'python_wheels：这次更新的行里只改了 sha256',
+       (SELECT count(*) FROM v_upd WHERE old_uploaded_at = new_uploaded_at AND old_size = new_size)::text
+UNION ALL SELECT 'python_wheels：这次更新的行里 sha256 改了', (SELECT count(*) FROM v_upd WHERE old_sha256 <> new_sha256)::text
 UNION ALL SELECT 'python_wheels：全部行里大小未知的行数（size 是 0）', (SELECT count(*) FROM python_wheels WHERE size = 0)::text
 UNION ALL SELECT 'python_wheels：全部行里有大小的行数', (SELECT count(*) FROM python_wheels WHERE size <> 0)::text
 UNION ALL SELECT 'python_wheels：全部行里大小的合计（字节）', (SELECT COALESCE(sum(size), 0)::text FROM python_wheels)
@@ -446,7 +467,7 @@ UNION ALL SELECT 'python_wheels：全部行里 uploaded_at 最晚的值', (SELEC
 \if :ld_gzip_ok
 \cd :data_dir
 \copy v_data FROM PROGRAM 'gzip -dc python-wheels.tsv.gz' CSV DELIMITER E'\t' HEADER
-INSERT INTO v_bad
+-- 与表里的行不相同（或单列出来）的文件先记进 v_diff（类别、文件名），再从它数出各类的行数。
 WITH same AS (
   -- 文件名相同、包的版本也相同的行：大小、uploaded_at、sha256、三个标记只比这些行。
   SELECT d.filename, d.size, d.uploaded_at, d.sha256, d.python_tag, d.abi_tag, d.platform_tag, d.arch,
@@ -456,26 +477,52 @@ WITH same AS (
   JOIN python_wheels w ON w.filename = d.filename
   JOIN python_packages p ON p.id = w.package_id
   WHERE p.name = d.name AND p.version = d.version)
-SELECT
-  (SELECT count(*) FROM v_data),
-  (SELECT count(*) FROM v_data d WHERE NOT EXISTS (SELECT 1 FROM python_wheels w WHERE w.filename = d.filename)),
-  (SELECT count(*) FROM v_data d JOIN python_wheels w ON w.filename = d.filename JOIN python_packages p ON p.id = w.package_id
-    WHERE p.name IS DISTINCT FROM d.name OR p.version IS DISTINCT FROM d.version),
-  (SELECT count(*) FROM same WHERE size > 0 AND size <> table_size),
-  (SELECT count(*) FROM same WHERE table_uploaded_at <> NULLIF(uploaded_at, '')::timestamptz),
-  (SELECT count(*) FROM same WHERE table_sha256 <> sha256),
-  (SELECT count(*) FROM same WHERE table_python_tag <> python_tag OR table_abi_tag <> abi_tag
-                              OR table_platform_tag <> platform_tag OR table_arch <> arch),
-  (SELECT count(*) FROM python_wheels w WHERE NOT EXISTS (SELECT 1 FROM v_data d WHERE d.filename = w.filename));
+INSERT INTO v_diff
+SELECT 'missing', d.filename FROM v_data d WHERE NOT EXISTS (SELECT 1 FROM python_wheels w WHERE w.filename = d.filename)
+UNION ALL SELECT 'other_version', d.filename FROM v_data d JOIN python_wheels w ON w.filename = d.filename JOIN python_packages p ON p.id = w.package_id
+  WHERE p.name IS DISTINCT FROM d.name OR p.version IS DISTINCT FROM d.version
+UNION ALL SELECT 'size', filename FROM same WHERE size > 0 AND size <> table_size
+UNION ALL SELECT 'time', filename FROM same WHERE table_uploaded_at <> NULLIF(uploaded_at, '')::timestamptz
+UNION ALL SELECT 'sha', filename FROM same WHERE sha256 <> '' AND table_sha256 <> sha256
+UNION ALL SELECT 'tag', filename FROM same WHERE table_python_tag <> python_tag OR table_abi_tag <> abi_tag
+                            OR table_platform_tag <> platform_tag OR table_arch <> arch;
+INSERT INTO v_bad
+SELECT (SELECT count(*) FROM v_data),
+       (SELECT count(*) FROM v_diff WHERE kind = 'missing'),
+       (SELECT count(*) FROM v_diff WHERE kind = 'other_version'),
+       (SELECT count(*) FROM v_diff WHERE kind = 'size'),
+       (SELECT count(*) FROM v_diff WHERE kind = 'time'),
+       (SELECT count(*) FROM v_diff WHERE kind = 'sha'),
+       (SELECT count(*) FROM v_diff WHERE kind = 'tag'),
+       (SELECT count(*) FROM python_wheels w WHERE NOT EXISTS (SELECT 1 FROM v_data d WHERE d.filename = w.filename));
 SELECT '数据里的文件数' AS 项目, data_rows::text AS 值 FROM v_bad
 UNION ALL SELECT '数据里有、表里没有的文件', missing::text FROM v_bad
 UNION ALL SELECT '包的版本与表里不同的文件（装载不改它们，单列出来）', other_version::text FROM v_bad
 UNION ALL SELECT '大小与表里不同的文件（数据里的大小是 0 的不比）', size_diff::text FROM v_bad
 UNION ALL SELECT 'uploaded_at 与表里不同的文件（数据里没有推送时间的不比）', time_diff::text FROM v_bad
-UNION ALL SELECT 'sha256 与表里不同的文件', sha_diff::text FROM v_bad
+UNION ALL SELECT 'sha256 与表里不同的文件（数据里没有 sha256 的不比）', sha_diff::text FROM v_bad
 UNION ALL SELECT 'python_tag、abi_tag、platform_tag 或 arch 与表里不同的文件', tag_diff::text FROM v_bad
 UNION ALL SELECT '表里有、数据里没有的文件（这次的数据没有给的行，装载不改它们）', extra::text FROM v_bad;
-DO $verify$
+`)
+	fmt.Fprintf(&b, `-- 有不相同的行（或单列出来的行）时按类别列出文件名，每一类最多 %d 个。
+SELECT (SELECT count(*) FROM v_diff) > 0 AS ld_has_diff
+\gset
+\if :ld_has_diff
+SELECT l.label AS 类别, d.filename AS 文件名
+FROM (SELECT kind, filename, row_number() OVER (PARTITION BY kind ORDER BY filename) AS rn FROM v_diff) d
+JOIN (VALUES (1, 'missing', '数据里有、表里没有的文件'),
+             (2, 'other_version', '包的版本与表里不同的文件（装载不改它们，单列出来）'),
+             (3, 'size', '大小与表里不同的文件（数据里的大小是 0 的不比）'),
+             (4, 'time', 'uploaded_at 与表里不同的文件（数据里没有推送时间的不比）'),
+             (5, 'sha', 'sha256 与表里不同的文件（数据里没有 sha256 的不比）'),
+             (6, 'tag', 'python_tag、abi_tag、platform_tag 或 arch 与表里不同的文件')) AS l(ord, kind, label) ON l.kind = d.kind
+WHERE d.rn <= %d
+ORDER BY l.ord, d.filename;
+\echo （每一类最多列 %d 个文件名。）
+\endif
+`, maxListedFiles, maxListedFiles, maxListedFiles)
+	// 这一段里的 % 是 PL/pgSQL 报错信息里的占位符，所以不用 fmt。
+	b.WriteString(`DO $verify$
 DECLARE
   r record;
 BEGIN
@@ -506,7 +553,7 @@ func reloadRollbackSQL(generatedAt string) (string, error) {
 --     psql -X -v ON_ERROR_STOP=1 -d <平台的库> -v target=production -v ledger_dir=<装载时的台账目录> -v expect_db=<库名> -f <这个脚本所在的目录>/rollback.sql
 --   target=production 是生产的库，target=rehearsal 是演练用的库。expect_db 与装载时相同：连到的库不是它时不做任何事，并报出实际连到的库名。
 --   只动台账里的行：先删这次插入的 python_wheels 行，再删这次插入的 python_packages 行，最后把这次更新的 python_wheels 行的
---   uploaded_at 与 size 改回台账里记的改以前的值。
+--   uploaded_at、size 与 sha256 改回台账里记的改以前的值。
 --   先核对：台账里的行都还在、包名版本或文件名没有变；没有别的 python_wheels 行指向这次装入的包版本；
 --   更新过的行现在的值还是这次装载写进去的值。有一处不对就不撤回（事务整体撤回，报出原因），只读核对以后再决定。
 --   台账目录里没有台账文件（这里没有装过载）时不撤回。
@@ -522,7 +569,8 @@ CREATE TEMP TABLE rb_pkg (id bigint PRIMARY KEY, name text NOT NULL, version tex
 CREATE TEMP TABLE rb_wheel (id bigint PRIMARY KEY, filename text NOT NULL) ON COMMIT DROP;
 \copy rb_wheel FROM '@wheel@' CSV HEADER
 CREATE TEMP TABLE rb_upd (id bigint PRIMARY KEY, filename text NOT NULL, old_uploaded_at timestamptz NOT NULL,
-                          old_size integer NOT NULL, new_uploaded_at timestamptz NOT NULL, new_size integer NOT NULL) ON COMMIT DROP;
+                          old_size integer NOT NULL, new_uploaded_at timestamptz NOT NULL, new_size integer NOT NULL,
+                          old_sha256 text NOT NULL, new_sha256 text NOT NULL) ON COMMIT DROP;
 \copy rb_upd FROM '@upd@' CSV HEADER
 DO $rollback$
 DECLARE
@@ -561,15 +609,15 @@ BEGIN
     RAISE EXCEPTION '台账里记的更新过的 python_wheels 的行里有 % 行的文件名已经变了，不撤回', changed;
   END IF;
   SELECT count(*) INTO changed FROM rb_upd r JOIN python_wheels w ON w.id = r.id
-    WHERE w.uploaded_at <> r.new_uploaded_at OR w.size <> r.new_size;
+    WHERE w.uploaded_at <> r.new_uploaded_at OR w.size <> r.new_size OR w.sha256 <> r.new_sha256;
   IF changed > 0 THEN
-    RAISE EXCEPTION '台账里记的更新过的 python_wheels 的行里有 % 行的 uploaded_at 或 size 在装载以后又变了（别的程序写入的），不撤回', changed;
+    RAISE EXCEPTION '台账里记的更新过的 python_wheels 的行里有 % 行的 uploaded_at、size 或 sha256 在装载以后又变了（别的程序写入的），不撤回', changed;
   END IF;
 END
 $rollback$;
 DELETE FROM python_wheels WHERE id IN (SELECT id FROM rb_wheel);
 DELETE FROM python_packages WHERE id IN (SELECT id FROM rb_pkg);
-UPDATE python_wheels w SET uploaded_at = r.old_uploaded_at, size = r.old_size FROM rb_upd r WHERE w.id = r.id;
+UPDATE python_wheels w SET uploaded_at = r.old_uploaded_at, size = r.old_size, sha256 = r.old_sha256 FROM rb_upd r WHERE w.id = r.id;
 SELECT 'python_wheels：删除' AS 项目, (SELECT count(*) FROM rb_wheel)::text AS 行数
 UNION ALL SELECT 'python_packages：删除', (SELECT count(*) FROM rb_pkg)::text
 UNION ALL SELECT 'python_wheels：改回台账里记的值', (SELECT count(*) FROM rb_upd)::text;
