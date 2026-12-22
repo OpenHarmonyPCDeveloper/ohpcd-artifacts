@@ -11,8 +11,10 @@
 //	manifest.json 清单：行数、期望的适配单元数、各个文件的 SHA-256。
 //	python-wheels.tsv.gz  这次要写进 python_wheels 的每个文件一行（包名、版本、两个标记、平台标记、编号、文件名）。
 //
-// 台账文件（python_packages.inserted.csv、python_wheels.inserted.csv）写在运行 psql 时的当前目录里：装载以前先建好一个
-// 空目录，在里面运行装载脚本；撤回时在同一个目录里运行撤回脚本。一次装载用一个目录——目录里已经有台账的行时装载脚本不装。
+// 装载与撤回脚本运行时都要带两个参数：-v target=production（装进生产的库）或 target=rehearsal（演练），-v ledger_dir=<台账目录>。
+// 有一个不带或不对时不做任何事。台账文件（python_packages.inserted.csv、python_wheels.inserted.csv）写在台账目录里：
+// 目录要事先建好，运行 psql 的用户要能在里面写文件；撤回时用装载时的那个目录。一次装载用一个目录——目录里已经有台账的行时
+// 装载脚本不装。按生产的参数运行装载脚本时，装载以前 python_wheels 必须是空的（生产上量到的是 0 行）。
 //
 // python_wheels 的 size 写 0，表示未知（《制品数据发布格式 约定》第 3.6 节）。
 package pyload
@@ -243,14 +245,63 @@ func ledgerCommand(file, header string) string {
 	return `f=` + file + `; if [ -f "$f" ]; then cat -- "$f"; else printf "%s\n" "` + header + `"; fi`
 }
 
+// paramsBlock 是装载与撤回脚本开头检查运行参数的一段。-v target 与 -v ledger_dir 两个参数都要带，不带时什么都不做；
+// target 只能是 production 或 rehearsal；台账目录要已经存在（随后转到这里，台账文件按相对的文件名读写；元命令的参数里
+// 变量按原样代入，所以台账目录的路径里不能有空格或引号）。requireEmptyWheels 为真时（装载脚本），按生产的参数运行
+// 还要求装载以前 python_wheels 是空的——生产的库上 2026-12-22 只读量到的是 0 行（平台门户会话第 4 条）；
+// 不是空的说明情况变了（或者不是生产的库），不装。
+// 这一段放在事务以前，只读。变量在 dollar 引起来的字符串里不代入，所以值先用 SELECT … \gset 取成 psql 的变量，再用 \if 判断。
+func paramsBlock(requireEmptyWheels bool) string {
+	checks := `
+SELECT (:'target' IN ('production', 'rehearsal')) AS ld_target_ok,
+       (:'target' = 'production') AS ld_is_production,
+       ((SELECT count(*) FROM python_wheels) = 0) AS ld_wheels_empty,
+       (SELECT count(*) FROM python_wheels) AS ld_wheel_rows
+\gset
+\if :ld_target_ok
+\else
+  \echo 收到的 -v target 是：
+  \echo :target
+  DO $params$ BEGIN RAISE EXCEPTION '-v target 只能是 production 或 rehearsal。不做任何事。'; END $params$;
+\endif
+`
+	if requireEmptyWheels {
+		checks += `
+\if :ld_is_production
+  \if :ld_wheels_empty
+  \else
+    \echo 装载以前 python_wheels 的行数：
+    \echo :ld_wheel_rows
+    DO $params$ BEGIN RAISE EXCEPTION '按生产的参数运行时装载以前 python_wheels 应当是空的（生产上量到的是 0 行）。不做任何事。'; END $params$;
+  \endif
+\endif
+`
+	}
+	return `
+-- 检查运行参数：-v target（production 或 rehearsal）与 -v ledger_dir（台账目录）都要带，有一处不对就不做任何事。
+\if :{?target}
+\else
+  DO $params$ BEGIN RAISE EXCEPTION '没有带 -v target=…（production 或 rehearsal）。不做任何事。'; END $params$;
+\endif
+\if :{?ledger_dir}
+\else
+  DO $params$ BEGIN RAISE EXCEPTION '没有带 -v ledger_dir=<台账目录>。不做任何事。'; END $params$;
+\endif
+` + checks + `\cd :ledger_dir
+`
+}
+
 // loadSQL 生成装载脚本。
 func loadSQL(generatedAt string, pkgs []platform.Row, cols []string, wheels []platform.WheelRow) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "-- 装载脚本：把 Python 两张表装进平台的数据库。由 ohpcd-artifacts python-load 生成（%s）。\n", generatedAt)
-	fmt.Fprintf(&b, `-- 用法：在一个新建的空目录里运行（台账文件写在当前目录里）：
---     psql -X -v ON_ERROR_STOP=1 -d <平台的库> -f <这个脚本所在的目录>/load.sql
---   连接参数由执行的一方给出。运行 psql 的用户要能在当前目录里写文件。
---   当前目录里不能已经有一次装载记下的行（一次装载用一个目录；上一次装载撤回以后，换一个目录）。
+	fmt.Fprintf(&b, `-- 用法（两个参数都要带；有一个不带或不对时不做任何事）：
+--     psql -X -v ON_ERROR_STOP=1 -d <平台的库> -v target=production -v ledger_dir=<台账目录> -f <这个脚本所在的目录>/load.sql
+--   连接参数由执行的一方给出。
+--   target=production 是装进生产的库：装载以前 python_wheels 必须是空的（2026-12-22 在生产上量到的是 0 行），不是空的就不装。
+--   target=rehearsal 是演练（装进一个演练用的库）。
+--   台账目录要事先建好，运行 psql 的用户要能在里面写文件：装载时把实际插入的行记进两个台账文件，撤回时只删这些行。
+--   一次装载用一个台账目录：目录里已经有台账的行时不装；上一次装载撤回以后换一个目录。
 -- 做什么：只插入。python_packages 按包名与版本、python_wheels 按文件名，平台里已经有同一键的行时不插入、不改它，不删任何行。
 --   一个事务；任何一步出错就整体撤回，平台的表不变。python_wheels 的 size 写 0，表示未知。
 --   包版本不在 python_packages 里的 wheel 文件不写（装载以后它也不在），行数在结果里。
@@ -259,10 +310,11 @@ func loadSQL(generatedAt string, pkgs []platform.Row, cols []string, wheels []pl
 -- 这次的数据：python_packages %d 行，python_wheels %d 行。
 `, len(pkgs), len(wheels))
 	b.WriteString("\\set ON_ERROR_STOP on\nSET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\nSET lock_timeout = '30s';\n")
+	b.WriteString(paramsBlock(true))
 	fmt.Fprintf(&b, `
 BEGIN;
 
--- 检查当前目录：两个台账文件里有行（上一次装载记下的）就不装——否则这一次会把台账换成它自己插入的行，
+-- 检查台账目录：两个台账文件里有行（上一次装载记下的）就不装——否则这一次会把台账换成它自己插入的行，
 -- 上一次装载就撤不回了。
 CREATE TEMP TABLE ld_seen_pkg (id bigint, name text, version text) ON COMMIT DROP;
 \copy ld_seen_pkg FROM PROGRAM '%s' CSV HEADER
@@ -271,7 +323,7 @@ CREATE TEMP TABLE ld_seen_wheel (id bigint, filename text) ON COMMIT DROP;
 DO $guard$
 BEGIN
   IF (SELECT count(*) FROM ld_seen_pkg) > 0 OR (SELECT count(*) FROM ld_seen_wheel) > 0 THEN
-    RAISE EXCEPTION '当前目录里已经有一次装载记下的行。一次装载用一个目录：换一个目录，或者先用 rollback.sql 撤回上一次装载';
+    RAISE EXCEPTION '台账目录里已经有一次装载记下的行。一次装载用一个目录：换一个目录，或者先用 rollback.sql 撤回上一次装载';
   END IF;
 END
 $guard$;
@@ -359,7 +411,7 @@ SELECT * FROM (
                     WHERE p.id IS NULL)::text
 ) r;
 
--- 4. 记台账：把实际插入的行写进当前目录里的两个台账文件（提交以前写；写不成时整个事务撤回，什么都没有装进去）。
+-- 4. 记台账：把实际插入的行写进台账目录里的两个台账文件（提交以前写；写不成时整个事务撤回，什么都没有装进去）。
 \copy ld_pkg_ids TO '%s' CSV HEADER
 \copy ld_wheel_ids TO '%s' CSV HEADER
 COMMIT;
@@ -440,16 +492,19 @@ func rollbackSQL(generatedAt string) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "-- 撤回脚本：删掉装载脚本插进 Python 两张表的行（按装载时记的台账）。由 ohpcd-artifacts python-load 生成（%s）。\n", generatedAt)
 	// 这一段里的 % 是 PL/pgSQL 报错信息里的占位符，所以不用 fmt。
-	b.WriteString(strings.NewReplacer("@pkg@", pkgLedger, "@wheel@", wheelLedger).Replace(`-- 用法：在装载时运行 psql 的那个目录里运行（台账文件在那里）：
---     psql -X -v ON_ERROR_STOP=1 -d <平台的库> -f <这个脚本所在的目录>/rollback.sql
+	b.WriteString(`-- 用法（两个参数都要带；有一个不带或不对时不做任何事）：
+--     psql -X -v ON_ERROR_STOP=1 -d <平台的库> -v target=production -v ledger_dir=<装载时的台账目录> -f <这个脚本所在的目录>/rollback.sql
+--   target=production 是生产的库，target=rehearsal 是演练用的库。
 --   只删装载时记进台账的行，先删 python_wheels、后删 python_packages。
 --   先核对：台账里的行都还在、包名版本或文件名没有变；没有别的 python_wheels 行指向这次装入的包版本。
 --   有一处不对就不撤回（事务整体撤回，报出原因），只读核对以后再决定。
---   当前目录里没有台账文件（这里没有装过载）时不撤回。
+--   台账目录里没有台账文件（这里没有装过载）时不撤回。
 --   自增的编号不退回去（表的编号接着往后排，没有影响）。台账文件不删：上一次装载撤回以后，换一个目录装下一次。
 \set ON_ERROR_STOP on
 SET client_encoding = 'UTF8';
-
+`)
+	b.WriteString(paramsBlock(false))
+	b.WriteString(strings.NewReplacer("@pkg@", pkgLedger, "@wheel@", wheelLedger).Replace(`
 BEGIN;
 CREATE TEMP TABLE rb_pkg (id bigint PRIMARY KEY, name text NOT NULL, version text NOT NULL) ON COMMIT DROP;
 \copy rb_pkg FROM '@pkg@' CSV HEADER

@@ -79,7 +79,14 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 	load := read("load.sql")
 	for _, want := range []string{
 		"\\copy ld_seen_pkg FROM PROGRAM 'f=python_packages.inserted.csv; if [ -f \"$f\" ]; then cat -- \"$f\"; else printf \"%s\\n\" \"id,name,version\"; fi' CSV HEADER",
-		"RAISE EXCEPTION '当前目录里已经有一次装载记下的行",
+		"RAISE EXCEPTION '台账目录里已经有一次装载记下的行",
+		"\\if :{?target}",
+		"\\if :{?ledger_dir}",
+		"\\cd :ledger_dir",
+		"SELECT (:'target' IN ('production', 'rehearsal')) AS ld_target_ok",
+		"\\if :ld_is_production",
+		"RAISE EXCEPTION '按生产的参数运行时装载以前 python_wheels 应当是空的",
+		"-v target=production -v ledger_dir=<台账目录>",
 		"INSERT INTO python_packages\n    (name, version, summary,",
 		"ON CONFLICT (name, version) DO NOTHING",
 		"ON CONFLICT (filename) DO NOTHING",
@@ -113,6 +120,10 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 	rollback := read("rollback.sql")
 	for _, want := range []string{
 		"\\copy rb_pkg FROM 'python_packages.inserted.csv' CSV HEADER",
+		"\\if :{?target}",
+		"\\if :{?ledger_dir}",
+		"\\cd :ledger_dir",
+		"-v target=production -v ledger_dir=<装载时的台账目录>",
 		"DELETE FROM python_wheels WHERE id IN (SELECT id FROM rb_wheel);\nDELETE FROM python_packages WHERE id IN (SELECT id FROM rb_pkg);",
 	} {
 		if !strings.Contains(rollback, want) {
@@ -159,7 +170,9 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 // 用 psql 真的跑一遍装载、核对、撤回（找得到 psql、并且环境变量 OHPCD_TEST_PG_HOST 给了数据库时才运行）：
 // 平台里已有的行不动；装载以后核对脚本的数与清单相同；再装载一次被挡住；撤回以后两张表回到装载以前的样子，
 // 平台里原有的 wheel 行还在；撤回以后在同一个目录里再装载被挡住、撤回第二次时因为行已经不在而拒绝；换一个目录可以再装；
-// 没有台账文件的目录里撤回不进行。台账文件写在运行 psql 时的当前目录里。
+// 没有台账文件的目录里撤回不进行。装载与撤回脚本要带 -v target（production 或 rehearsal）与 -v ledger_dir（台账目录）两个参数，
+// 台账文件写在 ledger_dir 指的目录里；有一个参数不带、target 不是约定的值、按生产的参数运行但 python_wheels 不是空的、台账目录不存在时，
+// 都不做任何事。
 func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	if _, err := exec.LookPath("psql"); err != nil {
 		t.Skip("找不到 psql，跳过用 psql 跑脚本的测试")
@@ -184,8 +197,49 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	loadScript, rollbackScript := filepath.Join(out, "load.sql"), filepath.Join(out, "rollback.sql")
+	ledgerArgs := func(dir string) []string { return []string{"-v", "target=rehearsal", "-v", "ledger_dir=" + dir} }
+	unchanged := func() bool {
+		t.Helper()
+		return countSQL(t, pdb, `SELECT count(*) FROM python_packages`) == before[0] && countSQL(t, pdb, `SELECT count(*) FROM python_wheels`) == before[1]
+	}
+	// 参数不对时不做任何事：两张表不变，台账目录里没有写文件。这个库的 python_wheels 里有平台原有的 1 行，所以按生产的参数运行时被挡住。
+	for _, c := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"不带参数", nil, "没有带 -v target"},
+		{"不带台账目录", []string{"-v", "target=rehearsal"}, "没有带 -v ledger_dir"},
+		{"target 不是约定的值", []string{"-v", "target=bogus", "-v", "ledger_dir=" + ledger}, "只能是 production 或 rehearsal"},
+		{"按生产的参数但 python_wheels 不是空的", []string{"-v", "target=production", "-v", "ledger_dir=" + ledger}, "python_wheels 应当是空的"},
+		{"台账目录不存在", []string{"-v", "target=rehearsal", "-v", "ledger_dir=" + filepath.Join(t.TempDir(), "missing")}, ""},
+	} {
+		got, err := runPsql(t, t.TempDir(), loadScript, c.args...)
+		if err == nil || (c.want != "" && !strings.Contains(got, c.want)) {
+			t.Errorf("%s：装载应当被挡住（%q）；出错：%v；输出：\n%s", c.name, c.want, err, got)
+		}
+		if !unchanged() {
+			t.Fatalf("%s：被挡住以后两张表不应当变", c.name)
+		}
+		// 撤回脚本只检查两个参数（「python_wheels 是空的」只是装载脚本的要求）；参数不对时它也被挡住。
+		rbWant := c.want
+		if strings.Contains(c.want, "python_wheels") {
+			rbWant = ""
+		}
+		if got, err := runPsql(t, t.TempDir(), rollbackScript, c.args...); err == nil || (rbWant != "" && !strings.Contains(got, rbWant)) {
+			t.Errorf("%s：撤回应当被挡住（%q）；出错：%v；输出：\n%s", c.name, rbWant, err, got)
+		}
+		if !unchanged() {
+			t.Fatalf("%s：撤回被挡住以后两张表不应当变", c.name)
+		}
+	}
+	if entries, _ := os.ReadDir(ledger); len(entries) != 0 {
+		t.Fatalf("被挡住时不该在台账目录里写文件：%v", entries)
+	}
+
 	// 装载：numpy 1.26.4 平台里已经有（不插入、不改）；其余 4 个包版本插入。wheel 文件 7 个都插入。
-	got, err := runPsql(t, ledger, filepath.Join(out, "load.sql"))
+	got, err := runPsql(t, ledger, loadScript, ledgerArgs(ledger)...)
 	if err != nil {
 		t.Fatalf("装载失败：%v\n%s", err, got)
 	}
@@ -204,6 +258,13 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	}
 	if n := []int{countSQL(t, pdb, `SELECT count(*) FROM python_packages`), countSQL(t, pdb, `SELECT count(*) FROM python_wheels`)}; n[0] != before[0]+4 || n[1] != before[1]+7 {
 		t.Fatalf("装载以后两张表应当各多 4 行与 7 行，得到 %v（装载以前 %v）", n, before)
+	}
+	// 撤回脚本不带参数时不做任何事。
+	if got, err := runPsql(t, ledger, rollbackScript); err == nil || !strings.Contains(got, "没有带 -v target") {
+		t.Fatalf("不带参数的撤回应当被挡住：%v\n%s", err, got)
+	}
+	if n := countSQL(t, pdb, `SELECT count(*) FROM python_wheels`); n != before[1]+7 {
+		t.Fatal("不带参数的撤回被挡住以后表不应当变")
 	}
 	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels WHERE filename <> 'unrelated-1.0-cp312-cp312-ohos_aarch64.whl'
 	    AND (size <> 0 OR arch <> 'aarch64' OR uploaded_at IS NULL)`); got != 0 {
@@ -237,14 +298,14 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	}
 
 	// 再装载一次：台账目录里已经有上一次记下的行，被挡住，两张表不变。
-	if got, err := runPsql(t, ledger, filepath.Join(out, "load.sql")); err == nil || !strings.Contains(got, "当前目录里已经有一次装载记下的行") {
+	if got, err := runPsql(t, ledger, loadScript, ledgerArgs(ledger)...); err == nil || !strings.Contains(got, "台账目录里已经有一次装载记下的行") {
 		t.Fatalf("第二次装载应当被挡住：%v\n%s", err, got)
 	}
 	if n := countSQL(t, pdb, `SELECT count(*) FROM python_wheels`); n != before[1]+7 {
 		t.Fatal("第二次装载被挡住以后表不应当变")
 	}
 	// 撤回：只删这次装入的行。
-	got, err = runPsql(t, ledger, filepath.Join(out, "rollback.sql"))
+	got, err = runPsql(t, ledger, rollbackScript, ledgerArgs(ledger)...)
 	if err != nil {
 		t.Fatalf("撤回失败：%v\n%s", err, got)
 	}
@@ -258,10 +319,10 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 		t.Error("撤回不该动平台里原有的 wheel 行")
 	}
 	// 撤回以后台账文件还在：同一个目录里再装载被挡住；撤回第二次时台账里的行已经不在，拒绝。
-	if got, err := runPsql(t, ledger, filepath.Join(out, "load.sql")); err == nil || !strings.Contains(got, "当前目录里已经有一次装载记下的行") {
+	if got, err := runPsql(t, ledger, loadScript, ledgerArgs(ledger)...); err == nil || !strings.Contains(got, "台账目录里已经有一次装载记下的行") {
 		t.Fatalf("撤回以后在同一个目录里装载应当被挡住：%v\n%s", err, got)
 	}
-	if got, err := runPsql(t, ledger, filepath.Join(out, "rollback.sql")); err == nil || !strings.Contains(got, "已经不在了") {
+	if got, err := runPsql(t, ledger, rollbackScript, ledgerArgs(ledger)...); err == nil || !strings.Contains(got, "已经不在了") {
 		t.Fatalf("第二次撤回应当拒绝：%v\n%s", err, got)
 	}
 	// 换一个空的目录可以再装一次。
@@ -269,7 +330,7 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	if err := os.MkdirAll(again, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := runPsql(t, again, filepath.Join(out, "load.sql")); err != nil {
+	if got, err := runPsql(t, again, loadScript, ledgerArgs(again)...); err != nil {
 		t.Fatalf("换目录以后装载失败：%v\n%s", err, got)
 	}
 	if n := countSQL(t, pdb, `SELECT count(*) FROM python_wheels`); n != before[1]+7 {
@@ -277,9 +338,9 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	}
 }
 
-// runPsql 在 dir 目录里用 psql 跑一个脚本，返回输出与出错。连接参数只从环境变量 OHPCD_TEST_PG_* 换成 psql 的环境变量，
+// runPsql 在 dir 目录里用 psql 跑一个脚本（args 是它后面的参数），返回输出与出错。连接参数只从环境变量 OHPCD_TEST_PG_* 换成 psql 的环境变量，
 // 不进命令的参数。
-func runPsql(t *testing.T, dir, script string) (string, error) {
+func runPsql(t *testing.T, dir, script string, args ...string) (string, error) {
 	t.Helper()
 	envOr := func(k, def string) string {
 		if v := os.Getenv(k); v != "" {
@@ -307,7 +368,7 @@ func runPsql(t *testing.T, dir, script string) (string, error) {
 	if pw := os.Getenv("OHPCD_TEST_PG_PASSWORD"); pw != "" {
 		env = append(env, "PGPASSWORD="+pw)
 	}
-	cmd := exec.Command(psqlPath, "-X", "-A", "-P", "pager=off", "-v", "ON_ERROR_STOP=1", "-f", filepath.ToSlash(script))
+	cmd := exec.Command(psqlPath, append([]string{"-X", "-A", "-P", "pager=off", "-v", "ON_ERROR_STOP=1"}, append(args, "-f", filepath.ToSlash(script))...)...)
 	cmd.Dir = dir
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()

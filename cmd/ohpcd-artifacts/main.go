@@ -25,7 +25,8 @@
 //	    鉴权用环境变量 OHPCD_ARTIFACTS_CONTROL_TOKEN 里的令牌；没有配置时拒绝一切请求。
 //	ohpcd-artifacts python-load --out-dir <目录>
 //	    从组件自己的库生成把 Python 两张表装进一个平台数据库用的文件：装载、核对、撤回三个脚本，清单，
-//	    wheel 文件的清单。只读组件自己的库，不连数据库。
+//	    wheel 文件的清单。只读组件自己的库，不连数据库。装载与撤回脚本用 psql 执行时要带 -v target=production（或演练用的
+//	    rehearsal）与 -v ledger_dir=<台账目录> 两个参数，有一处不带或不对时不做任何事。
 //
 // 每个子命令都接受：
 //
