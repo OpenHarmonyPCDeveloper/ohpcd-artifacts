@@ -537,6 +537,13 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 // 不进命令的参数。
 func runPsql(t *testing.T, dir, script string, args ...string) (string, error) {
 	t.Helper()
+	return runPsqlWith(t, dir, "", script, args...)
+}
+
+// runPsqlWith 与 runPsql 相同；onlyPath 不为空时 PATH 里去掉系统的几个目录，只留 psql 所在的目录与它
+// （runPsqlNoGzip 用：这台机器上找不到 gzip）。
+func runPsqlWith(t *testing.T, dir, onlyPath, script string, args ...string) (string, error) {
+	t.Helper()
 	envOr := func(k, def string) string {
 		if v := os.Getenv(k); v != "" {
 			return v
@@ -548,13 +555,17 @@ func runPsql(t *testing.T, dir, script string, args ...string) (string, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	path := filepath.Dir(psqlPath) + ":/usr/local/bin:/usr/bin:/bin"
+	if onlyPath != "" {
+		path = filepath.Dir(psqlPath) + ":" + onlyPath
+	}
 	var env []string
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "PATH=") {
 			env = append(env, kv)
 		}
 	}
-	env = append(env, "PATH="+filepath.Dir(psqlPath)+":/usr/local/bin:/usr/bin:/bin",
+	env = append(env, "PATH="+path,
 		"PGHOST="+os.Getenv("OHPCD_TEST_PG_HOST"),
 		"PGPORT="+envOr("OHPCD_TEST_PG_PORT", "5432"),
 		"PGUSER="+envOr("OHPCD_TEST_PG_USER", "ohpcd_test"),

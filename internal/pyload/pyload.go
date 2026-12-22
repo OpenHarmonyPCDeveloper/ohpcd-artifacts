@@ -21,6 +21,12 @@
 // （《制品数据发布格式 约定》第 3.6 节），行数记在清单的 python_wheels_without_size 里。uploaded_at 写文件所属版本标签的推送时间
 // （组件库 registry_versions.push_at，换成世界时；架构会话第 49 条、第 51 条）；没有推送时间的行取装载的时刻，
 // 行数记在清单的 python_wheels_without_push_time 里。
+//
+// python-reload（再次装载；架构会话第 54 条、第 56 条）用在平台的表里已经有数据的时候，生成同名的五个文件（reload.go）：
+// 只插入平台里没有的行，并在同一次操作里把已有的 wheel 文件行的 uploaded_at 与 size 改成这次数据里的值（这次的数据里是未知的值
+// 不改），改以前的值记进第三个台账文件 python_wheels.updated.csv；撤回时删掉这次插入的行，并把更新过的行改回台账里记的值。
+// 这三个脚本都要带 -v expect_db=<库名>：连到的库不是这个名字时不做任何事。装载脚本与核对脚本还要带 -v expect_wheels=<装载以前
+// python_wheels 的行数>，与表里的行数不相等时不装。python-load 与它生成的五个文件不变。
 package pyload
 
 import (
@@ -54,6 +60,8 @@ const (
 	// 两个台账文件：装载时记下插入的行（编号、包名、版本；编号、文件名），写在运行 psql 时的当前目录里。
 	pkgLedger   = "python_packages.inserted.csv"
 	wheelLedger = "python_wheels.inserted.csv"
+	// 再次装载（python-reload）多一个台账文件：记下更新过的 wheel 文件行（编号、文件名、改以前的 uploaded_at 与 size、改成的值）。
+	updLedger = "python_wheels.updated.csv"
 
 	// rowsPerInsert 是装载脚本里一条 INSERT 语句带的行数。
 	rowsPerInsert = 100
@@ -63,6 +71,8 @@ const (
 type Options struct {
 	OutDir string    // 输出目录（没有时建出来）；里面已经有这几个文件时拒绝覆盖
 	Now    time.Time // 写在清单与脚本里的生成时间；零值用现在的时间
+	// Reload 为真时生成再次装载用的文件（python-reload：对已经有数据的表装载，并更新已有的行）；为假时生成第一次装载用的文件。
+	Reload bool
 }
 
 // Manifest 是清单（manifest.json）的内容。
@@ -80,9 +90,11 @@ type Manifest struct {
 	// WheelsWithoutPushTime 是没有版本标签推送时间的 wheel 行数（这些行的 uploaded_at 是装载的时刻）。
 	WheelsWithoutPushTime int `json:"python_wheels_without_push_time"`
 	// WheelsWithoutSize 是大小没有取到的 wheel 行数（这些行的 size 是 0，表示未知）。
-	WheelsWithoutSize int               `json:"python_wheels_without_size"`
-	LedgerFiles       []string          `json:"ledger_files"` // 装载时写在当前目录里的两个台账文件
-	Files             map[string]string `json:"files_sha256"` // 文件名 → SHA-256
+	WheelsWithoutSize int `json:"python_wheels_without_size"`
+	// Mode 是这份文件的用法：再次装载（python-reload）时是 reload；第一次装载（python-load）时不写这一项。
+	Mode        string            `json:"mode,omitempty"`
+	LedgerFiles []string          `json:"ledger_files"` // 装载时写在当前目录里的台账文件
+	Files       map[string]string `json:"files_sha256"` // 文件名 → SHA-256
 }
 
 // Generate 从组件库生成全部文件，返回清单。
@@ -119,6 +131,11 @@ func Generate(ctx context.Context, st *store.Store, opts Options) (*Manifest, er
 		PackageRows: len(pkgs), WheelRows: len(wheels), LedgerFiles: []string{pkgLedger, wheelLedger}, Files: map[string]string{},
 		UnitsByRuntime: map[string]int{},
 	}
+	if opts.Reload {
+		m.Generator = "ohpcd-artifacts python-reload"
+		m.Mode = "reload"
+		m.LedgerFiles = []string{pkgLedger, wheelLedger, updLedger}
+	}
 	for _, rt := range wheel.DefaultRuntimes {
 		m.UnitsByRuntime[rt] = 0
 	}
@@ -151,25 +168,38 @@ func Generate(ctx context.Context, st *store.Store, opts Options) (*Manifest, er
 	m.PackagesWithWheels, m.VersionsWithWheels = len(names), len(versions)
 
 	files := map[string][]byte{}
-	load, err := loadSQL(generatedAt, pkgs, cols, wheels, uploaded)
-	if err != nil {
-		return nil, err
+	var load, verify, rollback string
+	var fixture []byte
+	if opts.Reload {
+		if load, err = reloadLoadSQL(generatedAt, pkgs, cols, wheels, uploaded); err != nil {
+			return nil, err
+		}
+		if verify, err = reloadVerifySQL(generatedAt, m); err != nil {
+			return nil, err
+		}
+		if rollback, err = reloadRollbackSQL(generatedAt); err != nil {
+			return nil, err
+		}
+		if fixture, err = fixtureTSV(wheels, uploaded, true); err != nil {
+			return nil, err
+		}
+	} else {
+		if load, err = loadSQL(generatedAt, pkgs, cols, wheels, uploaded); err != nil {
+			return nil, err
+		}
+		if verify, err = verifySQL(generatedAt, m); err != nil {
+			return nil, err
+		}
+		if rollback, err = rollbackSQL(generatedAt); err != nil {
+			return nil, err
+		}
+		if fixture, err = fixtureTSV(wheels, uploaded, false); err != nil {
+			return nil, err
+		}
 	}
 	files[LoadName] = []byte(load)
-	verify, err := verifySQL(generatedAt, m)
-	if err != nil {
-		return nil, err
-	}
 	files[VerifyName] = []byte(verify)
-	rollback, err := rollbackSQL(generatedAt)
-	if err != nil {
-		return nil, err
-	}
 	files[RollbackName] = []byte(rollback)
-	fixture, err := fixtureTSV(wheels, uploaded)
-	if err != nil {
-		return nil, err
-	}
 	files[FixtureName] = fixture
 	for _, name := range FileNames() {
 		if _, err := os.Stat(filepath.Join(opts.OutDir, name)); err == nil {
@@ -355,62 +385,12 @@ DROP TABLE ld_seen_pkg;
 DROP TABLE ld_seen_wheel;
 `, ledgerCommand(pkgLedger, "id,name,version"), ledgerCommand(wheelLedger, "id,filename"))
 	b.WriteString(pkgTempDDL)
-	for start := 0; start < len(pkgs); start += rowsPerInsert {
-		end := min(start+rowsPerInsert, len(pkgs))
-		b.WriteString("INSERT INTO ld_packages VALUES\n")
-		for i, r := range pkgs[start:end] {
-			if i > 0 {
-				b.WriteString(",\n")
-			}
-			var vals []string
-			for _, c := range cols {
-				v, err := platform.Literal("python_packages", c, r[c])
-				if err != nil {
-					return "", fmt.Errorf("第 %d 行: %w", start+i+1, err)
-				}
-				vals = append(vals, v)
-			}
-			b.WriteString("(" + strings.Join(vals, ",") + ")")
-		}
-		b.WriteString(";\n")
+	if err := packageDataSQL(&b, pkgs, cols); err != nil {
+		return "", err
 	}
-	b.WriteString(`
-CREATE TEMP TABLE ld_wheels (
-    name text NOT NULL, version text NOT NULL, python_tag text NOT NULL, abi_tag text NOT NULL,
-    platform_tag text NOT NULL, filename text PRIMARY KEY, sha256 text NOT NULL, size bigint NOT NULL, uploaded_at timestamptz) ON COMMIT DROP;
-`)
-	for start := 0; start < len(wheels); start += rowsPerInsert {
-		end := min(start+rowsPerInsert, len(wheels))
-		b.WriteString("INSERT INTO ld_wheels VALUES\n")
-		for i, w := range wheels[start:end] {
-			if i > 0 {
-				b.WriteString(",\n")
-			}
-			vals := make([]string, 0, 9)
-			for _, p := range []struct{ col, val string }{
-				{"name", w.Name}, {"version", w.Version}, {"python_tag", w.PythonTag}, {"abi_tag", w.ABITag},
-				{"platform_tag", w.PlatformTag}, {"filename", w.Filename}, {"sha256", w.SHA256},
-			} {
-				v, err := platform.Literal("python_wheels", p.col, p.val)
-				if err != nil {
-					return "", fmt.Errorf("wheel 文件 %s: %w", w.Filename, err)
-				}
-				vals = append(vals, v)
-			}
-			// size：没有取到时写 0（表示未知）。
-			size := w.Size
-			if !w.Known || size <= 0 {
-				size = 0
-			}
-			vals = append(vals, strconv.FormatInt(size, 10))
-			v, err := platform.Literal("python_wheels", "uploaded_at", uploaded[start+i])
-			if err != nil {
-				return "", fmt.Errorf("wheel 文件 %s: %w", w.Filename, err)
-			}
-			vals = append(vals, v)
-			b.WriteString("(" + strings.Join(vals, ",") + ")")
-		}
-		b.WriteString(";\n")
+	b.WriteString(wheelTempDDL)
+	if err := wheelDataSQL(&b, wheels, uploaded); err != nil {
+		return "", err
 	}
 	fmt.Fprintf(&b, `
 -- 1. python_packages：只插入平台里没有的包版本。
@@ -457,6 +437,77 @@ SELECT * FROM (
 COMMIT;
 `, pkgInsert, pkgLedger, wheelLedger)
 	return b.String(), nil
+}
+
+// wheelTempDDL 是装载脚本里放这次 wheel 文件的临时表。第一次装载与再次装载的脚本相同。
+const wheelTempDDL = `
+CREATE TEMP TABLE ld_wheels (
+    name text NOT NULL, version text NOT NULL, python_tag text NOT NULL, abi_tag text NOT NULL,
+    platform_tag text NOT NULL, filename text PRIMARY KEY, sha256 text NOT NULL, size bigint NOT NULL, uploaded_at timestamptz) ON COMMIT DROP;
+`
+
+// packageDataSQL 把这次的包版本写进脚本：每 rowsPerInsert 行一条 INSERT INTO ld_packages（要先执行 pkgTempDDL）。
+// 第一次装载与再次装载的脚本用同一段。
+func packageDataSQL(b *strings.Builder, pkgs []platform.Row, cols []string) error {
+	for start := 0; start < len(pkgs); start += rowsPerInsert {
+		end := min(start+rowsPerInsert, len(pkgs))
+		b.WriteString("INSERT INTO ld_packages VALUES\n")
+		for i, r := range pkgs[start:end] {
+			if i > 0 {
+				b.WriteString(",\n")
+			}
+			var vals []string
+			for _, c := range cols {
+				v, err := platform.Literal("python_packages", c, r[c])
+				if err != nil {
+					return fmt.Errorf("第 %d 行: %w", start+i+1, err)
+				}
+				vals = append(vals, v)
+			}
+			b.WriteString("(" + strings.Join(vals, ",") + ")")
+		}
+		b.WriteString(";\n")
+	}
+	return nil
+}
+
+// wheelDataSQL 把这次的 wheel 文件写进脚本：每 rowsPerInsert 行一条 INSERT INTO ld_wheels（要先执行 wheelTempDDL）。
+// uploaded 与 wheels 一一对应。size 没有取到时写 0（表示未知）。第一次装载与再次装载的脚本用同一段。
+func wheelDataSQL(b *strings.Builder, wheels []platform.WheelRow, uploaded []any) error {
+	for start := 0; start < len(wheels); start += rowsPerInsert {
+		end := min(start+rowsPerInsert, len(wheels))
+		b.WriteString("INSERT INTO ld_wheels VALUES\n")
+		for i, w := range wheels[start:end] {
+			if i > 0 {
+				b.WriteString(",\n")
+			}
+			vals := make([]string, 0, 9)
+			for _, p := range []struct{ col, val string }{
+				{"name", w.Name}, {"version", w.Version}, {"python_tag", w.PythonTag}, {"abi_tag", w.ABITag},
+				{"platform_tag", w.PlatformTag}, {"filename", w.Filename}, {"sha256", w.SHA256},
+			} {
+				v, err := platform.Literal("python_wheels", p.col, p.val)
+				if err != nil {
+					return fmt.Errorf("wheel 文件 %s: %w", w.Filename, err)
+				}
+				vals = append(vals, v)
+			}
+			// size：没有取到时写 0（表示未知）。
+			size := w.Size
+			if !w.Known || size <= 0 {
+				size = 0
+			}
+			vals = append(vals, strconv.FormatInt(size, 10))
+			v, err := platform.Literal("python_wheels", "uploaded_at", uploaded[start+i])
+			if err != nil {
+				return fmt.Errorf("wheel 文件 %s: %w", w.Filename, err)
+			}
+			vals = append(vals, v)
+			b.WriteString("(" + strings.Join(vals, ",") + ")")
+		}
+		b.WriteString(";\n")
+	}
+	return nil
 }
 
 // unitsCTE 按设计稿第 8.2 节的七条规则，从 python_wheels 算出每个包版本覆盖的运行时版本（与 wheel.File 的 Runtimes 相同）：
@@ -606,14 +657,22 @@ COMMIT;
 
 // fixtureTSV 写出每个 wheel 文件一行：包名、版本、python_tag、abi_tag、platform_tag、arch、文件名、uploaded_at（版本标签的推送时间，
 // 世界时；没有时是空）、size（文件的大小，字节；没有取到时是 0）；制表符分隔、带表头，压缩。
-func fixtureTSV(wheels []platform.WheelRow, uploaded []any) ([]byte, error) {
+// withSHA 为真时（再次装载）最后一列多一项 sha256：核对脚本逐行核对时要比对它。第一次装载的文件里没有这一列（保持不变）。
+func fixtureTSV(wheels []platform.WheelRow, uploaded []any, withSHA bool) ([]byte, error) {
 	var text strings.Builder
-	text.WriteString("name\tversion\tpython_tag\tabi_tag\tplatform_tag\tarch\tfilename\tuploaded_at\tsize\n")
+	text.WriteString("name\tversion\tpython_tag\tabi_tag\tplatform_tag\tarch\tfilename\tuploaded_at\tsize")
+	if withSHA {
+		text.WriteString("\tsha256")
+	}
+	text.WriteString("\n")
 	for i, w := range wheels {
 		for _, s := range []string{w.Name, w.Version, w.PythonTag, w.ABITag, w.PlatformTag, w.Filename} {
 			if strings.ContainsAny(s, "\t\n\r") {
 				return nil, fmt.Errorf("wheel 文件 %s 的字段里有制表符或换行，不能写成制表符分隔的文件", w.Filename)
 			}
+		}
+		if withSHA && strings.ContainsAny(w.SHA256, "\t\n\r") {
+			return nil, fmt.Errorf("wheel 文件 %s 的 sha256 里有制表符或换行，不能写成制表符分隔的文件", w.Filename)
 		}
 		at := ""
 		if tm, ok := uploaded[i].(time.Time); ok {
@@ -624,7 +683,11 @@ func fixtureTSV(wheels []platform.WheelRow, uploaded []any) ([]byte, error) {
 			size = w.Size
 		}
 		text.WriteString(w.Name + "\t" + w.Version + "\t" + w.PythonTag + "\t" + w.ABITag + "\t" + w.PlatformTag + "\taarch64\t" + w.Filename + "\t" + at +
-			"\t" + strconv.FormatInt(size, 10) + "\n")
+			"\t" + strconv.FormatInt(size, 10))
+		if withSHA {
+			text.WriteString("\t" + w.SHA256)
+		}
+		text.WriteString("\n")
 	}
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)

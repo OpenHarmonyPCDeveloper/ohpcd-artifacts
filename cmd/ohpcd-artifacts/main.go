@@ -27,6 +27,11 @@
 //	    从组件自己的库生成把 Python 两张表装进一个平台数据库用的文件：装载、核对、撤回三个脚本，清单，
 //	    wheel 文件的清单。只读组件自己的库，不连数据库。装载与撤回脚本用 psql 执行时要带 -v target=production（或演练用的
 //	    rehearsal）与 -v ledger_dir=<台账目录> 两个参数，有一处不带或不对时不做任何事。
+//	ohpcd-artifacts python-reload --out-dir <目录>
+//	    用在平台的表里已经有数据的时候：生成同名的五个文件，内容不同。装载脚本只插入平台里没有的行，并在同一次操作里
+//	    把已有的 wheel 文件行的 uploaded_at 与 size 改成这次数据里的值；撤回脚本删掉这次插入的行，并把更新过的行改回
+//	    台账里记的值。三个脚本用 psql 执行时都要带 -v expect_db=<库名>（连到的库不是它时不做任何事）；装载脚本还要带
+//	    -v target=…、-v ledger_dir=… 与 -v expect_wheels=<装载以前 python_wheels 的行数>。
 //
 // 每个子命令都接受：
 //
@@ -82,7 +87,7 @@ func main() {
 		fs.BoolVar(&noPush, "no-push", false, "只生成、比较，不推送")
 	case "compare":
 		fs.IntVar(&examples, "examples", 20, "每类差别最多列出几条例子；核对时可以调大，把全部差别列出来")
-	case "python-load":
+	case "python-load", "python-reload":
 		fs.StringVar(&outDir, "out-dir", "", "输出目录：装载、核对、撤回三个脚本，清单，wheel 文件的清单写在这里（里面已经有这些文件时不覆盖）")
 	case "conan", "brew", "serve", "seed-adapted", "help", "-h", "--help":
 		// 这几个子命令现在没有自己的选项。
@@ -184,12 +189,16 @@ func main() {
 			printErr("seed-adapted", err)
 		}
 		os.Exit(jobs.ExitCode(err))
-	case "python-load":
+	case "python-load", "python-reload":
 		started := time.Now()
-		report, err := jobs.RunPythonLoad(ctx, paths, jobs.PythonLoadOptions{OutDir: outDir}, log)
+		run := jobs.RunPythonLoad
+		if job == "python-reload" {
+			run = jobs.RunPythonReload
+		}
+		report, err := run(ctx, paths, jobs.PythonLoadOptions{OutDir: outDir}, log)
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
-			printErr("python-load", err)
+			printErr(job, err)
 			os.Exit(1)
 		}
 	case "serve":
@@ -236,6 +245,8 @@ func usage() {
   seed-adapted 切换时运行一次：把平台表里现有的适配包行抄进组件的库，只抄没有的行
   python-load 从自己的库生成把 Python 两张表装进平台数据库用的文件：装载、核对、撤回三个脚本与清单
              （--out-dir <目录>；不连平台的数据库）
+  python-reload 平台的表里已经有数据时用：生成同名的五个文件，装载脚本只插入平台里没有的行，并更新已有的行的
+             uploaded_at 与 size（--out-dir <目录>；脚本要带 -v expect_db=<库名>）
 
 选项（每个子命令都接受）：
   --config <文件>     设置文件（默认 /etc/ohpcd-artifacts/config.yaml）

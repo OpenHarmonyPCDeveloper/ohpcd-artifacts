@@ -16,8 +16,8 @@
 | `cmd/ohpcd-artifacts` | 采集组件的命令行程序 |
 | `cmd/contractcheck` | 核对发布集的命令行程序 |
 | `internal/config` | 设置文件与环境变量里的凭据 |
-| `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`seed-adapted`、`python-load`、`serve`；运行记录、文件锁、状态文件 |
-| `internal/pyload` | `python-load`：从组件自己的库生成把 Python 两张表装进平台数据库用的文件（装载、核对、撤回三个脚本，清单） |
+| `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`seed-adapted`、`python-load`、`python-reload`、`serve`；运行记录、文件锁、状态文件 |
+| `internal/pyload` | `python-load`、`python-reload`：从组件自己的库生成把 Python 两张表装进平台数据库用的文件（装载、核对、撤回三个脚本，清单） |
 | `internal/store` | 组件自己的库（SQLite，表结构在 `schema_1.sql`、`schema_2.sql`、`schema_3.sql`，按文件名里的序号依次执行，库里记着执行到第几版） |
 | `internal/cnb`、`internal/pipindex`、`internal/wheel` | 制品仓接口的客户端；pip 索引文件列表页的读取；wheel 文件名的解析 |
 | `internal/platform` | 平台 9 张表的列定义，逐行比较两边的内容，连接平台的库（只读） |
@@ -48,6 +48,7 @@ go build -o contractcheck ./cmd/contractcheck
 | `compare` | 把组件将要写进平台表的内容与旧采集写进平台表的内容逐表比较 | 不写任何库；只读平台的表 |
 | `seed-adapted` | 切换的时候运行一次：把平台的表 `npm_packages` 里现有的适配包行（`@ohos-ports/` 下、类型是 `adapted`）抄进组件自己的库，只抄组件的库里没有的行 | 组件自己的库；只读平台的表 |
 | `python-load` | 从自己的库生成把 Python 两张表装进一个平台数据库用的文件：装载、核对、撤回三个脚本，清单，wheel 文件的清单（见「每件事的细节」）。`--out-dir <目录>` 是输出目录，里面已经有这些文件时不覆盖 | 输出目录里的 5 个文件；不连数据库，不记运行 |
+| `python-reload` | 平台的表里已经有数据时用：生成同名的 5 个文件，内容不同——装载脚本只插入平台里没有的行，并把已有的 wheel 文件行的 `uploaded_at` 与 `size` 改成这次数据里的值（见「每件事的细节」）。`--out-dir <目录>` 同上 | 输出目录里的 5 个文件；不连数据库，不记运行 |
 | `serve` | 在本机的控制套接字上接收平台的调用（见「控制接口」一节） | 组件自己的库、运行记录、状态文件 |
 
 每个子命令都接受：
@@ -67,6 +68,7 @@ ohpcd-artifacts support --only npm
 ohpcd-artifacts export --no-push
 ohpcd-artifacts compare
 ohpcd-artifacts python-load --out-dir <输出目录>
+ohpcd-artifacts python-reload --out-dir <输出目录>
 ohpcd-artifacts serve
 ```
 
@@ -118,7 +120,7 @@ ohpcd-artifacts serve
 |---|---|---|
 | `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN` | `registry`、`support`、`serve` | 制品仓的认证。令牌没有配置时 `registry` 这件事失败 |
 | `CNB_PURGE_REGISTRIES` | `registry`、`serve` | 逗号分隔的仓库名；写了就覆盖设置里的 `registry.purge_registries` |
-| `OHPCD_DB_URL` | `compare`、`seed-adapted`；设置里 `platform.write` 为真时的 `registry`、`support`、`conan` | 平台数据库的连接串。`compare`、`seed-adapted` 只读；`platform.write` 为真时组件用它写平台的表。没有设置时 `compare`、`seed-adapted` 出错，`platform.write` 为真时这三件事出错并说明原因。`python-load` 不连数据库，不用它 |
+| `OHPCD_DB_URL` | `compare`、`seed-adapted`；设置里 `platform.write` 为真时的 `registry`、`support`、`conan` | 平台数据库的连接串。`compare`、`seed-adapted` 只读；`platform.write` 为真时组件用它写平台的表。没有设置时 `compare`、`seed-adapted` 出错，`platform.write` 为真时这三件事出错并说明原因。`python-load`、`python-reload` 不连数据库，不用它 |
 | `OHPCD_GIT_PUSH_TOKEN` | `export` | 推送 `data` 分支的令牌；git 的凭据助手从这里取。仓库地址是 `http…` 而令牌没有配置时，这一次不推送并报错 |
 | `BREW_JWS_PRIVATE_KEY` | `export` | 生成 brew 签名文件的脚本用的私钥文件的位置。组件在运行脚本以前先检查这个文件存在并且能打开（见「每件事的细节」）。值指到现有的那一把私钥，不复制出第二份；这个文件不能删除、移动或改名——脚本找不到它时会新生成一把密钥，签名就对不上了 |
 | `DISCOVERY_FINGERPRINTS_PATH` | `export` | 网关读的指纹文件的位置。这一次导出会推送时才写它；只生成、不推送时指纹写在数据目录里的 `fingerprints.json`。没有设置时网关读的那一份不写 |
@@ -148,6 +150,13 @@ ohpcd-artifacts serve
   - `python-wheels.tsv.gz`：将要写进 `python_wheels` 的每个文件一行，制表符分隔、带表头：包名、版本、`python_tag`、`abi_tag`、`platform_tag`、`arch`、文件名、版本标签的推送时间（`uploaded_at`，世界时；没有时为空）、文件的大小（`size`，字节；没有取到时是 0）。
 
   三个脚本用 psql 执行（`psql -X -v ON_ERROR_STOP=1 -d <平台的库> -f <脚本>`，装载与撤回脚本再加上面说的两个参数；连接参数由执行的一方给出），要用 PostgreSQL 10 以后的客户端，装载脚本与撤回脚本要用本机的 shell。把数据装进生产的数据库由平台门户会话执行，组件不进生产。
+
+- `python-reload`：用在平台的表里已经有数据的时候（架构会话第 54 条、第 56 条）。从组件自己的库生成与 `python-load` 同名的 5 个文件，内容不同。只读自己的库，不连数据库，不记运行。
+  - `load.sql`：装载脚本，运行时要带四个参数：`-v target=production`（或演练用的 `rehearsal`）、`-v ledger_dir=<台账目录>`、`-v expect_db=<库名>`、`-v expect_wheels=<装载以前 python_wheels 的行数>`。一个事务：`python_packages` 按包名与版本、`python_wheels` 按文件名，只插入平台里没有的行；已有的 wheel 文件行里，文件名与这次的数据相同、包的版本也相同的行，`uploaded_at` 改成这次的数据里版本标签的推送时间，`size` 改成这次的数据里文件的大小——这次的数据里没有推送时间、或者大小没有取到（0）的那一项不改，保留平台里原来的值；文件名相同、包的版本不同的行不改；这次的数据没有给的行不动。做完把实际插入的行记进两个台账文件（名字同上），把更新过的行连同改以前的值记进 `python_wheels.updated.csv`（编号、文件名、改以前的 `uploaded_at` 与 `size`、改成的值），并打印这次的行数。四个参数有一个不带、`target` 不是那两个值、连到的库不是 `expect_db` 给的库（这时报出实际连到的库名）、`expect_wheels` 不是非负整数或与表里现在的行数不相等、台账目录不存在或里面已经有台账的行时什么都不做。
+  - `verify.sql`：核对脚本，只读，运行时带四个参数：`-v expect_db=<库名>`、`-v expect_wheels=<装载以前 python_wheels 的行数>`、`-v ledger_dir=<装载时的台账目录>`、`-v data_dir=<这个脚本所在的目录>`。六节：行数（装载以前的行数加这次插入的行等于现在的行数）；台账里的行都在、值没有变；适配单元数与期望；「验证通过」与「合计」的参考数；`uploaded_at` 与 `size` 的几个数；逐行核对——用 `python-wheels.tsv.gz` 比对表里的每一行（包的版本、大小、`uploaded_at`、`sha256`、三个标记）。行数、台账里的行、逐行核对三节里有一处不相同时报错；文件名相同、包的版本不同的行和表里有而数据里没有的行只列出数目，不算不相同。逐行核对要用本机的 `gzip`：没有 `gzip` 时前 5 节照常，这一节不运行，并明确报出「第 6 节没有运行」，脚本以出错结束——核对没有完成，不能算作通过。脚本不改平台的表（台账与数据读进这次连接自己的临时表，核对的语句在一个只读事务里）。全部核对完时最后一行是「核对完成」。
+  - `rollback.sql`：撤回脚本，运行时带三个参数：`-v target=…`、`-v ledger_dir=<装载时的台账目录>`、`-v expect_db=<库名>`。先核对台账里的行都还在、包名版本或文件名没有变、没有别的 `python_wheels` 行指向这次装入的包版本、更新过的行现在的值还是这次装载写进去的值，有一处不对就不撤回并报出原因；然后删掉这次插入的 `python_wheels` 行与 `python_packages` 行，把这次更新的行的 `uploaded_at` 与 `size` 改回台账里记的值。参数有一个不带或不对时什么都不做。
+  - `manifest.json`：与 `python-load` 的清单相同的几项，另有一项 `mode`（值是 `reload`）；`ledger_files` 列三个台账文件。
+  - `python-wheels.tsv.gz`：与 `python-load` 的文件相同的 9 列，最后多一列 `sha256`。
 
 - `seed-adapted`：切换的时候运行一次，不放进定时运行。读平台的表 `npm_packages` 里 `@ohos-ports/` 下、类型是 `adapted` 的行，把组件的库里没有的包名抄进组件自己的库，已有的行不覆盖；抄进来的行各列照平台上的值（版本、是否平台二进制、发布时间、第一次与最后一次见到的时间），以后与搜索取到的适配包行一样处理。为什么要抄：旧采集从不删除 `@ohos-ports/` 下的适配包行，npm 的搜索接口返回不全，平台的表里留着搜索现在不返回的包；组件的库是从空开始的，不抄的话切换后发布的 npm 清单会少这些包。旧采集在切换以前还在往平台的表里加行，所以这一步放在切换的步骤里运行一次，不重复运行。这一步与 `support` 互斥（两者都写组件库里的 `npm_packages`），`support` 正在运行时退出码是 3，等它结束以后再运行。结果里是三个数：`platform_adapted_rows`（平台的表里的适配包行）、`inserted`（抄进来的）、`already_present`（组件的库里已有的）；运行记录的细节里记着抄进去的包名（`inserted_names`）。这一步不写状态文件。对平台的表只在只读事务里查询。
 
