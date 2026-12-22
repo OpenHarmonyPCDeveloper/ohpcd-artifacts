@@ -309,14 +309,14 @@ func (c *Client) PackageDetail(ctx context.Context, slug, typ, name string) (map
 	return data, nil
 }
 
-// VersionDetail 取一个包的一个版本的详情（版本详情接口：/{仓库名}/-/packages/{类型}/{包名}/{版本}）。
+// VersionDetail 取一个包的一个版本的详情（版本详情接口「获取制品标签详情」：/{仓库名}/-/packages/{类型}/{包名}/-/tag/{版本}）。
 // 应答的 JSON 原样解码后返回（外面套着 {<类型>: {...}} 时也不去掉），调用的地方自己看里面有什么字段。
 // 接口返回不是 200 时返回 StatusError。
 func (c *Client) VersionDetail(ctx context.Context, slug, typ, name, version string) (any, error) {
 	if !SupportedTypes[typ] {
 		return nil, fmt.Errorf("不支持的仓库类型 %s", typ)
 	}
-	u := fmt.Sprintf("%s/%s/-/packages/%s/%s/%s", c.base(), url.PathEscape(slug), typ, url.PathEscape(name), url.PathEscape(version))
+	u := fmt.Sprintf("%s/%s/-/packages/%s/%s/-/tag/%s", c.base(), url.PathEscape(slug), typ, url.PathEscape(name), url.PathEscape(version))
 	body, err := c.get(ctx, u)
 	if err != nil {
 		return nil, err

@@ -40,8 +40,8 @@ func newFixture(t *testing.T) *fixture {
 		_, _, f.authSeen = r.BasicAuth()
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		name := parts[len(parts)-1]
-		// 版本详情：/<组>/pypi/-/packages/pypi/<包名>/<版本>。应答里的值都是编的，记录里不应当出现它们。
-		if len(parts) == 7 && parts[2] == "-" && parts[3] == "packages" {
+		// 版本详情：/<组>/pypi/-/packages/pypi/<包名>/-/tag/<版本>。应答里的值都是编的，记录里不应当出现它们。
+		if len(parts) == 9 && parts[2] == "-" && parts[3] == "packages" && parts[6] == "-" && parts[7] == "tag" {
 			f.versionDetailCalls++
 			if f.versionDetailMissing {
 				w.WriteHeader(http.StatusNotFound)

@@ -106,7 +106,7 @@ func TestVersionDetail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotPath != "/g/pypi/-/packages/pypi/numpy/2.2.6" || gotQuery != "" {
+	if gotPath != "/g/pypi/-/packages/pypi/numpy/-/tag/2.2.6" || gotQuery != "" {
 		t.Errorf("地址不对：%s?%s", gotPath, gotQuery)
 	}
 	if gotUser != "cnb" || gotPass != "t" {
