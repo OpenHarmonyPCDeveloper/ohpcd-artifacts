@@ -7,9 +7,12 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -220,7 +223,63 @@ func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *st
 		}
 		details.Counts = &counts
 	}
+	// 版本详情接口的字段形状：记过一次（数据目录里有记录文件）就不再取。
+	recordVersionDetailShape(ctx, st, client, log)
 	return reportOf(results), results, nil
+}
+
+// versionDetailShapeFile 是版本详情接口一个应答的字段形状的记录文件，放在数据目录里。有了它，以后的运行不再取这个接口。
+const versionDetailShapeFile = "version-detail-shape.json"
+
+// recordVersionDetailShape 取一次「版本详情」接口（一个包的一个版本的详情），把应答的字段形状（字段名与类型，
+// 没有值）记进数据目录里的记录文件，并写一条日志。架构会话第 51 条：看这个接口有没有每个文件自己的时间。
+//
+// 取哪一个版本：组件库里本平台 wheel 文件最多的那个「包、版本」。接口没有取到时只记一条告警，不写记录文件，
+// 下一次运行再取；这一步的任何失败都不影响这一次运行别的结果。
+func recordVersionDetailShape(ctx context.Context, st *store.Store, c *cnb.Client, log *slog.Logger) {
+	path := filepath.Join(filepath.Dir(st.Path()), versionDetailShapeFile)
+	if _, err := os.Stat(path); err == nil {
+		return
+	} else if !os.IsNotExist(err) {
+		log.Warn("版本详情接口的字段形状：看记录文件时出错", "err", err)
+		return
+	}
+	var name, version string
+	err := st.DB().QueryRowContext(ctx, `SELECT p.name, f.version
+	    FROM registry_files f
+	    JOIN registry_packages p ON p.id = f.package_id
+	    JOIN registry_versions v ON v.package_id = p.id AND v.name = f.version
+	    WHERE p.registry = 'pypi' AND p.listed = 1 AND f.is_ohos_wheel = 1 AND v.name <> '' AND v.name <> 'latest'
+	    GROUP BY p.id, f.version
+	    ORDER BY count(*) DESC, p.name, f.version LIMIT 1`).Scan(&name, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		log.Info("版本详情接口的字段形状：组件库里还没有为本平台编译的 wheel 文件，这次不记")
+		return
+	} else if err != nil {
+		log.Warn("版本详情接口的字段形状：选不了取哪一个版本", "err", err)
+		return
+	}
+	v, err := c.VersionDetail(ctx, "pypi", "pypi", name, version)
+	if err != nil {
+		log.Warn("版本详情接口的字段形状：没有取到，下一次运行再取", "package", name, "version", version, "err", err)
+		return
+	}
+	shape := cnb.ShapeOf(v)
+	data, err := json.MarshalIndent(map[string]any{
+		"interface": "版本详情", "recorded_at": store.UTC(time.Now()), "registry": "pypi",
+		"package": name, "version": version, "fields": shape,
+	}, "", "  ")
+	if err != nil {
+		log.Warn("版本详情接口的字段形状：写不出记录", "err", err)
+		return
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		log.Warn("版本详情接口的字段形状：记录文件没有写成，下一次运行再取", "err", err)
+		return
+	}
+	one, _ := json.Marshal(shape)
+	log.Info("版本详情接口应答的字段形状（只有字段名与类型，没有值）", "package", name, "version", version,
+		"fields", string(one), "file", path)
 }
 
 // reportOf 把各个仓库的结果汇总成与平台后端现在相同形状的结果。

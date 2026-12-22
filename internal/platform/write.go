@@ -33,15 +33,16 @@ type ApplyOptions struct {
 
 // ApplyResult 是写一张表的结果。
 type ApplyResult struct {
-	Table          string `json:"table"`
-	Rows           int    `json:"rows"`                      // 映像里的行数；不是只插入的方式时，每一行都做了插入或更新
-	Deleted        int    `json:"deleted"`                   // 按删除规则删掉的行数
-	DeletedLatest  int    `json:"deleted_latest,omitempty"`  // python_packages：版本写作 latest 的行
-	DeleteSkipped  string `json:"delete_skipped,omitempty"`  // 有删除规则而这一次没有删的原因
-	Inserted       int    `json:"inserted,omitempty"`        // 只插入的方式：插入的行数
-	Skipped        int    `json:"skipped,omitempty"`         // 只插入的方式：平台里已经有、没有动的行数
-	WithoutPackage int    `json:"without_package,omitempty"` // python_wheels：包版本不在 python_packages 里、跳过的行数
-	NotSelected    bool   `json:"not_selected,omitempty"`    // 设置里 platform.tables 没有选这张表，这一次没有写
+	Table           string `json:"table"`
+	Rows            int    `json:"rows"`                        // 映像里的行数；不是只插入的方式时，每一行都做了插入或更新
+	Deleted         int    `json:"deleted"`                     // 按删除规则删掉的行数
+	DeletedLatest   int    `json:"deleted_latest,omitempty"`    // python_packages：版本写作 latest 的行
+	DeleteSkipped   string `json:"delete_skipped,omitempty"`    // 有删除规则而这一次没有删的原因
+	Inserted        int    `json:"inserted,omitempty"`          // 只插入的方式：插入的行数
+	Skipped         int    `json:"skipped,omitempty"`           // 只插入的方式：平台里已经有、没有动的行数
+	WithoutPackage  int    `json:"without_package,omitempty"`   // python_wheels：包版本不在 python_packages 里、跳过的行数
+	WithoutPushTime int    `json:"without_push_time,omitempty"` // python_wheels：没有版本标签推送时间的行数（这些行的 uploaded_at 是插入的时刻）
+	NotSelected     bool   `json:"not_selected,omitempty"`      // 设置里 platform.tables 没有选这张表，这一次没有写
 }
 
 // ErrMirrorEmpty 表示映像是空的，而这张表的映像不应该为空（上游取到的东西为空时组件不写映像）。

@@ -29,6 +29,9 @@ type fixture struct {
 	missing    map[string]bool   // 详情接口对它回答 404 的包名
 	authSeen   bool
 	listStatus int // 不是 0 时列包接口用这个状态码应答
+
+	versionDetailCalls   int  // 版本详情接口被调用的次数
+	versionDetailMissing bool // 版本详情接口回答 404
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -37,6 +40,19 @@ func newFixture(t *testing.T) *fixture {
 		_, _, f.authSeen = r.BasicAuth()
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		name := parts[len(parts)-1]
+		// 版本详情：/<组>/pypi/-/packages/pypi/<包名>/<版本>。应答里的值都是编的，记录里不应当出现它们。
+		if len(parts) == 7 && parts[2] == "-" && parts[3] == "packages" {
+			f.versionDetailCalls++
+			if f.versionDetailMissing {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Write([]byte(`{"pypi": {"name": "VALUE-PKG", "version": "VALUE-VER", "created_at": "2001-01-01T00:00:00+08:00",
+			  "tags": [{"name": "VALUE-TAG", "last_pusher": {"nickname": "VALUE-NICK", "push_at": "2001-01-02T00:00:00+08:00"}}],
+			  "files": [{"name": "VALUE-FILE-1", "size": 12345678, "sha256": "VALUE-SHA", "created_at": "2001-01-03T00:00:00+08:00"},
+			            {"name": "VALUE-FILE-2", "size": 1}]}}`))
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/-/packages") {
 			if f.listStatus != 0 {
 				w.WriteHeader(f.listStatus)

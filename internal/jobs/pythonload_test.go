@@ -51,7 +51,7 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]int{"python_packages_rows": 5, "python_wheels_rows": 7, "units": 10,
-		"packages_with_wheels": 3, "versions_with_wheels": 4, "other_platform_tags": 0} {
+		"packages_with_wheels": 3, "versions_with_wheels": 4, "other_platform_tags": 0, "python_wheels_without_push_time": 0} {
 		if got := report[name].(float64); int(got) != want {
 			t.Errorf("%s：得到 %v，要的是 %d", name, got, want)
 		}
@@ -91,6 +91,14 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 		"ON CONFLICT (name, version) DO NOTHING",
 		"ON CONFLICT (filename) DO NOTHING",
 		"'aarch64', w.python_tag, w.abi_tag, w.platform_tag, w.filename, 0, w.sha256",
+		// uploaded_at 取版本标签的推送时间（世界时）；没有推送时间的行取装载的时刻。
+		"INSERT INTO python_wheels (package_id, arch, python_tag, abi_tag, platform_tag, filename, size, sha256, uploaded_at)",
+		"COALESCE(w.uploaded_at, now())",
+		"sha256 text NOT NULL, uploaded_at timestamptz) ON COMMIT DROP;",
+		"'b1','2026-06-02T00:00:00Z'::timestamptz)",
+		"'a1','2026-06-01T00:00:00Z'::timestamptz)",
+		"python_wheels：插入的行里没有版本标签的推送时间、uploaded_at 是装载的时刻",
+		"python_wheels 的 uploaded_at 写文件所属版本标签的推送时间",
 		"\\copy ld_pkg_ids TO 'python_packages.inserted.csv' CSV HEADER",
 	} {
 		if !strings.Contains(load, want) {
@@ -109,7 +117,11 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 		t.Error("台账应当在提交以前写")
 	}
 	verify := read("verify.sql")
-	for _, want := range []string{"BEGIN READ ONLY", "ROLLBACK;", "('3.12', 4), ('3.13', 2), ('3.14', 2), ('3.15', 2)", "SELECT count(*) AS 适配单元数, 10 AS 期望 FROM covered"} {
+	for _, want := range []string{"BEGIN READ ONLY", "ROLLBACK;", "('3.12', 4), ('3.13', 2), ('3.14', 2), ('3.15', 2)",
+		"SELECT count(*) AS 适配单元数, 10 AS 期望 FROM covered",
+		// 第 4 节：uploaded_at 里写装载时刻的行数，期望是清单里的数（这里是 0）。
+		"SELECT count(*) AS 写装载时刻的行数, 0 AS 期望 FROM python_wheels WHERE uploaded_at >= '", "::timestamptz;",
+		"SELECT min(uploaded_at) AS uploaded_at最早, max(uploaded_at) AS uploaded_at最晚 FROM python_wheels;"} {
 		if !strings.Contains(verify, want) {
 			t.Errorf("核对脚本里应当有 %q", want)
 		}
@@ -145,7 +157,7 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 			t.Errorf("%s 的 SHA-256 不对：文件是 %s，清单里是 %v", name, sum, files[name])
 		}
 	}
-	// wheel 文件的清单：带表头，每个文件一行，按文件名排序。
+	// wheel 文件的清单：带表头，每个文件一行，按文件名排序；最后一列是版本标签的推送时间（世界时）。
 	zr, err := gzip.NewReader(strings.NewReader(read("python-wheels.tsv.gz")))
 	if err != nil {
 		t.Fatal(err)
@@ -155,15 +167,79 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimRight(string(tsv), "\n"), "\n")
-	if len(lines) != 8 || lines[0] != "name\tversion\tpython_tag\tabi_tag\tplatform_tag\tarch\tfilename" ||
-		lines[1] != "charset-normalizer\t3.4.9\tcp312\tcp312\tohos_aarch64\taarch64\tcharset_normalizer-3.4.9-cp312-cp312-ohos_aarch64.whl" ||
-		lines[2] != "gsd\t5.0.1\tcp311\tabi3\tohos_aarch64\taarch64\tgsd-5.0.1-cp311-abi3-ohos_aarch64.whl" ||
-		lines[7] != "numpy\t2.2.6\tcp315\tcp315\tohos_aarch64\taarch64\tnumpy-2.2.6-cp315-cp315-ohos_aarch64.whl" {
+	if len(lines) != 8 || lines[0] != "name\tversion\tpython_tag\tabi_tag\tplatform_tag\tarch\tfilename\tuploaded_at" ||
+		lines[1] != "charset-normalizer\t3.4.9\tcp312\tcp312\tohos_aarch64\taarch64\tcharset_normalizer-3.4.9-cp312-cp312-ohos_aarch64.whl\t2026-06-01T00:00:00Z" ||
+		lines[2] != "gsd\t5.0.1\tcp311\tabi3\tohos_aarch64\taarch64\tgsd-5.0.1-cp311-abi3-ohos_aarch64.whl\t2026-06-01T00:00:00Z" ||
+		lines[3] != "numpy\t1.26.4\tcp312\tcp312\tohos_aarch64\taarch64\tnumpy-1.26.4-cp312-cp312-ohos_aarch64.whl\t2026-06-02T00:00:00Z" ||
+		lines[7] != "numpy\t2.2.6\tcp315\tcp315\tohos_aarch64\taarch64\tnumpy-2.2.6-cp315-cp315-ohos_aarch64.whl\t2026-06-01T00:00:00Z" {
 		t.Fatalf("wheel 文件的清单不对：%q", lines)
 	}
 	// 输出目录里已经有这些文件时不覆盖。
 	if _, err := RunPythonLoad(context.Background(), f.paths, PythonLoadOptions{OutDir: out}, f.log); err == nil || !strings.Contains(err.Error(), "不覆盖") {
 		t.Fatalf("第二次生成应当拒绝覆盖：%v", err)
+	}
+}
+
+// 没有版本标签推送时间的 wheel 行：装载数据里它的 uploaded_at 是空值，装载时取装载的时刻，行数记在清单里；
+// 推送时间不是带时区的写法、读不出来时不出装载数据，说出是哪个文件。
+func TestPythonLoadPushTimeMissingOrMalformed(t *testing.T) {
+	f := wheelsFixture(t)
+	st, err := OpenStore(f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// numpy 1.26.4 的版本标签没有推送时间；它有一个 wheel 文件。
+	execSQL(t, st.DB(), `UPDATE registry_versions SET push_at = '' WHERE name = '1.26.4'`)
+	out := filepath.Join(t.TempDir(), "out")
+	report, err := RunPythonLoad(context.Background(), f.paths, PythonLoadOptions{OutDir: out}, f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report["python_wheels_without_push_time"] != float64(1) || report["python_wheels_rows"] != float64(7) {
+		t.Fatalf("清单里没有推送时间的行数应当是 1：%v", report)
+	}
+	read := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	load := read("load.sql")
+	for _, want := range []string{
+		"'numpy-1.26.4-cp312-cp312-ohos_aarch64.whl','b1',NULL)",
+		"'numpy-2.2.6-cp312-cp312-ohos_aarch64.whl','a1','2026-06-01T00:00:00Z'::timestamptz)",
+	} {
+		if !strings.Contains(load, want) {
+			t.Errorf("装载脚本里应当有 %q", want)
+		}
+	}
+	if !strings.Contains(read("verify.sql"), "SELECT count(*) AS 写装载时刻的行数, 1 AS 期望 FROM python_wheels") {
+		t.Error("核对脚本第 4 节的期望应当是 1")
+	}
+	zr, err := gzip.NewReader(strings.NewReader(read("python-wheels.tsv.gz")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsv, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tsv), "numpy-1.26.4-cp312-cp312-ohos_aarch64.whl\t\n") ||
+		strings.Contains(string(tsv), "numpy-1.26.4-cp312-cp312-ohos_aarch64.whl\t2026") {
+		t.Error("没有推送时间的文件，清单里 uploaded_at 一列应当是空的")
+	}
+	// 读不出来的写法（没有时区）：不出装载数据，说出是哪个文件，输出目录里不写文件。
+	execSQL(t, st.DB(), `UPDATE registry_versions SET push_at = '2026-06-02 00:00:00' WHERE name = '1.26.4'`)
+	out2 := filepath.Join(t.TempDir(), "out2")
+	_, err = RunPythonLoad(context.Background(), f.paths, PythonLoadOptions{OutDir: out2}, f.log)
+	if err == nil || !strings.Contains(err.Error(), "numpy-1.26.4-cp312-cp312-ohos_aarch64.whl") || !strings.Contains(err.Error(), "不是能认的时间") {
+		t.Fatalf("推送时间读不出来时应当报错并说出文件：%v", err)
+	}
+	if entries, _ := os.ReadDir(out2); len(entries) != 0 {
+		t.Fatalf("报错时不该写文件：%v", entries)
 	}
 }
 
@@ -180,9 +256,9 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	pdb, _ := testPlatformDB(t)
 	execSQL(t, pdb, `INSERT INTO python_packages (name, version, category, status, summary) VALUES
 	    ('numpy', '1.26.4', 'utilities', 'adapted', '平台里的说明'), ('unrelated', '1.0', 'utilities', 'adapted', '')`)
-	execSQL(t, pdb, `INSERT INTO python_wheels (package_id, arch, python_tag, abi_tag, platform_tag, filename, size, sha256)
+	execSQL(t, pdb, `INSERT INTO python_wheels (package_id, arch, python_tag, abi_tag, platform_tag, filename, size, sha256, uploaded_at)
 	    VALUES ((SELECT id FROM python_packages WHERE name = 'unrelated'), 'aarch64', 'cp312', 'cp312', 'ohos_aarch64',
-	            'unrelated-1.0-cp312-cp312-ohos_aarch64.whl', 999, '平台里的值')`)
+	            'unrelated-1.0-cp312-cp312-ohos_aarch64.whl', 999, '平台里的值', '2026-01-01T00:00:00Z')`)
 	before := []int{countSQL(t, pdb, `SELECT count(*) FROM python_packages`), countSQL(t, pdb, `SELECT count(*) FROM python_wheels`)}
 	f := wheelsFixture(t)
 	out := filepath.Join(t.TempDir(), "out")
@@ -253,6 +329,7 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	if strings.Contains(got, "ERROR") || strings.Contains(got, "错误") {
 		t.Errorf("第一次装载的输出里不该有出错的信息：\n%s", got)
 	}
+	loaded := got // 装载的输出（下面核对、撤回的输出另看）
 	if got := countSQL(t, pdb, `SELECT count(*) FROM python_packages WHERE name = 'numpy' AND version = '1.26.4' AND summary = '平台里的说明'`); got != 1 {
 		t.Error("平台里已有的行不应当改")
 	}
@@ -269,6 +346,18 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels WHERE filename <> 'unrelated-1.0-cp312-cp312-ohos_aarch64.whl'
 	    AND (size <> 0 OR arch <> 'aarch64' OR uploaded_at IS NULL)`); got != 0 {
 		t.Error("装载进去的 wheel 行 size 应当是 0、arch 是 aarch64、uploaded_at 有值")
+	}
+	// uploaded_at 是版本标签的推送时间（世界时）：numpy 2.2.6 的四个文件是 2026-06-01，numpy 1.26.4 的那个是 2026-06-02；
+	// 平台里原有的 unrelated 那一行是装载以前写入的，这里是它自己的时间。
+	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels WHERE filename LIKE 'numpy-2.2.6-%' AND uploaded_at = '2026-06-01T00:00:00Z'::timestamptz`); got != 4 {
+		t.Errorf("numpy 2.2.6 的四个 wheel 行的 uploaded_at 应当是版本标签的推送时间，实际 %d 行", got)
+	}
+	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels WHERE filename = 'numpy-1.26.4-cp312-cp312-ohos_aarch64.whl'
+	    AND uploaded_at = '2026-06-02T00:00:00Z'::timestamptz`); got != 1 {
+		t.Error("numpy 1.26.4 的 wheel 行的 uploaded_at 应当是它那个版本标签的推送时间")
+	}
+	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels WHERE filename LIKE 'unrelated%' AND uploaded_at = '2026-01-01T00:00:00Z'::timestamptz`); got != 1 {
+		t.Error("平台里原有的 wheel 行的 uploaded_at 不应当被改")
 	}
 	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels w JOIN python_packages p ON p.id = w.package_id
 	    WHERE p.name = 'numpy' AND p.version = '1.26.4' AND w.filename = 'numpy-1.26.4-cp312-cp312-ohos_aarch64.whl' AND w.sha256 = 'b1'`); got != 1 {
@@ -295,6 +384,17 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	if !strings.Contains(got, "3.12|5|4") || !strings.Contains(got, "3.13|2|2") || !strings.Contains(got, "3.14|2|2") ||
 		!strings.Contains(got, "3.15|2|2") || !strings.Contains(got, "11|10") {
 		t.Errorf("核对脚本的结果不对；输出是：\n%s", got)
+	}
+	// 第 4 节：这次装入的 7 行都有版本标签的推送时间，写装载时刻的行数是 0，与清单相同。
+	if i := strings.Index(got, "写装载时刻的行数|期望"); i < 0 || !strings.Contains(got[i:], "\n0|0\n") {
+		t.Errorf("核对脚本第 4 节的结果不对；输出是：\n%s", got)
+	}
+	if n := strings.Count(loaded, "python_wheels：插入的行里没有版本标签的推送时间、uploaded_at 是装载的时刻|0"); n != 1 {
+		t.Errorf("装载的结果里应当有「写装载时刻的行数」是 0 的一行（实际 %d 处）；输出是：\n%s", n, loaded)
+	}
+	// 最早的是平台里原有的那一行（2026-01-01），最晚的是 numpy 1.26.4 的版本标签的推送时间（2026-06-02）。
+	if !strings.Contains(got, "uploaded_at最早|uploaded_at最晚") || !strings.Contains(got, "2026-01-01") || !strings.Contains(got, "2026-06-02") {
+		t.Errorf("核对脚本第 4 节应当给出 uploaded_at 最早、最晚的值；输出是：\n%s", got)
 	}
 
 	// 再装载一次：台账目录里已经有上一次记下的行，被挡住，两张表不变。

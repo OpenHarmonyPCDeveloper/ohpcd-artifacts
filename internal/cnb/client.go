@@ -309,6 +309,25 @@ func (c *Client) PackageDetail(ctx context.Context, slug, typ, name string) (map
 	return data, nil
 }
 
+// VersionDetail 取一个包的一个版本的详情（版本详情接口：/{仓库名}/-/packages/{类型}/{包名}/{版本}）。
+// 应答的 JSON 原样解码后返回（外面套着 {<类型>: {...}} 时也不去掉），调用的地方自己看里面有什么字段。
+// 接口返回不是 200 时返回 StatusError。
+func (c *Client) VersionDetail(ctx context.Context, slug, typ, name, version string) (any, error) {
+	if !SupportedTypes[typ] {
+		return nil, fmt.Errorf("不支持的仓库类型 %s", typ)
+	}
+	u := fmt.Sprintf("%s/%s/-/packages/%s/%s/%s", c.base(), url.PathEscape(slug), typ, url.PathEscape(name), url.PathEscape(version))
+	body, err := c.get(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	v, err := decodeJSON(body)
+	if err != nil {
+		return nil, fmt.Errorf("版本详情的应答不是 JSON: %w", err)
+	}
+	return v, nil
+}
+
 // GetPackageTags 翻页取一个包的全部版本标签（详情只给前几个，这个接口给全量）。最多 100 页，每页 100 个。
 func (c *Client) GetPackageTags(ctx context.Context, slug, typ, name string) []map[string]any {
 	if !SupportedTypes[typ] {

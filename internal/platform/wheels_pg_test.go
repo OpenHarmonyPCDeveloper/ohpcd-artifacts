@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // python_wheels（只写 Python 两张表的方式）：按文件名插入平台里没有的行，已有的同一文件名的行不改，不删任何行。
@@ -87,6 +88,50 @@ func TestApplyWheelsInsertsOnly(t *testing.T) {
 	}
 	if got := count(t, ctx, db, "python_wheels", "filename = 'numpy-2.2.6-py3-none-ohos_aarch64.whl' AND python_tag = '' AND abi_tag = '' AND sha256 = ''"); got != 1 {
 		t.Fatal("没有值的列应当是空串")
+	}
+}
+
+// python_wheels 的 uploaded_at：写文件所属版本标签的推送时间（换成世界时）；没有推送时间的行取表的默认值（插入的时刻），
+// 行数记在 WithoutPushTime 里；推送时间不是带时区的写法、读不出来时拒绝写，说出是哪个文件，一行也不写。
+func TestApplyWheelsUploadedAt(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	exec(t, db, `INSERT INTO python_packages (name, version, category, status) VALUES ('numpy', '2.2.6', 'utilities', 'adapted')`)
+	before := time.Now().UTC()
+	res, err := ApplyWheels(ctx, db, []WheelRow{
+		{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-cp312-cp312-ohos_aarch64.whl", PlatformTag: "ohos_aarch64",
+			PushAt: "2026-12-17T06:15:17.000+08:00"},
+		{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-cp313-cp313-ohos_aarch64.whl", PlatformTag: "ohos_aarch64", PushAt: "  "},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Inserted != 2 || res.WithoutPushTime != 1 {
+		t.Fatalf("结果不对：%+v", res)
+	}
+	var withPush, withoutPush time.Time
+	if err := db.QueryRowContext(ctx, `SELECT uploaded_at FROM python_wheels WHERE filename = 'numpy-2.2.6-cp312-cp312-ohos_aarch64.whl'`).Scan(&withPush); err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Date(2026, 12, 16, 22, 15, 17, 0, time.UTC); !withPush.Equal(want) {
+		t.Errorf("有推送时间的行：uploaded_at 应当是推送时间换成世界时 %s，实际 %s", want, withPush)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT uploaded_at FROM python_wheels WHERE filename = 'numpy-2.2.6-cp313-cp313-ohos_aarch64.whl'`).Scan(&withoutPush); err != nil {
+		t.Fatal(err)
+	}
+	if withoutPush.Before(before) {
+		t.Errorf("没有推送时间的行：uploaded_at 应当是插入的时刻（不早于 %s），实际 %s", before, withoutPush)
+	}
+	// 读不出来的推送时间：拒绝写，这一批一行也不写。
+	bad := []WheelRow{
+		{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-cp314-cp314-ohos_aarch64.whl", PlatformTag: "ohos_aarch64", PushAt: "2026-12-17 06:15:17"},
+		{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-cp315-cp315-ohos_aarch64.whl", PlatformTag: "ohos_aarch64"},
+	}
+	if _, err := ApplyWheels(ctx, db, bad); err == nil || !strings.Contains(err.Error(), "numpy-2.2.6-cp314-cp314-ohos_aarch64.whl") || !strings.Contains(err.Error(), "不是能认的时间") {
+		t.Fatalf("推送时间读不出来时应当拒绝并说出文件：%v", err)
+	}
+	if got := count(t, ctx, db, "python_wheels", "TRUE"); got != 2 {
+		t.Fatalf("被拒绝的这一批一行也不该写进去，平台里应当还是 2 行，实际 %d 行", got)
 	}
 }
 

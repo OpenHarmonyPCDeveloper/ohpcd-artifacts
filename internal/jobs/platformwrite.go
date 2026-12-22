@@ -169,7 +169,7 @@ func writePlatform(ctx context.Context, cfg config.Config, sec config.Secrets, s
 				continue
 			}
 			log.Info("写了一张平台的表", "table", tg.table, "rows", res.Rows, "inserted", res.Inserted,
-				"skipped", res.Skipped, "without_package", res.WithoutPackage)
+				"skipped", res.Skipped, "without_package", res.WithoutPackage, "without_push_time", res.WithoutPushTime)
 		} else {
 			t, ok := platform.TableByName(tg.table)
 			if !ok {
