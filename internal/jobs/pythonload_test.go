@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -19,6 +21,7 @@ import (
 // 制品仓里有文件但没有这个版本标签的 numpy 9.9.9、gsd（cp311-abi3）、charset-normalizer 两个版本（一个 3.12 的，一个纯 Python 的）。
 // python_packages 5 行；写进 python_wheels 的是 7 个文件（纯 Python 的与没有版本标签的不算）；按设计稿第 8.2 节的七条规则
 // 适配单元 10 个（3.12 四个，3.13、3.14、3.15 各两个），有 wheel 的包 3 个、包版本 4 个。
+// 采集时替身给每个文件一个大小（sizeOf），所以这 7 个文件的大小都是知道的。
 func wheelsFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := newFixture(t)
@@ -42,6 +45,9 @@ func wheelsFixture(t *testing.T) *fixture {
 	return f
 }
 
+// wheelsFixtureSizedVersions 是 wheelsFixture 里有本平台 wheel 文件的版本数：取文件大小时每个版本请求版本详情接口一次。
+const wheelsFixtureSizedVersions = 4
+
 // python-load：从组件库生成装载、核对、撤回三个脚本，清单，wheel 文件的清单。数字与内容照上面的采集结果。
 func TestPythonLoadGeneratesFiles(t *testing.T) {
 	f := wheelsFixture(t)
@@ -51,7 +57,8 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]int{"python_packages_rows": 5, "python_wheels_rows": 7, "units": 10,
-		"packages_with_wheels": 3, "versions_with_wheels": 4, "other_platform_tags": 0, "python_wheels_without_push_time": 0} {
+		"packages_with_wheels": 3, "versions_with_wheels": 4, "other_platform_tags": 0, "python_wheels_without_push_time": 0,
+		"python_wheels_without_size": 0} {
 		if got := report[name].(float64); int(got) != want {
 			t.Errorf("%s：得到 %v，要的是 %d", name, got, want)
 		}
@@ -90,14 +97,16 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 		"INSERT INTO python_packages\n    (name, version, summary,",
 		"ON CONFLICT (name, version) DO NOTHING",
 		"ON CONFLICT (filename) DO NOTHING",
-		"'aarch64', w.python_tag, w.abi_tag, w.platform_tag, w.filename, 0, w.sha256",
+		"'aarch64', w.python_tag, w.abi_tag, w.platform_tag, w.filename, w.size, w.sha256",
 		// uploaded_at 取版本标签的推送时间（世界时）；没有推送时间的行取装载的时刻。
 		"INSERT INTO python_wheels (package_id, arch, python_tag, abi_tag, platform_tag, filename, size, sha256, uploaded_at)",
 		"COALESCE(w.uploaded_at, now())",
-		"sha256 text NOT NULL, uploaded_at timestamptz) ON COMMIT DROP;",
-		"'b1','2026-06-02T00:00:00Z'::timestamptz)",
-		"'a1','2026-06-01T00:00:00Z'::timestamptz)",
+		"sha256 text NOT NULL, size bigint NOT NULL, uploaded_at timestamptz) ON COMMIT DROP;",
+		// 每一行：…、文件名、sha256、大小（字节）、uploaded_at。
+		fmt.Sprintf("'b1',%d,'2026-06-02T00:00:00Z'::timestamptz)", sizeOf("numpy-1.26.4-cp312-cp312-ohos_aarch64.whl")),
+		fmt.Sprintf("'a1',%d,'2026-06-01T00:00:00Z'::timestamptz)", sizeOf("numpy-2.2.6-cp312-cp312-ohos_aarch64.whl")),
 		"python_wheels：插入的行里没有版本标签的推送时间、uploaded_at 是装载的时刻",
+		"python_wheels：插入的行里大小没有取到、size 是 0（表示未知）",
 		"python_wheels 的 uploaded_at 写文件所属版本标签的推送时间",
 		"\\copy ld_pkg_ids TO 'python_packages.inserted.csv' CSV HEADER",
 	} {
@@ -121,7 +130,10 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 		"SELECT count(*) AS 适配单元数, 10 AS 期望 FROM covered",
 		// 第 4 节：uploaded_at 里写装载时刻的行数，期望是清单里的数（这里是 0）。
 		"SELECT count(*) AS 写装载时刻的行数, 0 AS 期望 FROM python_wheels WHERE uploaded_at >= '", "::timestamptz;",
-		"SELECT min(uploaded_at) AS uploaded_at最早, max(uploaded_at) AS uploaded_at最晚 FROM python_wheels;"} {
+		"SELECT min(uploaded_at) AS uploaded_at最早, max(uploaded_at) AS uploaded_at最晚 FROM python_wheels;",
+		// 第 5 节：大小未知的行数，期望是清单里的数（这里是 0）。
+		"SELECT count(*) AS 大小未知的行数, 0 AS 期望 FROM python_wheels WHERE size = 0;",
+		"SELECT count(*) AS 有大小的行数, COALESCE(sum(size), 0)::text AS 大小合计 FROM python_wheels WHERE size <> 0;"} {
 		if !strings.Contains(verify, want) {
 			t.Errorf("核对脚本里应当有 %q", want)
 		}
@@ -157,7 +169,7 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 			t.Errorf("%s 的 SHA-256 不对：文件是 %s，清单里是 %v", name, sum, files[name])
 		}
 	}
-	// wheel 文件的清单：带表头，每个文件一行，按文件名排序；最后一列是版本标签的推送时间（世界时）。
+	// wheel 文件的清单：带表头，每个文件一行，按文件名排序；最后两列是版本标签的推送时间（世界时）与文件的大小。
 	zr, err := gzip.NewReader(strings.NewReader(read("python-wheels.tsv.gz")))
 	if err != nil {
 		t.Fatal(err)
@@ -167,12 +179,23 @@ func TestPythonLoadGeneratesFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimRight(string(tsv), "\n"), "\n")
-	if len(lines) != 8 || lines[0] != "name\tversion\tpython_tag\tabi_tag\tplatform_tag\tarch\tfilename\tuploaded_at" ||
-		lines[1] != "charset-normalizer\t3.4.9\tcp312\tcp312\tohos_aarch64\taarch64\tcharset_normalizer-3.4.9-cp312-cp312-ohos_aarch64.whl\t2026-06-01T00:00:00Z" ||
-		lines[2] != "gsd\t5.0.1\tcp311\tabi3\tohos_aarch64\taarch64\tgsd-5.0.1-cp311-abi3-ohos_aarch64.whl\t2026-06-01T00:00:00Z" ||
-		lines[3] != "numpy\t1.26.4\tcp312\tcp312\tohos_aarch64\taarch64\tnumpy-1.26.4-cp312-cp312-ohos_aarch64.whl\t2026-06-02T00:00:00Z" ||
-		lines[7] != "numpy\t2.2.6\tcp315\tcp315\tohos_aarch64\taarch64\tnumpy-2.2.6-cp315-cp315-ohos_aarch64.whl\t2026-06-01T00:00:00Z" {
-		t.Fatalf("wheel 文件的清单不对：%q", lines)
+	wheelLine := func(name, version, py, abi, filename, at string) string {
+		return strings.Join([]string{name, version, py, abi, "ohos_aarch64", "aarch64", filename, at,
+			strconv.FormatInt(sizeOf(filename), 10)}, "\t")
+	}
+	for i, want := range []string{
+		"name\tversion\tpython_tag\tabi_tag\tplatform_tag\tarch\tfilename\tuploaded_at\tsize",
+		wheelLine("charset-normalizer", "3.4.9", "cp312", "cp312", "charset_normalizer-3.4.9-cp312-cp312-ohos_aarch64.whl", "2026-06-01T00:00:00Z"),
+		wheelLine("gsd", "5.0.1", "cp311", "abi3", "gsd-5.0.1-cp311-abi3-ohos_aarch64.whl", "2026-06-01T00:00:00Z"),
+		wheelLine("numpy", "1.26.4", "cp312", "cp312", "numpy-1.26.4-cp312-cp312-ohos_aarch64.whl", "2026-06-02T00:00:00Z"),
+		wheelLine("numpy", "2.2.6", "cp312", "cp312", "numpy-2.2.6-cp312-cp312-ohos_aarch64.whl", "2026-06-01T00:00:00Z"),
+		wheelLine("numpy", "2.2.6", "cp313", "cp313", "numpy-2.2.6-cp313-cp313-ohos_aarch64.whl", "2026-06-01T00:00:00Z"),
+		wheelLine("numpy", "2.2.6", "cp314", "cp314", "numpy-2.2.6-cp314-cp314-ohos_aarch64.whl", "2026-06-01T00:00:00Z"),
+		wheelLine("numpy", "2.2.6", "cp315", "cp315", "numpy-2.2.6-cp315-cp315-ohos_aarch64.whl", "2026-06-01T00:00:00Z"),
+	} {
+		if len(lines) != 8 || lines[i] != want {
+			t.Fatalf("wheel 文件的清单第 %d 行不对：\n 得到 %q\n 要是 %q", i, lines, want)
+		}
 	}
 	// 输出目录里已经有这些文件时不覆盖。
 	if _, err := RunPythonLoad(context.Background(), f.paths, PythonLoadOptions{OutDir: out}, f.log); err == nil || !strings.Contains(err.Error(), "不覆盖") {
@@ -209,8 +232,10 @@ func TestPythonLoadPushTimeMissingOrMalformed(t *testing.T) {
 	}
 	load := read("load.sql")
 	for _, want := range []string{
-		"'numpy-1.26.4-cp312-cp312-ohos_aarch64.whl','b1',NULL)",
-		"'numpy-2.2.6-cp312-cp312-ohos_aarch64.whl','a1','2026-06-01T00:00:00Z'::timestamptz)",
+		// 没有推送时间的行：uploaded_at 是空值；大小照写。
+		fmt.Sprintf("'numpy-1.26.4-cp312-cp312-ohos_aarch64.whl','b1',%d,NULL)", sizeOf("numpy-1.26.4-cp312-cp312-ohos_aarch64.whl")),
+		fmt.Sprintf("'numpy-2.2.6-cp312-cp312-ohos_aarch64.whl','a1',%d,'2026-06-01T00:00:00Z'::timestamptz)",
+			sizeOf("numpy-2.2.6-cp312-cp312-ohos_aarch64.whl")),
 	} {
 		if !strings.Contains(load, want) {
 			t.Errorf("装载脚本里应当有 %q", want)
@@ -227,7 +252,8 @@ func TestPythonLoadPushTimeMissingOrMalformed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(tsv), "numpy-1.26.4-cp312-cp312-ohos_aarch64.whl\t\n") ||
+	// 没有推送时间的文件：清单里 uploaded_at 一列是空的，后面的大小照写。
+	if !strings.Contains(string(tsv), fmt.Sprintf("numpy-1.26.4-cp312-cp312-ohos_aarch64.whl\t\t%d\n", sizeOf("numpy-1.26.4-cp312-cp312-ohos_aarch64.whl"))) ||
 		strings.Contains(string(tsv), "numpy-1.26.4-cp312-cp312-ohos_aarch64.whl\t2026") {
 		t.Error("没有推送时间的文件，清单里 uploaded_at 一列应当是空的")
 	}
@@ -240,6 +266,53 @@ func TestPythonLoadPushTimeMissingOrMalformed(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(out2); len(entries) != 0 {
 		t.Fatalf("报错时不该写文件：%v", entries)
+	}
+}
+
+// 大小没有取到的 wheel 文件（组件库里是空值）：装载数据里它的大小写 0（表示未知），行数记在清单里；
+// 核对脚本第 5 节的期望是这个数。
+func TestPythonLoadSizeMissing(t *testing.T) {
+	f := wheelsFixture(t)
+	st, err := OpenStore(f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	execSQL(t, st.DB(), `UPDATE registry_files SET size = NULL WHERE filename = 'gsd-5.0.1-cp311-abi3-ohos_aarch64.whl'`)
+	out := filepath.Join(t.TempDir(), "out")
+	report, err := RunPythonLoad(context.Background(), f.paths, PythonLoadOptions{OutDir: out}, f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report["python_wheels_without_size"] != float64(1) || report["python_wheels_rows"] != float64(7) {
+		t.Fatalf("清单里大小没有取到的行数应当是 1：%v", report)
+	}
+	read := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if load := read("load.sql"); !strings.Contains(load, "'gsd-5.0.1-cp311-abi3-ohos_aarch64.whl','d1',0,'2026-06-01T00:00:00Z'::timestamptz)") ||
+		!strings.Contains(load, fmt.Sprintf("'numpy-2.2.6-cp312-cp312-ohos_aarch64.whl','a1',%d,'2026-06-01T00:00:00Z'::timestamptz)",
+			sizeOf("numpy-2.2.6-cp312-cp312-ohos_aarch64.whl"))) {
+		t.Error("装载脚本里没有取到大小的行应当写 0，取到的行写大小")
+	}
+	if !strings.Contains(read("verify.sql"), "SELECT count(*) AS 大小未知的行数, 1 AS 期望 FROM python_wheels WHERE size = 0;") {
+		t.Error("核对脚本第 5 节的期望应当是 1")
+	}
+	zr, err := gzip.NewReader(strings.NewReader(read("python-wheels.tsv.gz")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsv, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tsv), "gsd-5.0.1-cp311-abi3-ohos_aarch64.whl\t2026-06-01T00:00:00Z\t0\n") {
+		t.Error("没有取到大小的文件，清单里 size 一列应当是 0")
 	}
 }
 
@@ -344,8 +417,13 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 		t.Fatal("不带参数的撤回被挡住以后表不应当变")
 	}
 	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels WHERE filename <> 'unrelated-1.0-cp312-cp312-ohos_aarch64.whl'
-	    AND (size <> 0 OR arch <> 'aarch64' OR uploaded_at IS NULL)`); got != 0 {
-		t.Error("装载进去的 wheel 行 size 应当是 0、arch 是 aarch64、uploaded_at 有值")
+	    AND (arch <> 'aarch64' OR uploaded_at IS NULL)`); got != 0 {
+		t.Error("装载进去的 wheel 行 arch 应当是 aarch64、uploaded_at 有值")
+	}
+	// size 是组件库里的大小（字节）。
+	if got := countSQL(t, pdb, fmt.Sprintf(`SELECT count(*) FROM python_wheels WHERE filename = 'numpy-1.26.4-cp312-cp312-ohos_aarch64.whl' AND size = %d`,
+		sizeOf("numpy-1.26.4-cp312-cp312-ohos_aarch64.whl"))); got != 1 {
+		t.Error("装载进去的 wheel 行的 size 应当是组件库里的大小")
 	}
 	// uploaded_at 是版本标签的推送时间（世界时）：numpy 2.2.6 的四个文件是 2026-06-01，numpy 1.26.4 的那个是 2026-06-02；
 	// 平台里原有的 unrelated 那一行是装载以前写入的，这里是它自己的时间。
@@ -391,6 +469,23 @@ func TestPythonLoadScriptsRoundTrip(t *testing.T) {
 	}
 	if n := strings.Count(loaded, "python_wheels：插入的行里没有版本标签的推送时间、uploaded_at 是装载的时刻|0"); n != 1 {
 		t.Errorf("装载的结果里应当有「写装载时刻的行数」是 0 的一行（实际 %d 处）；输出是：\n%s", n, loaded)
+	}
+	if n := strings.Count(loaded, "python_wheels：插入的行里大小没有取到、size 是 0（表示未知）|0"); n != 1 {
+		t.Errorf("装载的结果里应当有「大小没有取到的行数」是 0 的一行（实际 %d 处）；输出是：\n%s", n, loaded)
+	}
+	// 第 5 节：这次装入的 7 行都有大小，大小未知的行数是 0，与清单相同；有大小的是 8 行（加上平台里原有的 unrelated 那一行），
+	// 合计是 7 个文件的大小加平台里原有那一行的 999。
+	sum := 999
+	for _, fn := range []string{"charset_normalizer-3.4.9-cp312-cp312-ohos_aarch64.whl", "gsd-5.0.1-cp311-abi3-ohos_aarch64.whl",
+		"numpy-1.26.4-cp312-cp312-ohos_aarch64.whl", "numpy-2.2.6-cp312-cp312-ohos_aarch64.whl", "numpy-2.2.6-cp313-cp313-ohos_aarch64.whl",
+		"numpy-2.2.6-cp314-cp314-ohos_aarch64.whl", "numpy-2.2.6-cp315-cp315-ohos_aarch64.whl"} {
+		sum += int(sizeOf(fn))
+	}
+	if i := strings.Index(got, "大小未知的行数|期望"); i < 0 || !strings.Contains(got[i:], "\n0|0\n") {
+		t.Errorf("核对脚本第 5 节的结果不对；输出是：\n%s", got)
+	}
+	if !strings.Contains(got, fmt.Sprintf("有大小的行数|大小合计\n8|%d\n", sum)) {
+		t.Errorf("核对脚本第 5 节应当给出有大小的行数与合计（8 行，合计 %d）；输出是：\n%s", sum, got)
 	}
 	// 最早的是平台里原有的那一行（2026-01-01），最晚的是 numpy 1.26.4 的版本标签的推送时间（2026-06-02）。
 	if !strings.Contains(got, "uploaded_at最早|uploaded_at最晚") || !strings.Contains(got, "2026-01-01") || !strings.Contains(got, "2026-06-02") {

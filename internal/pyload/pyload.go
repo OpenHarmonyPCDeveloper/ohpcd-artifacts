@@ -9,15 +9,16 @@
 //	              python_wheels 的 uploaded_at 里写装载时刻的行数。
 //	rollback.sql  撤回脚本（用 psql 执行）：按台账删除装载时插入的行，先删 python_wheels、后删 python_packages。
 //	              台账里的行已经不在或已经变了，或者有别的 wheel 行指向这次装入的包版本时，不撤回。
-//	manifest.json 清单：行数、期望的适配单元数、没有版本标签推送时间的 wheel 行数、各个文件的 SHA-256。
-//	python-wheels.tsv.gz  这次要写进 python_wheels 的每个文件一行（包名、版本、两个标记、平台标记、编号、文件名、版本标签的推送时间）。
+//	manifest.json 清单：行数、期望的适配单元数、没有版本标签推送时间的 wheel 行数、大小未知的 wheel 行数、各个文件的 SHA-256。
+//	python-wheels.tsv.gz  这次要写进 python_wheels 的每个文件一行（包名、版本、两个标记、平台标记、编号、文件名、版本标签的推送时间、文件的大小）。
 //
 // 装载与撤回脚本运行时都要带两个参数：-v target=production（装进生产的库）或 target=rehearsal（演练），-v ledger_dir=<台账目录>。
 // 有一个不带或不对时不做任何事。台账文件（python_packages.inserted.csv、python_wheels.inserted.csv）写在台账目录里：
 // 目录要事先建好，运行 psql 的用户要能在里面写文件；撤回时用装载时的那个目录。一次装载用一个目录——目录里已经有台账的行时
 // 装载脚本不装。按生产的参数运行装载脚本时，装载以前 python_wheels 必须是空的（生产上量到的是 0 行）。
 //
-// python_wheels 的 size 写 0，表示未知（《制品数据发布格式 约定》第 3.6 节）。uploaded_at 写文件所属版本标签的推送时间
+// python_wheels 的 size 写组件库里的文件大小（字节，取自制品仓的「版本详情」接口）；没有取到时写 0，表示未知
+// （《制品数据发布格式 约定》第 3.6 节），行数记在清单的 python_wheels_without_size 里。uploaded_at 写文件所属版本标签的推送时间
 // （组件库 registry_versions.push_at，换成世界时；架构会话第 49 条、第 51 条）；没有推送时间的行取装载的时刻，
 // 行数记在清单的 python_wheels_without_push_time 里。
 package pyload
@@ -33,6 +34,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,9 +78,11 @@ type Manifest struct {
 	VersionsWithWheels int            `json:"versions_with_wheels"` // 有本平台 wheel 的包版本数
 	OtherPlatformTags  int            `json:"other_platform_tags"`  // 平台标记不是 ohos_aarch64 的行数
 	// WheelsWithoutPushTime 是没有版本标签推送时间的 wheel 行数（这些行的 uploaded_at 是装载的时刻）。
-	WheelsWithoutPushTime int               `json:"python_wheels_without_push_time"`
-	LedgerFiles           []string          `json:"ledger_files"` // 装载时写在当前目录里的两个台账文件
-	Files                 map[string]string `json:"files_sha256"` // 文件名 → SHA-256
+	WheelsWithoutPushTime int `json:"python_wheels_without_push_time"`
+	// WheelsWithoutSize 是大小没有取到的 wheel 行数（这些行的 size 是 0，表示未知）。
+	WheelsWithoutSize int               `json:"python_wheels_without_size"`
+	LedgerFiles       []string          `json:"ledger_files"` // 装载时写在当前目录里的两个台账文件
+	Files             map[string]string `json:"files_sha256"` // 文件名 → SHA-256
 }
 
 // Generate 从组件库生成全部文件，返回清单。
@@ -135,6 +139,9 @@ func Generate(ctx context.Context, st *store.Store, opts Options) (*Manifest, er
 			uploaded[i] = tm
 		} else {
 			m.WheelsWithoutPushTime++
+		}
+		if !w.Known || w.Size <= 0 {
+			m.WheelsWithoutSize++
 		}
 	}
 	for _, u := range unitRows(wheels) {
@@ -319,7 +326,7 @@ func loadSQL(generatedAt string, pkgs []platform.Row, cols []string, wheels []pl
 --   台账目录要事先建好，运行 psql 的用户要能在里面写文件：装载时把实际插入的行记进两个台账文件，撤回时只删这些行。
 --   一次装载用一个台账目录：目录里已经有台账的行时不装；上一次装载撤回以后换一个目录。
 -- 做什么：只插入。python_packages 按包名与版本、python_wheels 按文件名，平台里已经有同一键的行时不插入、不改它，不删任何行。
---   一个事务；任何一步出错就整体撤回，平台的表不变。python_wheels 的 size 写 0，表示未知。
+--   一个事务；任何一步出错就整体撤回，平台的表不变。python_wheels 的 size 写文件的大小（字节），没有取到时写 0，表示未知。
 --   python_wheels 的 uploaded_at 写文件所属版本标签的推送时间；没有推送时间的行写装载的时刻（结果里给出这样的行数）。
 --   包版本不在 python_packages 里的 wheel 文件不写（装载以后它也不在），行数在结果里。
 -- 做完：把实际插入的行记进当前目录里的两个台账文件（撤回脚本 rollback.sql 只删这些行），并打印「这一次的结果」。
@@ -370,7 +377,7 @@ DROP TABLE ld_seen_wheel;
 	b.WriteString(`
 CREATE TEMP TABLE ld_wheels (
     name text NOT NULL, version text NOT NULL, python_tag text NOT NULL, abi_tag text NOT NULL,
-    platform_tag text NOT NULL, filename text PRIMARY KEY, sha256 text NOT NULL, uploaded_at timestamptz) ON COMMIT DROP;
+    platform_tag text NOT NULL, filename text PRIMARY KEY, sha256 text NOT NULL, size bigint NOT NULL, uploaded_at timestamptz) ON COMMIT DROP;
 `)
 	for start := 0; start < len(wheels); start += rowsPerInsert {
 		end := min(start+rowsPerInsert, len(wheels))
@@ -379,7 +386,7 @@ CREATE TEMP TABLE ld_wheels (
 			if i > 0 {
 				b.WriteString(",\n")
 			}
-			vals := make([]string, 0, 8)
+			vals := make([]string, 0, 9)
 			for _, p := range []struct{ col, val string }{
 				{"name", w.Name}, {"version", w.Version}, {"python_tag", w.PythonTag}, {"abi_tag", w.ABITag},
 				{"platform_tag", w.PlatformTag}, {"filename", w.Filename}, {"sha256", w.SHA256},
@@ -390,6 +397,12 @@ CREATE TEMP TABLE ld_wheels (
 				}
 				vals = append(vals, v)
 			}
+			// size：没有取到时写 0（表示未知）。
+			size := w.Size
+			if !w.Known || size <= 0 {
+				size = 0
+			}
+			vals = append(vals, strconv.FormatInt(size, 10))
 			v, err := platform.Literal("python_wheels", "uploaded_at", uploaded[start+i])
 			if err != nil {
 				return "", fmt.Errorf("wheel 文件 %s: %w", w.Filename, err)
@@ -408,11 +421,11 @@ WITH ins AS (
 SELECT id, name, version FROM ins;
 
 -- 2. python_wheels：只插入平台里没有的文件名；package_id 按包名与版本在 python_packages 里找；
---    uploaded_at 没有版本标签的推送时间时取装载的时刻（now()）。
+--    size 写文件的大小（字节），没有取到时是 0（表示未知）；uploaded_at 没有版本标签的推送时间时取装载的时刻（now()）。
 CREATE TEMP TABLE ld_wheel_ids ON COMMIT DROP AS
 WITH ins AS (
   INSERT INTO python_wheels (package_id, arch, python_tag, abi_tag, platform_tag, filename, size, sha256, uploaded_at)
-    SELECT p.id, 'aarch64', w.python_tag, w.abi_tag, w.platform_tag, w.filename, 0, w.sha256, COALESCE(w.uploaded_at, now())
+    SELECT p.id, 'aarch64', w.python_tag, w.abi_tag, w.platform_tag, w.filename, w.size, w.sha256, COALESCE(w.uploaded_at, now())
     FROM ld_wheels w JOIN python_packages p ON p.name = w.name AND p.version = w.version
     ON CONFLICT (filename) DO NOTHING
   RETURNING id, filename)
@@ -434,6 +447,8 @@ SELECT * FROM (
                     WHERE p.id IS NULL)::text
   UNION ALL SELECT 'python_wheels：插入的行里没有版本标签的推送时间、uploaded_at 是装载的时刻',
                    (SELECT count(*) FROM ld_wheel_ids i JOIN ld_wheels w ON w.filename = i.filename WHERE w.uploaded_at IS NULL)::text
+  UNION ALL SELECT 'python_wheels：插入的行里大小没有取到、size 是 0（表示未知）',
+                   (SELECT count(*) FROM ld_wheel_ids i JOIN ld_wheels w ON w.filename = i.filename WHERE w.size = 0)::text
 ) r;
 
 -- 4. 记台账：把实际插入的行写进台账目录里的两个台账文件（提交以前写；写不成时整个事务撤回，什么都没有装进去）。
@@ -468,12 +483,12 @@ covered AS (
 // verifySQL 生成核对脚本（只读）。
 func verifySQL(generatedAt string, m *Manifest) (string, error) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "-- 核对脚本（只读）：装进 Python 两张表以后核对行数、适配单元数与 uploaded_at。由 ohpcd-artifacts python-load 生成（%s）。\n", generatedAt)
+	fmt.Fprintf(&b, "-- 核对脚本（只读）：装进 Python 两张表以后核对行数、适配单元数、uploaded_at 与 size。由 ohpcd-artifacts python-load 生成（%s）。\n", generatedAt)
 	b.WriteString(`-- 用法：psql -X -v ON_ERROR_STOP=1 -d <平台的库> -f verify.sql
 -- 第 2 节的「期望」是这次的数据按设计稿第 8.2 节的七条规则算出来的数。平台的 python_wheels 里在装载以前没有别的行时，
 -- 装载以后「适配单元数」应当与「期望」相同；装载以前就有别的行时，两列的差是那些行算出来的数。
 -- 第 3 节是「验证通过」与「合计」的参考数（与网站相同的算法，架构会话第 43 条）；网站的实现以平台门户会话的为准。
--- 第 4 节是 python_wheels 的 uploaded_at。
+-- 第 4 节是 python_wheels 的 uploaded_at，第 5 节是 python_wheels 的 size。
 \set ON_ERROR_STOP on
 SET client_encoding = 'UTF8';
 BEGIN READ ONLY;
@@ -515,8 +530,15 @@ CROSS JOIN (%s
 SELECT count(*) AS 写装载时刻的行数, %d AS 期望 FROM python_wheels WHERE uploaded_at >= '%s'::timestamptz;
 --    平台里全部 wheel 行的 uploaded_at 最早、最晚的值。
 SELECT min(uploaded_at) AS uploaded_at最早, max(uploaded_at) AS uploaded_at最晚 FROM python_wheels;
+
+-- 5. python_wheels 的 size：大小没有取到的行（size 是 0，表示未知）。
+--    「期望」是清单里的 python_wheels_without_size，只算这次装入的行。平台的 python_wheels 里在装载以前就有别的行时，
+--    那些行里 size 是 0 的也数在这里面：两列的差是那些行的数目（这个脚本不带台账，分不出哪些行是这次装入的）。
+SELECT count(*) AS 大小未知的行数, %d AS 期望 FROM python_wheels WHERE size = 0;
+--    这次装入的行以外的核对：有文件大小的行数与大小的合计。
+SELECT count(*) AS 有大小的行数, COALESCE(sum(size), 0)::text AS 大小合计 FROM python_wheels WHERE size <> 0;
 ROLLBACK;
-`, unitsCTE, strings.Join(expected, ", "), unitsCTE, m.Units, unitsCTE, m.WheelsWithoutPushTime, generatedAt)
+`, unitsCTE, strings.Join(expected, ", "), unitsCTE, m.Units, unitsCTE, m.WheelsWithoutPushTime, generatedAt, m.WheelsWithoutSize)
 	return b.String(), nil
 }
 
@@ -583,10 +605,10 @@ COMMIT;
 }
 
 // fixtureTSV 写出每个 wheel 文件一行：包名、版本、python_tag、abi_tag、platform_tag、arch、文件名、uploaded_at（版本标签的推送时间，
-// 世界时；没有时是空）；制表符分隔、带表头，压缩。
+// 世界时；没有时是空）、size（文件的大小，字节；没有取到时是 0）；制表符分隔、带表头，压缩。
 func fixtureTSV(wheels []platform.WheelRow, uploaded []any) ([]byte, error) {
 	var text strings.Builder
-	text.WriteString("name\tversion\tpython_tag\tabi_tag\tplatform_tag\tarch\tfilename\tuploaded_at\n")
+	text.WriteString("name\tversion\tpython_tag\tabi_tag\tplatform_tag\tarch\tfilename\tuploaded_at\tsize\n")
 	for i, w := range wheels {
 		for _, s := range []string{w.Name, w.Version, w.PythonTag, w.ABITag, w.PlatformTag, w.Filename} {
 			if strings.ContainsAny(s, "\t\n\r") {
@@ -597,7 +619,12 @@ func fixtureTSV(wheels []platform.WheelRow, uploaded []any) ([]byte, error) {
 		if tm, ok := uploaded[i].(time.Time); ok {
 			at = tm.UTC().Format("2006-01-02T15:04:05Z")
 		}
-		text.WriteString(w.Name + "\t" + w.Version + "\t" + w.PythonTag + "\t" + w.ABITag + "\t" + w.PlatformTag + "\taarch64\t" + w.Filename + "\t" + at + "\n")
+		size := int64(0)
+		if w.Known && w.Size > 0 {
+			size = w.Size
+		}
+		text.WriteString(w.Name + "\t" + w.Version + "\t" + w.PythonTag + "\t" + w.ABITag + "\t" + w.PlatformTag + "\taarch64\t" + w.Filename + "\t" + at +
+			"\t" + strconv.FormatInt(size, 10) + "\n")
 	}
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)

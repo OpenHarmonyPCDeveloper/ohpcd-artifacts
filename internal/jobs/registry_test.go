@@ -11,11 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/store"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/wheel"
 )
 
 // fixture 是一次测试用的替身服务与数据目录。
@@ -30,27 +33,78 @@ type fixture struct {
 	authSeen   bool
 	listStatus int // 不是 0 时列包接口用这个状态码应答
 
-	versionDetailCalls   int  // 版本详情接口被调用的次数
-	versionDetailMissing bool // 版本详情接口回答 404
+	versionDetailCalls  atomic.Int64     // 版本详情接口被调用的次数（取文件大小时有几个请求同时进行）
+	sizes               map[string]int64 // 文件名 → 版本详情接口应答里的大小；没有给时用 sizeOf 算
+	noSize              map[string]bool  // 版本详情接口应答里不带 size 的文件名
+	versionDetailStatus map[string]int   // 「包名@版本」→ 版本详情接口回答的状态码（不是 0 时不给应答）
+	versionDetailBare   map[string]bool  // 「包名@版本」→ 版本详情接口的应答里没有 files
 }
 
+var pageFileRe = regexp.MustCompile(`>([^<]+)</a>`)
+
+// pageFiles 列出一个文件列表页上的全部文件名。
+func pageFiles(page string) []string {
+	var out []string
+	for _, m := range pageFileRe.FindAllStringSubmatch(page, -1) {
+		out = append(out, m[1])
+	}
+	return out
+}
+
+// sizeOf 是替身给一个文件的大小：没有另外给定时按文件名的长度算（各个文件不相同）。
+func sizeOf(filename string) int64 {
+	return int64(1000 + len(filename))
+}
+
+// calls 是版本详情接口到目前为止被调用的次数。
+func (f *fixture) calls() int { return int(f.versionDetailCalls.Load()) }
+
 func newFixture(t *testing.T) *fixture {
-	f := &fixture{pages: map[string]string{}, missing: map[string]bool{}, log: slog.New(slog.NewTextHandler(&strings.Builder{}, nil))}
+	f := &fixture{pages: map[string]string{}, missing: map[string]bool{}, sizes: map[string]int64{}, noSize: map[string]bool{},
+		versionDetailStatus: map[string]int{}, versionDetailBare: map[string]bool{}, log: slog.New(slog.NewTextHandler(&strings.Builder{}, nil))}
 	f.cnb = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _, f.authSeen = r.BasicAuth()
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		name := parts[len(parts)-1]
-		// 版本详情：/<组>/pypi/-/packages/pypi/<包名>/-/tag/<版本>。应答里的值都是编的，记录里不应当出现它们。
+		// 版本详情：/<组>/pypi/-/packages/pypi/<包名>/-/tag/<版本>。
+		// 应答里的 files 是这个包的文件列表页上属于这个版本的文件，大小取自 sizes（没有给时按 sizeOf 算）。
+		// 应答里其余的值都是编的（记字段形状的测试看它们的类型），记录里不应当出现它们。
 		if len(parts) == 9 && parts[2] == "-" && parts[3] == "packages" && parts[6] == "-" && parts[7] == "tag" {
-			f.versionDetailCalls++
-			if f.versionDetailMissing {
-				w.WriteHeader(http.StatusNotFound)
+			f.versionDetailCalls.Add(1)
+			pkg, version := parts[5], parts[8]
+			key := pkg + "@" + version
+			if status := f.versionDetailStatus[key]; status != 0 {
+				w.WriteHeader(status)
 				return
 			}
-			w.Write([]byte(`{"pypi": {"name": "VALUE-PKG", "version": "VALUE-VER", "created_at": "2001-01-01T00:00:00+08:00",
-			  "tags": [{"name": "VALUE-TAG", "last_pusher": {"nickname": "VALUE-NICK", "push_at": "2001-01-02T00:00:00+08:00"}}],
-			  "files": [{"name": "VALUE-FILE-1", "size": 12345678, "sha256": "VALUE-SHA", "created_at": "2001-01-03T00:00:00+08:00"},
-			            {"name": "VALUE-FILE-2", "size": 1}]}}`))
+			detail := map[string]any{
+				"name": "VALUE-PKG", "version": "VALUE-VER", "created_at": "2001-01-01T00:00:00+08:00",
+				"tags": []any{map[string]any{"name": "VALUE-TAG", "last_pusher": map[string]any{"nickname": "VALUE-NICK", "push_at": "2001-01-02T00:00:00+08:00"}}},
+			}
+			if !f.versionDetailBare[key] {
+				var files []map[string]any
+				for _, fn := range pageFiles(f.pages[pkg]) {
+					if wheel.ParseFilename(fn).Version != version {
+						continue
+					}
+					item := map[string]any{"name": fn}
+					if !f.noSize[fn] {
+						size, ok := f.sizes[fn]
+						if !ok {
+							size = sizeOf(fn)
+						}
+						item["size"] = size
+					}
+					if len(files) == 0 {
+						// 第一项多带两个字段：记字段形状的测试核对「只在部分项里有的字段」。
+						item["sha256"], item["created_at"] = "VALUE-SHA", "2001-01-03T00:00:00+08:00"
+					}
+					files = append(files, item)
+				}
+				detail["files"] = files
+			}
+			b, _ := json.Marshal(map[string]any{"pypi": detail})
+			w.Write(b)
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/-/packages") {
@@ -172,6 +226,10 @@ func TestRunRegistryEndToEnd(t *testing.T) {
 	if details.Files.Checked != 3 || details.Files.Failed != 0 || details.Files.WithoutTag != 1 {
 		t.Errorf("取文件列表页的统计不对：%+v", details.Files)
 	}
+	// 取文件大小：有本平台 wheel 文件的 4 个版本各取到一次。
+	if !reflect.DeepEqual(details.Sizes, SizesStats{Fetched: 4}) {
+		t.Errorf("取文件大小的统计不对：%+v", details.Sizes)
+	}
 
 	// 运行记录与状态文件都写了。
 	st, err := OpenStore(f.paths)
@@ -215,6 +273,10 @@ func TestRunRegistryEndToEnd(t *testing.T) {
 		UnitsByRuntime: map[string]int{"3.12": 3, "3.13": 1, "3.14": 1, "3.15": 1}}
 	if !reflect.DeepEqual(*details.Counts, want2) {
 		t.Errorf("去掉 gsd 以后：\n 得到 %+v\n 要是 %+v", *details.Counts, want2)
+	}
+	// 大小都取过、推送时间没有变：这一次不请求版本详情接口。
+	if !reflect.DeepEqual(details.Sizes, SizesStats{}) || f.calls() != 1+4 {
+		t.Errorf("第二次运行不应当再取文件大小：%+v，调用了 %d 次", details.Sizes, f.calls())
 	}
 	var listed int
 	if err := st.DB().QueryRow(`SELECT listed FROM registry_packages WHERE name = 'gsd'`).Scan(&listed); err != nil || listed != 0 {
@@ -284,13 +346,17 @@ func TestRunRegistrySkipsFilesOnDemand(t *testing.T) {
 	if details.Files.Checked != 1 || details.Counts.Units != 1 {
 		t.Fatalf("第一次运行：%+v %+v", details.Files, details.Counts)
 	}
-	// 要求不取文件列表页：库里已有的文件照旧计入。
+	if !reflect.DeepEqual(details.Sizes, SizesStats{Fetched: 1}) || f.calls() != 1+1 {
+		t.Fatalf("第一次运行应当取一次文件大小（另有一次是记字段形状）：%+v，调用了 %d 次", details.Sizes, f.calls())
+	}
+	// 要求不取文件列表页：库里已有的文件照旧计入，也不取文件大小。
 	_, details, err = RunRegistry(context.Background(), f.config(), sec, f.paths, RegistryOptions{SkipFiles: true}, f.log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if details.Files.Checked != 0 || details.Files.Skipped != 0 || details.Counts.Units != 1 {
-		t.Errorf("不取文件列表页时应当沿用已有的文件：%+v %+v", details.Files, details.Counts)
+	if details.Files.Checked != 0 || details.Files.Skipped != 0 || details.Counts.Units != 1 ||
+		!reflect.DeepEqual(details.Sizes, SizesStats{}) || f.calls() != 1+1 {
+		t.Errorf("不取文件列表页时应当沿用已有的文件、不取文件大小：%+v %+v，调用了 %d 次", details.Files, details.Sizes, f.calls())
 	}
 	// 页面取不到（404）：保留上一轮的文件，记成没取到，适配单元的数字不变。
 	delete(f.pages, "numpy")

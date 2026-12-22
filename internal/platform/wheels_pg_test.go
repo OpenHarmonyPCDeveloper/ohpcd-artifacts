@@ -9,8 +9,8 @@ import (
 )
 
 // python_wheels（只写 Python 两张表的方式）：按文件名插入平台里没有的行，已有的同一文件名的行不改，不删任何行。
-// size 写 0（表示未知），编号为 aarch64；没有值的 python_tag、abi_tag 写空串；包名与版本在 python_packages 里
-// 找不到的行跳过并计数（WithoutPackage）；同一个文件名只写一行。
+// size 写组件库里的大小，没有取到时写 0（表示未知，计入 WithoutSize），编号为 aarch64；没有值的 python_tag、abi_tag 写空串；
+// 包名与版本在 python_packages 里找不到的行跳过并计数（WithoutPackage）；同一个文件名只写一行。
 func TestApplyWheelsInsertsOnly(t *testing.T) {
 	ctx := context.Background()
 	db := testDB(t)
@@ -20,9 +20,12 @@ func TestApplyWheelsInsertsOnly(t *testing.T) {
 	    VALUES ((SELECT id FROM python_packages WHERE name = 'gsd' AND version = '5.0.1'), 'aarch64', 'cp311', 'abi3',
 	            'ohos_aarch64', 'gsd-5.0.1-cp311-abi3-ohos_aarch64.whl', 123, '平台里的值')`)
 	wheels := []WheelRow{
-		{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-cp312-cp312-ohos_aarch64.whl", PythonTag: "cp312", ABITag: "cp312", PlatformTag: "ohos_aarch64", SHA256: "a1"},
-		{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-cp313-cp313-ohos_aarch64.whl", PythonTag: "cp313", ABITag: "cp313", PlatformTag: "ohos_aarch64", SHA256: "a2"},
-		{Name: "gsd", Version: "5.0.1", Filename: "gsd-5.0.1-cp311-abi3-ohos_aarch64.whl", PythonTag: "cp311", ABITag: "abi3", PlatformTag: "ohos_aarch64", SHA256: "这一次的值"},
+		{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-cp312-cp312-ohos_aarch64.whl", PythonTag: "cp312", ABITag: "cp312", PlatformTag: "ohos_aarch64", SHA256: "a1",
+			Size: 160460, Known: true},
+		{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-cp313-cp313-ohos_aarch64.whl", PythonTag: "cp313", ABITag: "cp313", PlatformTag: "ohos_aarch64", SHA256: "a2",
+			Size: 178744, Known: true},
+		{Name: "gsd", Version: "5.0.1", Filename: "gsd-5.0.1-cp311-abi3-ohos_aarch64.whl", PythonTag: "cp311", ABITag: "abi3", PlatformTag: "ohos_aarch64", SHA256: "这一次的值",
+			Size: 200000, Known: true},
 		{Name: "no-such-pkg", Version: "1.0", Filename: "no_such_pkg-1.0-cp312-cp312-ohos_aarch64.whl", PythonTag: "cp312", ABITag: "cp312", PlatformTag: "ohos_aarch64", SHA256: "x"},
 		{Name: "numpy", Version: "1.26.4", Filename: "numpy-1.26.4-cp312-cp312-ohos_aarch64.whl", PlatformTag: "ohos_aarch64"},
 		{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-cp312-cp312-ohos_aarch64.whl", PythonTag: "cp312", ABITag: "cp312", PlatformTag: "ohos_aarch64", SHA256: "重复的一行"},
@@ -32,7 +35,7 @@ func TestApplyWheelsInsertsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Table != "python_wheels" || res.Rows != 5 || res.Inserted != 3 || res.Skipped != 1 || res.WithoutPackage != 1 ||
+	if res.Table != "python_wheels" || res.Rows != 5 || res.Inserted != 3 || res.Skipped != 1 || res.WithoutPackage != 1 || res.WithoutSize != 1 ||
 		res.Deleted != 0 || res.DeleteSkipped != "只插入，不删除" {
 		t.Fatalf("第一次写的结果不对：%+v", res)
 	}
@@ -40,18 +43,22 @@ func TestApplyWheelsInsertsOnly(t *testing.T) {
 		t.Fatalf("平台里应当有 4 行（原有的 1 行加插入的 3 行），实际 %d", got)
 	}
 	rows := platformRows(t, ctx, db, "python_wheels")
-	// 平台里已有的同一文件名的行不改。
+	// 平台里已有的同一文件名的行不改（这一次给的大小不写进去）。
 	if r := one(t, rows, "filename", "gsd-5.0.1-cp311-abi3-ohos_aarch64.whl"); cell(r, "size") != "123" || cell(r, "sha256") != "平台里的值" {
 		t.Fatalf("平台里已有的行不应当改：%v", r)
 	}
-	// 插入的行：指向 python_packages 里同包名同版本的那一行，size 为 0，编号 aarch64。
-	for fn, ver := range map[string]string{"numpy-2.2.6-cp312-cp312-ohos_aarch64.whl": "2.2.6", "numpy-1.26.4-cp312-cp312-ohos_aarch64.whl": "1.26.4"} {
+	// 插入的行：指向 python_packages 里同包名同版本的那一行，size 是组件库里的大小（没有取到时是 0），编号 aarch64。
+	for fn, c := range map[string]struct{ ver, size string }{
+		"numpy-2.2.6-cp312-cp312-ohos_aarch64.whl":  {"2.2.6", "160460"},
+		"numpy-2.2.6-cp313-cp313-ohos_aarch64.whl":  {"2.2.6", "178744"},
+		"numpy-1.26.4-cp312-cp312-ohos_aarch64.whl": {"1.26.4", "0"},
+	} {
 		r := one(t, rows, "filename", fn)
 		var wantID string
-		if err := db.QueryRowContext(ctx, `SELECT id::text FROM python_packages WHERE name = 'numpy' AND version = $1`, ver).Scan(&wantID); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT id::text FROM python_packages WHERE name = 'numpy' AND version = $1`, c.ver).Scan(&wantID); err != nil {
 			t.Fatal(err)
 		}
-		if cell(r, "package_id") != wantID || cell(r, "size") != "0" || cell(r, "arch") != "aarch64" || r["uploaded_at"] == nil {
+		if cell(r, "package_id") != wantID || cell(r, "size") != c.size || cell(r, "arch") != "aarch64" || r["uploaded_at"] == nil {
 			t.Fatalf("%s 这一行不对：%v", fn, r)
 		}
 	}
@@ -67,7 +74,7 @@ func TestApplyWheelsInsertsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Rows != 5 || res.Inserted != 0 || res.Skipped != 4 || res.WithoutPackage != 1 {
+	if res.Rows != 5 || res.Inserted != 0 || res.Skipped != 4 || res.WithoutPackage != 1 || res.WithoutSize != 0 {
 		t.Fatalf("再写一遍的结果不对：%+v", res)
 	}
 	if got := count(t, ctx, db, "python_wheels", "TRUE"); got != 4 {
@@ -75,19 +82,19 @@ func TestApplyWheelsInsertsOnly(t *testing.T) {
 	}
 	// 没有任何一行：不出错，也不动平台里的行。
 	res, err = ApplyWheels(ctx, db, nil)
-	if err != nil || res.Rows != 0 || res.Inserted != 0 || res.WithoutPackage != 0 {
+	if err != nil || res.Rows != 0 || res.Inserted != 0 || res.WithoutPackage != 0 || res.WithoutSize != 0 {
 		t.Fatalf("没有行时不对：%+v %v", res, err)
 	}
 	if got := count(t, ctx, db, "python_wheels", "TRUE"); got != 4 {
 		t.Fatal("没有行时平台里的行不应当变")
 	}
-	// 第一行就没有 python_tag、abi_tag、sha256 时也写得进去（空串）。
+	// 第一行就没有 python_tag、abi_tag、sha256 时也写得进去（空串）；大小没有取到时 size 是 0。
 	res, err = ApplyWheels(ctx, db, []WheelRow{{Name: "numpy", Version: "2.2.6", Filename: "numpy-2.2.6-py3-none-ohos_aarch64.whl", PlatformTag: "ohos_aarch64"}})
-	if err != nil || res.Inserted != 1 || res.WithoutPackage != 0 {
+	if err != nil || res.Inserted != 1 || res.WithoutPackage != 0 || res.WithoutSize != 1 {
 		t.Fatalf("第一行没有标签时不对：%+v %v", res, err)
 	}
-	if got := count(t, ctx, db, "python_wheels", "filename = 'numpy-2.2.6-py3-none-ohos_aarch64.whl' AND python_tag = '' AND abi_tag = '' AND sha256 = ''"); got != 1 {
-		t.Fatal("没有值的列应当是空串")
+	if got := count(t, ctx, db, "python_wheels", "filename = 'numpy-2.2.6-py3-none-ohos_aarch64.whl' AND python_tag = '' AND abi_tag = '' AND sha256 = '' AND size = 0"); got != 1 {
+		t.Fatal("没有值的列应当是空串，没有取到的大小应当是 0")
 	}
 }
 
@@ -149,7 +156,8 @@ func TestApplyWheelsManyRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Rows != 1205 || res.Inserted != 1205 || res.Skipped != 0 || res.WithoutPackage != 0 {
+	// 这一批行的大小都没有取到：都计入 WithoutSize。
+	if res.Rows != 1205 || res.Inserted != 1205 || res.Skipped != 0 || res.WithoutPackage != 0 || res.WithoutSize != 1205 {
 		t.Fatalf("1,205 行的结果不对：%+v", res)
 	}
 	if got := count(t, ctx, db, "python_wheels", "platform_tag = 'ohos_aarch64' AND python_tag = 'cp312' AND size = 0"); got != 1205 {
@@ -157,6 +165,19 @@ func TestApplyWheelsManyRows(t *testing.T) {
 	}
 	if got := count(t, ctx, db, "python_wheels", "filename = 'bulk-1.0-cp312-cp312-ohos_aarch64-1204.whl' AND sha256 = '04b4'"); got != 1 {
 		t.Fatal("最后一行的值不对")
+	}
+	// 带上大小再写（这一批删掉以后重写）：后面几条语句里的参数编号也接着往下数，最后一条语句里的那一行的大小也要对。
+	for i := range wheels {
+		wheels[i].Size, wheels[i].Known = int64(1000+i), true
+	}
+	exec(t, db, `DELETE FROM python_wheels WHERE filename LIKE 'bulk-%'`)
+	res, err = ApplyWheels(ctx, db, wheels)
+	if err != nil || res.Inserted != 1205 || res.WithoutSize != 0 {
+		t.Fatalf("带大小再写一遍的结果不对：%+v %v", res, err)
+	}
+	var size int64
+	if err := db.QueryRowContext(ctx, `SELECT size FROM python_wheels WHERE filename = 'bulk-1.0-cp312-cp312-ohos_aarch64-1204.whl'`).Scan(&size); err != nil || size != 1000+1204 {
+		t.Fatalf("最后一行的大小不对：%v %d", err, size)
 	}
 }
 

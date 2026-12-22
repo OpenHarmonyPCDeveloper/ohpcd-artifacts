@@ -37,6 +37,7 @@ func RunPythonLoad(ctx context.Context, p Paths, opts PythonLoadOptions, log *sl
 	}
 	report["out_dir"] = opts.OutDir
 	log.Info("生成了装载 Python 两张表的文件", "out_dir", opts.OutDir, "python_packages_rows", m.PackageRows,
-		"python_wheels_rows", m.WheelRows, "python_wheels_without_push_time", m.WheelsWithoutPushTime, "units", m.Units)
+		"python_wheels_rows", m.WheelRows, "python_wheels_without_push_time", m.WheelsWithoutPushTime,
+		"python_wheels_without_size", m.WheelsWithoutSize, "units", m.Units)
 	return report, nil
 }

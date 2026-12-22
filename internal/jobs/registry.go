@@ -11,10 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/cnb"
@@ -91,9 +94,20 @@ type FilesStats struct {
 	WithoutTag  int      `json:"without_tag"`            // 文件名里的版本对不上任何版本标签的文件数
 }
 
+// SizesStats 是取文件大小这一步的统计（架构会话第 52 条、第 53 条）。
+type SizesStats struct {
+	Fetched      int      `json:"fetched"`                // 取到的版本数
+	NotFound     int      `json:"not_found"`              // 接口回答 404 的版本数
+	Failed       int      `json:"failed"`                 // 别的失败的版本数（接口回答 401、403 或别的状态码、超时、重试后仍是 5xx、应答读不出来、没有 files）
+	UnknownFiles int      `json:"unknown_files"`          // 取到的版本里仍没有大小的文件数（这些版本下一轮再取）
+	FailedNames  []string `json:"failed_names,omitempty"` // 没有取到的「包名@版本」与类别（最多列 50 个）
+	Stopped      bool     `json:"stopped,omitempty"`      // 连续取不到，这一轮停掉了这一步
+}
+
 // RegistryDetails 是 registry 这件事除标准结果以外的细节，记在运行记录里。
 type RegistryDetails struct {
 	Files           FilesStats   `json:"files"`
+	Sizes           SizesStats   `json:"sizes"`
 	Counts          *WheelCounts `json:"counts,omitempty"`
 	UnnamedVersions int          `json:"unnamed_versions"` // 标签没有名字、没有写成行的个数
 	PythonRows      int          `json:"python_rows"`      // 将要写进 python_packages 的行数
@@ -213,6 +227,10 @@ func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *st
 			}
 		}
 		if err := storeFiles(ctx, cfg, st, opts, names, &details.Files, log); err != nil {
+			return reportOf(results), results, err
+		}
+		// 文件的大小：文件清单写完以后取，一个版本一次。
+		if err := fetchFileSizes(ctx, st, client, names, &details.Sizes, cfg.Registry.DetailThreads, log); err != nil {
 			return reportOf(results), results, err
 		}
 	}
@@ -350,8 +368,8 @@ func upsertPackage(ctx context.Context, tx *sql.Tx, slug string, p cnb.Package, 
 	    RETURNING id`
 	const deleteVersions = `DELETE FROM registry_versions WHERE package_id = ?`
 	const insertVersion = `INSERT INTO registry_versions
-	    (package_id, name, push_at, pull_count, pusher, description, first_seen, last_seen)
-	    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+	    (package_id, name, push_at, pull_count, pusher, description, first_seen, last_seen, sizes_push_at)
+	    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 	description := cnb.AsString(p.Detail["desc"])
 	if description == "" {
@@ -375,18 +393,47 @@ func upsertPackage(ctx context.Context, tx *sql.Tx, slug string, p cnb.Package, 
 	if len(p.Detail) == 0 {
 		return id, nil
 	}
+	// 版本标签全部换成新的以前，记下每个版本上一次取过大小时的推送时间，换完按版本带回去
+	// （取文件大小的那一步靠它判断要不要再取这个版本）。
+	sizes, err := sizesPushAtOf(ctx, tx, id)
+	if err != nil {
+		return 0, fmt.Errorf("替换 %s 的版本标签: %w", p.Name, err)
+	}
 	if _, err := tx.ExecContext(ctx, deleteVersions, id); err != nil {
 		return 0, fmt.Errorf("替换 %s 的版本标签: %w", p.Name, err)
 	}
 	for _, t := range p.Tags {
 		pullTag, _ := cnb.AsInt(t["pull_count"])
-		if _, err := tx.ExecContext(ctx, insertVersion, id, cnb.AsString(t["name"]),
+		name := cnb.AsString(t["name"])
+		var carried any
+		if s, ok := sizes[name]; ok {
+			carried = s
+		}
+		if _, err := tx.ExecContext(ctx, insertVersion, id, name,
 			cnb.AsString(cnb.AsMap(t["last_pusher"])["push_at"]), pullTag,
-			cnb.ExtractPusher(p.Detail, t), cnb.AsString(t["desc"]), now, now); err != nil {
+			cnb.ExtractPusher(p.Detail, t), cnb.AsString(t["desc"]), now, now, carried); err != nil {
 			return 0, fmt.Errorf("写入 %s 的版本标签: %w", p.Name, err)
 		}
 	}
 	return id, nil
+}
+
+// sizesPushAtOf 读一个包各个版本标签的 sizes_push_at：版本名 → 推送时间（取过大小才有）。
+func sizesPushAtOf(ctx context.Context, tx *sql.Tx, packageID int64) (map[string]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT name, sizes_push_at FROM registry_versions WHERE package_id = ? AND sizes_push_at IS NOT NULL`, packageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var name, at string
+		if err := rows.Scan(&name, &at); err != nil {
+			return nil, err
+		}
+		out[name] = at
+	}
+	return out, rows.Err()
 }
 
 // rowsOf 数出一批包将要写进平台表的行数（python_packages 每个版本一行，reg_packages 每个包一行）。
@@ -568,7 +615,8 @@ func storeFiles(ctx context.Context, cfg config.Config, st *store.Store, opts Re
 	return nil
 }
 
-// replaceFiles 用新取到的一页替换一个包的文件清单。
+// replaceFiles 用新取到的一页替换一个包的文件清单。已有的文件大小按文件名带过去；文件清单里出现了以前没有的本平台
+// wheel 文件时（维护者给已有的版本补传了文件），清掉这些文件所属版本标签的 sizes_push_at，让取文件大小的那一步再取一次这个版本。
 func replaceFiles(ctx context.Context, st *store.Store, t fileTarget, entries []pipindex.Entry, now time.Time) (withoutTag int, err error) {
 	tx, err := st.DB().BeginTx(ctx, nil)
 	if err != nil {
@@ -594,10 +642,31 @@ func replaceFiles(ctx context.Context, st *store.Store, t fileTarget, entries []
 		return 0, err
 	}
 
+	// 换掉以前记下已有的文件大小：文件名 → 大小。
+	sizes := map[string]sql.NullInt64{}
+	rows, err = tx.QueryContext(ctx, `SELECT filename, size FROM registry_files WHERE package_id = ?`, t.id)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var fn string
+		var size sql.NullInt64
+		if err := rows.Scan(&fn, &size); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		sizes[fn] = size
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
 	if _, err := tx.ExecContext(ctx, `DELETE FROM registry_files WHERE package_id = ?`, t.id); err != nil {
 		return 0, err
 	}
 	seen := map[string]bool{}
+	refetch := map[string]bool{}
 	for _, e := range entries {
 		if seen[e.Filename] {
 			continue
@@ -610,6 +679,9 @@ func replaceFiles(ctx context.Context, st *store.Store, t fileTarget, entries []
 		ohos := 0
 		if f.IsOhosWheel() {
 			ohos = 1
+			if _, had := sizes[e.Filename]; !had {
+				refetch[f.Version] = true
+			}
 		}
 		var requires any
 		if e.RequiresPython != "" {
@@ -618,10 +690,15 @@ func replaceFiles(ctx context.Context, st *store.Store, t fileTarget, entries []
 		if _, err := tx.ExecContext(ctx, `INSERT INTO registry_files
 		    (package_id, version, filename, kind, build_tag, python_tag, abi_tag, platform_tag, sha256, size,
 		     requires_python, is_ohos_wheel, first_seen, last_seen)
-		    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
-			t.id, f.Version, f.Filename, f.Kind, f.Build, f.Python, f.ABI, f.Platform, e.SHA256,
+		    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			t.id, f.Version, f.Filename, f.Kind, f.Build, f.Python, f.ABI, f.Platform, e.SHA256, sizes[e.Filename],
 			requires, ohos, store.UTC(now), store.UTC(now)); err != nil {
 			return 0, fmt.Errorf("写入 %s 的文件 %s: %w", t.name, f.Filename, err)
+		}
+	}
+	for version := range refetch {
+		if _, err := tx.ExecContext(ctx, `UPDATE registry_versions SET sizes_push_at = NULL WHERE package_id = ? AND name = ?`, t.id, version); err != nil {
+			return 0, err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE registry_packages SET files_status = 'ok', files_checked_at = ?, files_tags_digest = ?
@@ -629,6 +706,236 @@ func replaceFiles(ctx context.Context, st *store.Store, t fileTarget, entries []
 		return 0, err
 	}
 	return withoutTag, tx.Commit()
+}
+
+// sizeTarget 是要取文件大小的一个「包、版本」。
+type sizeTarget struct {
+	id      int64  // registry_versions.id
+	pkgID   int64  // registry_packages.id
+	name    string // 包名
+	version string // 版本标签
+	pushAt  string // 这个版本标签现在的推送时间；没有时是空串
+}
+
+// maxWheelSize 是平台的 python_wheels.size 能写的最大的数：那一列是 4 个字节的整数（参照库里只读查过）。
+const maxWheelSize = int64(math.MaxInt32)
+
+// sizeFailLimit 是一轮里连续多少个版本取不到，就停掉这一步（架构会话第 53 条：接口整体出问题时，每一轮不发出几千个失败的请求）。
+const sizeFailLimit = 20
+
+// fetchFileSizes 取有本平台 wheel 文件的包版本的文件大小，写进自己的库：版本详情接口一个版本一次，
+// 应答里 files 的每一项按文件名写到 registry_files.size（架构会话第 52 条、第 53 条）。
+//
+// 只取这样的版本：上一次取到大小时的推送时间（registry_versions.sizes_push_at）与这个版本现在的推送时间不同，或者没有取过。
+// 取到以后把 sizes_push_at 写成现在的推送时间，推送时间没有变的版本以后不再请求；取到以后仍有文件没有大小的版本不改它，下一轮再取。
+// names 不为空时只处理这几个包。
+//
+// 取不到（接口回答 404 或别的状态码、超时、应答读不出来）时只记一条告警，不改 sizes_push_at，下一轮再取；这一步的失败不让这一轮失败。
+// 连续 sizeFailLimit 个版本取不到时，这一轮停掉这一步并记告警，下一轮再取。
+// 写库出错时返回错误（与取文件列表页这一步相同）。
+func fetchFileSizes(ctx context.Context, st *store.Store, client *cnb.Client, names []string, stats *SizesStats, workers int, log *slog.Logger) error {
+	query := `SELECT v.id, v.package_id, p.name, v.name, COALESCE(v.push_at, '')
+	    FROM registry_versions v
+	    JOIN registry_packages p ON p.id = v.package_id
+	    JOIN registry_files f ON f.package_id = v.package_id AND f.version = v.name
+	    WHERE p.registry = 'pypi' AND p.listed = 1 AND f.is_ohos_wheel = 1 AND v.name <> '' AND v.name <> 'latest'
+	      AND COALESCE(v.sizes_push_at, '') <> COALESCE(v.push_at, '')`
+	args := []any{}
+	if len(names) > 0 {
+		query += ` AND p.name IN (` + strings.Repeat("?,", len(names)-1) + `?)`
+		for _, n := range names {
+			args = append(args, n)
+		}
+	}
+	rows, err := st.DB().QueryContext(ctx, query+` GROUP BY v.id ORDER BY p.name, v.name`, args...)
+	if err != nil {
+		return err
+	}
+	var todo []sizeTarget
+	for rows.Next() {
+		var t sizeTarget
+		if err := rows.Scan(&t.id, &t.pkgID, &t.name, &t.version, &t.pushAt); err != nil {
+			rows.Close()
+			return err
+		}
+		todo = append(todo, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	if workers <= 0 {
+		workers = 10
+	}
+	if workers > len(todo) {
+		workers = len(todo)
+	}
+
+	type fetched struct {
+		target sizeTarget
+		files  []cnb.VersionFile
+		err    error
+		took   time.Duration // 这一次请求用了多久（含重试时等待的时间）
+	}
+	queue := make(chan sizeTarget)
+	results := make(chan fetched)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range queue {
+				sent := time.Now()
+				v, err := client.VersionDetail(ctx, "pypi", "pypi", t.name, t.version)
+				var files []cnb.VersionFile
+				if err == nil {
+					files, err = cnb.VersionFiles(v)
+				}
+				results <- fetched{target: t, files: files, err: err, took: time.Since(sent)}
+			}
+		}()
+	}
+	go func() {
+		defer close(queue)
+		for _, t := range todo {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case queue <- t:
+			}
+		}
+	}()
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	started := time.Now()
+	streak := 0
+	// 这一次请求用了多久：最短、平均、最长（重试时等待的时间也算在里面）。
+	var requests int
+	var took, tookMin, tookMax time.Duration
+	for f := range results {
+		if ctx.Err() != nil {
+			continue
+		}
+		requests++
+		took += f.took
+		if requests == 1 || f.took < tookMin {
+			tookMin = f.took
+		}
+		if f.took > tookMax {
+			tookMax = f.took
+		}
+		if f.err != nil {
+			category := sizeFailureCategory(f.err)
+			if isNotFound(f.err) {
+				stats.NotFound++
+			} else {
+				stats.Failed++
+			}
+			if len(stats.FailedNames) < 50 {
+				stats.FailedNames = append(stats.FailedNames, f.target.name+"@"+f.target.version+"（"+category+"）")
+			}
+			log.Warn("文件的大小没有取到，下一轮再取", "package", f.target.name, "version", f.target.version, "category", category, "err", f.err)
+			streak++
+			if streak >= sizeFailLimit {
+				stats.Stopped = true
+				stopOnce.Do(func() { close(stop) })
+				log.Warn("文件的大小连续取不到，这一轮停掉取大小这一步，下一轮再取", "failed_in_a_row", streak)
+			}
+			continue
+		}
+		streak = 0
+		if err := applySizes(ctx, st, f.target, f.files, stats, log); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var mean time.Duration
+	if requests > 0 {
+		mean = took / time.Duration(requests)
+	}
+	log.Info("文件的大小取完", "requests", requests, "fetched", stats.Fetched, "not_found", stats.NotFound, "failed", stats.Failed,
+		"unknown_files", stats.UnknownFiles, "stopped", stats.Stopped,
+		"request_ms_min", tookMin.Milliseconds(), "request_ms_mean", mean.Milliseconds(), "request_ms_max", tookMax.Milliseconds(),
+		"seconds", time.Since(started).Seconds())
+	return nil
+}
+
+// isNotFound 报告一个版本的大小没有取到，是不是因为接口回答 404。
+func isNotFound(err error) bool {
+	var se cnb.StatusError
+	return errors.As(err, &se) && se.Code == http.StatusNotFound
+}
+
+// sizeFailureCategory 说出一个版本的大小没有取到的原因类别（写进告警与结果）。
+func sizeFailureCategory(err error) string {
+	var se cnb.StatusError
+	if errors.As(err, &se) {
+		return fmt.Sprintf("接口回答 %d", se.Code)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "超时"
+	}
+	if errors.Is(err, cnb.ErrNoFiles) {
+		return "应答里没有 files"
+	}
+	return "应答读不出来"
+}
+
+// applySizes 把一个版本详情应答里的文件大小写进库，并把 sizes_push_at 写成现在的推送时间。
+// 应答里没有大小的文件不动；这一版本里仍有本平台 wheel 文件没有大小时不改 sizes_push_at（下一轮再取），记一条告警。
+func applySizes(ctx context.Context, st *store.Store, t sizeTarget, files []cnb.VersionFile, stats *SizesStats, log *slog.Logger) error {
+	tx, err := st.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, f := range files {
+		if !f.OK {
+			continue
+		}
+		if f.Size > maxWheelSize {
+			log.Warn("文件的大小超出平台表能写的范围，按取不到处理", "package", t.name, "version", t.version, "file", f.Name, "size", f.Size)
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE registry_files SET size = ? WHERE package_id = ? AND filename = ?`, f.Size, t.pkgID, f.Name); err != nil {
+			return err
+		}
+	}
+	var unknown int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_files
+	    WHERE package_id = ? AND version = ? AND is_ohos_wheel = 1 AND size IS NULL`, t.pkgID, t.version).Scan(&unknown); err != nil {
+		return err
+	}
+	if unknown == 0 {
+		var carried any
+		if t.pushAt != "" {
+			carried = t.pushAt
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE registry_versions SET sizes_push_at = ? WHERE id = ?`, carried, t.id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	stats.Fetched++
+	if unknown > 0 {
+		stats.UnknownFiles += unknown
+		log.Warn("取到了版本详情，但这个版本里仍有文件没有大小，下一轮再取", "package", t.name, "version", t.version, "files", unknown)
+	}
+	return nil
 }
 
 // checkedToday 报告时刻 t（库里写的 UTC 写法）是不是在今天（UTC）。空或读不出来时是 false。

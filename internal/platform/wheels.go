@@ -13,9 +13,9 @@ import (
 // 这张表没有映像：行由组件库的 registry_files 得出（Wheels）。写法是只插入——按文件名插入平台里没有的行，
 // 平台里已有同一文件名的行不改，不删任何行。一个事务。
 //
-// size 写 0，表示未知：文件列表页不带文件大小，而这一列不能为空（《制品数据发布格式 约定》第 3.6 节：
-// 平台表里 0 表示未知）。文件大小从哪里取另行决定。python_tag、abi_tag、sha256 三列在平台的表里也不能为空，
-// 没有值时写空串。
+// size 写组件库里这个文件的大小（字节；取自制品仓的「版本详情」接口，架构会话第 52 条、第 53 条）。没有取到时写 0，
+// 表示未知（这一列在平台的表里不能为空；《制品数据发布格式 约定》第 3.6 节：平台表里 0 表示未知），行数记在结果的 WithoutSize 里。
+// python_tag、abi_tag、sha256 三列在平台的表里也不能为空，没有值时写空串。
 //
 // uploaded_at 写这个文件所属版本标签的推送时间（组件库 registry_versions.push_at，架构会话第 49 条、第 51 条；
 // 《制品数据发布格式 约定》第 3.6 节）。没有推送时间的行取表的默认值，即插入的时刻，行数记在结果的 WithoutPushTime 里。
@@ -30,9 +30,11 @@ type WheelRow struct {
 	PlatformTag string
 	SHA256      string
 	PushAt      string // 版本标签的推送时间：组件库里记的写法（制品仓接口给的，带时区，如 2026-12-17T06:15:17.000+08:00）；没有时是空串
+	Size        int64  // 文件的大小（字节）；Known 为假时是 0
+	Known       bool   // 文件的大小有没有取到；没有取到时写 0（表示未知）
 }
 
-// wheelColumns 是写 python_wheels 时用到的列；package_id、size 由语句里算出。
+// wheelColumns 是写 python_wheels 时用到的列；package_id、arch 由语句里算出。
 var wheelColumns = []string{"package_id", "arch", "python_tag", "abi_tag", "platform_tag", "filename", "size", "sha256", "uploaded_at"}
 
 // wheelsTable 是放进这一次的 wheel 行的临时表，事务结束时自动删掉。
@@ -42,7 +44,7 @@ const wheelsTable = "ohpcd_artifacts_wheels"
 // （internal/catalog 的 BuildWheels）：为本平台编译的 wheel 文件（平台标记是 ohos_aarch64），包在制品仓的
 // PyPI 仓库的列表里，所属的版本标签有名字（不是空、不是 latest）。同一个文件名只留一行。
 func Wheels(ctx context.Context, db *sql.DB) ([]WheelRow, error) {
-	rows, err := db.QueryContext(ctx, `SELECT p.name, v.name, f.filename, f.python_tag, f.abi_tag, f.platform_tag, f.sha256, v.push_at
+	rows, err := db.QueryContext(ctx, `SELECT p.name, v.name, f.filename, f.python_tag, f.abi_tag, f.platform_tag, f.sha256, v.push_at, f.size
 	    FROM registry_files f
 	    JOIN registry_packages p ON p.id = f.package_id
 	    JOIN registry_versions v ON v.package_id = p.id AND v.name = f.version
@@ -57,10 +59,14 @@ func Wheels(ctx context.Context, db *sql.DB) ([]WheelRow, error) {
 	for rows.Next() {
 		var w WheelRow
 		var py, abi, plat, sha, push sql.NullString
-		if err := rows.Scan(&w.Name, &w.Version, &w.Filename, &py, &abi, &plat, &sha, &push); err != nil {
+		var size sql.NullInt64
+		if err := rows.Scan(&w.Name, &w.Version, &w.Filename, &py, &abi, &plat, &sha, &push, &size); err != nil {
 			return nil, err
 		}
 		w.PythonTag, w.ABITag, w.PlatformTag, w.SHA256, w.PushAt = py.String, abi.String, plat.String, sha.String, push.String
+		if size.Valid {
+			w.Size, w.Known = size.Int64, true
+		}
 		if w.Filename == "" || seen[w.Filename] {
 			continue
 		}
@@ -136,14 +142,33 @@ func ApplyWheels(ctx context.Context, db *sql.DB, wheels []WheelRow) (ApplyResul
 	if err != nil {
 		return res, fmt.Errorf("写平台的表 python_wheels: %w", err)
 	}
-	// 编号（id）不给，由表的自增默认值填上；size 写 0（表示未知）；uploaded_at 没有推送时间时取表的默认值（now()）。
-	n, err := execCount(ctx, tx, `INSERT INTO python_wheels (package_id, arch, python_tag, abi_tag, platform_tag, filename, size, sha256, uploaded_at)
-	    SELECT p.id, 'aarch64', w.python_tag, w.abi_tag, w.platform_tag, w.filename, 0, w.sha256, COALESCE(w.push_at, now())
+	// 编号（id）不给，由表的自增默认值填上；size 写组件库里的数（没有取到时是 0，表示未知）；uploaded_at 没有推送时间时取表的默认值（now()）。
+	// 插入的行按语句返回 size：数出其中大小未知（0）的行。
+	inserted, err := tx.QueryContext(ctx, `INSERT INTO python_wheels (package_id, arch, python_tag, abi_tag, platform_tag, filename, size, sha256, uploaded_at)
+	    SELECT p.id, 'aarch64', w.python_tag, w.abi_tag, w.platform_tag, w.filename, w.size, w.sha256, COALESCE(w.push_at, now())
 	    FROM `+wheelsTable+` w JOIN python_packages p ON p.name = w.name AND p.version = w.version
-	    ON CONFLICT (filename) DO NOTHING`)
+	    ON CONFLICT (filename) DO NOTHING
+	    RETURNING size`)
 	if err != nil {
 		return res, fmt.Errorf("写平台的表 python_wheels: %w", err)
 	}
+	n := 0
+	for inserted.Next() {
+		var size int64
+		if err := inserted.Scan(&size); err != nil {
+			inserted.Close()
+			return res, fmt.Errorf("写平台的表 python_wheels: %w", err)
+		}
+		n++
+		if size == 0 {
+			res.WithoutSize++
+		}
+	}
+	if err := inserted.Err(); err != nil {
+		inserted.Close()
+		return res, fmt.Errorf("写平台的表 python_wheels: %w", err)
+	}
+	inserted.Close()
 	res.Inserted = n
 	res.Skipped = len(rows) - n - res.WithoutPackage
 	if res.Skipped < 0 {
@@ -175,7 +200,8 @@ func fillWheels(ctx context.Context, tx *sql.Tx, rows []WheelRow, uploaded []any
 	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS `+wheelsTable+` (
 	    name text NOT NULL, version text NOT NULL, arch text NOT NULL,
 	    python_tag text NOT NULL DEFAULT '', abi_tag text NOT NULL DEFAULT '',
-	    platform_tag text NOT NULL, filename text PRIMARY KEY, sha256 text NOT NULL DEFAULT '', push_at timestamptz) ON COMMIT DROP`); err != nil {
+	    platform_tag text NOT NULL, filename text PRIMARY KEY, sha256 text NOT NULL DEFAULT '',
+	    size bigint NOT NULL DEFAULT 0, push_at timestamptz) ON COMMIT DROP`); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM `+wheelsTable); err != nil {
@@ -188,17 +214,17 @@ func fillWheels(ctx context.Context, tx *sql.Tx, rows []WheelRow, uploaded []any
 			end = len(rows)
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "INSERT INTO %s (name, version, arch, python_tag, abi_tag, platform_tag, filename, sha256, push_at) VALUES ", wheelsTable)
-		// 每行 8 个参数（arch 写常量）；编号接着上一行往下数。
-		const params = 8
+		fmt.Fprintf(&b, "INSERT INTO %s (name, version, arch, python_tag, abi_tag, platform_tag, filename, sha256, size, push_at) VALUES ", wheelsTable)
+		// 每行 9 个参数（arch 写常量）；编号接着上一行往下数。
+		const params = 9
 		args := make([]any, 0, (end-start)*params)
 		for i, w := range rows[start:end] {
 			if i > 0 {
 				b.WriteString(",")
 			}
-			fmt.Fprintf(&b, "($%d,$%d,'aarch64',$%d,$%d,$%d,$%d,$%d,$%d)",
-				i*params+1, i*params+2, i*params+3, i*params+4, i*params+5, i*params+6, i*params+7, i*params+8)
-			args = append(args, w.Name, w.Version, w.PythonTag, w.ABITag, w.PlatformTag, w.Filename, w.SHA256, uploaded[start+i])
+			fmt.Fprintf(&b, "($%d,$%d,'aarch64',$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+				i*params+1, i*params+2, i*params+3, i*params+4, i*params+5, i*params+6, i*params+7, i*params+8, i*params+9)
+			args = append(args, w.Name, w.Version, w.PythonTag, w.ABITag, w.PlatformTag, w.Filename, w.SHA256, w.Size, uploaded[start+i])
 		}
 		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
 			return fmt.Errorf("放进第 %d 到 %d 行: %w", start+1, end, err)

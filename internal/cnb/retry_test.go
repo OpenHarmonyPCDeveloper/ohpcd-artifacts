@@ -91,6 +91,22 @@ func TestGetDoesNotRetryOtherCodes(t *testing.T) {
 	}
 }
 
+// 版本详情接口回答 401、403（令牌或权限不对）时不重试：只请求一次，以状态码报错。
+func TestVersionDetailDoesNotRetryUnauthorized(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		hits := 0
+		c, slept := retryClient(t, func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(code)
+		})
+		_, err := c.VersionDetail(context.Background(), "pypi", "pypi", "numpy", "2.2.6")
+		var se StatusError
+		if !errors.As(err, &se) || se.Code != code || hits != 1 || len(*slept) != 0 {
+			t.Errorf("接口回答 %d 时不应当重试：%v，请求 %d 次，等待 %v", code, err, hits, *slept)
+		}
+	}
+}
+
 func TestFetchPackageTakesAllTags(t *testing.T) {
 	c, _ := retryClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/-/tags") {

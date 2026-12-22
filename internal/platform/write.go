@@ -42,6 +42,7 @@ type ApplyResult struct {
 	Skipped         int    `json:"skipped,omitempty"`           // 只插入的方式：平台里已经有、没有动的行数
 	WithoutPackage  int    `json:"without_package,omitempty"`   // python_wheels：包版本不在 python_packages 里、跳过的行数
 	WithoutPushTime int    `json:"without_push_time,omitempty"` // python_wheels：没有版本标签推送时间的行数（这些行的 uploaded_at 是插入的时刻）
+	WithoutSize     int    `json:"without_size,omitempty"`      // python_wheels：插入的行里大小没有取到的行数（这些行的 size 是 0，表示未知）
 	NotSelected     bool   `json:"not_selected,omitempty"`      // 设置里 platform.tables 没有选这张表，这一次没有写
 }
 

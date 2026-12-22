@@ -233,7 +233,7 @@ func pythonFixture(t *testing.T) (*fixture, config.Config) {
 
 // 只写 Python 两张表的方式下跑一次 registry：平台的 reg_packages 不动；python_packages 里已有的行不改、不删
 // （版本写作 latest 的行、平台里有而制品仓里没有的行都留着），制品仓里有的包版本插进去；python_wheels 按文件名
-// 插入，指向 python_packages 里同包名同版本的行，size 写 0。结果里写着两张表各插入、跳过多少行；再跑一遍不插入。
+// 插入，指向 python_packages 里同包名同版本的行，size 写采集时取到的文件大小。结果里写着两张表各插入、跳过多少行；再跑一遍不插入。
 func TestRegistryWritesOnlyPythonTables(t *testing.T) {
 	pdb, dsn := testPlatformDB(t)
 	ctx := context.Background()
@@ -260,7 +260,7 @@ func TestRegistryWritesOnlyPythonTables(t *testing.T) {
 	if p := pres[0]; p.Inserted != 1 || p.Skipped != 1 || p.Deleted != 0 || p.DeleteSkipped == "" {
 		t.Fatalf("python_packages 的结果不对：%+v", p)
 	}
-	if p := pres[1]; p.Rows != 2 || p.Inserted != 2 || p.Skipped != 0 || p.WithoutPackage != 0 {
+	if p := pres[1]; p.Rows != 2 || p.Inserted != 2 || p.Skipped != 0 || p.WithoutPackage != 0 || p.WithoutSize != 0 {
 		t.Fatalf("python_wheels 的结果不对：%+v", p)
 	}
 	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM reg_packages`); n != 1 {
@@ -276,9 +276,13 @@ func TestRegistryWritesOnlyPythonTables(t *testing.T) {
 	    OR (name = 'numpy' AND version = 'latest') OR name = 'gone'`); n != 3 {
 		t.Fatal("已有的行不改，版本写作 latest 的行、制品仓里没有的行不删")
 	}
-	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM python_wheels w JOIN python_packages p ON p.id = w.package_id
-	    WHERE p.name = 'numpy' AND p.version IN ('2.2.6', '1.26.4') AND w.size = 0 AND w.arch = 'aarch64' AND w.platform_tag = 'ohos_aarch64'`); n != 2 {
-		t.Fatalf("python_wheels 应当有指向 numpy 两个版本的两行，实际 %d", n)
+	// size 是采集时取到的文件大小（替身按文件名给出的数）。
+	if n := countSQL(t, pdb, fmt.Sprintf(`SELECT COUNT(*) FROM python_wheels w JOIN python_packages p ON p.id = w.package_id
+	    WHERE p.name = 'numpy' AND p.version IN ('2.2.6', '1.26.4') AND w.arch = 'aarch64' AND w.platform_tag = 'ohos_aarch64'
+	      AND ((w.filename = 'numpy-2.2.6-cp312-cp312-ohos_aarch64.whl' AND w.size = %d)
+	        OR (w.filename = 'numpy-1.26.4-cp312-cp312-ohos_aarch64.whl' AND w.size = %d))`,
+		sizeOf("numpy-2.2.6-cp312-cp312-ohos_aarch64.whl"), sizeOf("numpy-1.26.4-cp312-cp312-ohos_aarch64.whl"))); n != 2 {
+		t.Fatalf("python_wheels 应当有指向 numpy 两个版本的两行，带着取到的文件大小，实际 %d", n)
 	}
 	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM python_wheels`); n != 2 {
 		t.Fatalf("python_wheels 应当只有插入的两行，实际 %d", n)

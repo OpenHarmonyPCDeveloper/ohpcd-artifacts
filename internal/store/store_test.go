@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ func TestOpenTwiceAndRuns(t *testing.T) {
 	}
 	defer s.Close()
 	var version int
-	if err := s.DB().QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+	if err := s.DB().QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
 		t.Fatalf("表结构版本：%v，%d", err, version)
 	}
 
@@ -84,6 +85,58 @@ func TestForeignKeyCascade(t *testing.T) {
 	_ = s.DB().QueryRow(`SELECT COUNT(*) FROM registry_versions`).Scan(&n)
 	if n != 0 {
 		t.Errorf("包删掉以后它的版本标签应当跟着删掉，还剩 %d 行", n)
+	}
+}
+
+// 按第 2 版的表结构建一个库（旧的程序留下的），写几行，再用现在的程序打开：表结构升到第 3 版，
+// 版本标签多出 sizes_push_at 一列（都是空），原来的行都在。
+func TestMigrateFromVersion2(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v2.db")
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"schema_1.sql", "schema_2.sql"} {
+		body, err := schemas.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range splitStatements(string(body)) {
+			if _, err := db.Exec(stmt); err != nil {
+				t.Fatalf("按第 2 版建表（%s）：%v", name, err)
+			}
+		}
+	}
+	if _, err := db.Exec(`PRAGMA user_version = 2`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO registry_packages (registry, name, first_seen, last_seen) VALUES ('pypi', 'numpy', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO registry_versions (package_id, name, push_at, first_seen, last_seen) VALUES (1, '2.2.6', '2026-11-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("打开第 2 版的库：%v", err)
+	}
+	defer s.Close()
+	var version int
+	if err := s.DB().QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
+		t.Fatalf("打开以后表结构应当是第 3 版：%v，%d", err, version)
+	}
+	var name, push string
+	var sizes sql.NullString
+	if err := s.DB().QueryRow(`SELECT p.name, v.push_at, v.sizes_push_at FROM registry_versions v
+	    JOIN registry_packages p ON p.id = v.package_id`).Scan(&name, &push, &sizes); err != nil {
+		t.Fatalf("读原来的行：%v", err)
+	}
+	if name != "numpy" || push != "2026-11-01T00:00:00Z" || sizes.Valid {
+		t.Errorf("原来的行应当在、新列是空的：%s %s %v", name, push, sizes)
 	}
 }
 
