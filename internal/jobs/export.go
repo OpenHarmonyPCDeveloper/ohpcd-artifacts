@@ -128,6 +128,10 @@ func export(ctx context.Context, cfg config.Config, sec config.Secrets, p Paths,
 				return report, inputs, outputs, err
 			}
 			packages, rows = e, len(e)
+			// 三种状态各有多少个包（按包名数，与网站支持列表接口的 stats 相同），记在运行日志里。
+			c := catalog.StatusCounts(e)
+			log.Info("python-status 三种状态的包数", "adapted", c[catalog.StatusAdapted],
+				"pure_python", c[catalog.StatusPurePython], "in_progress", c[catalog.StatusInProgress])
 		case catalog.NpmPackages:
 			e, err := catalog.BuildNpm(ctx, st)
 			if err != nil {

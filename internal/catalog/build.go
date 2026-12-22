@@ -57,18 +57,92 @@ const (
 	BrewJWS        = "ohpcd-brew-formula.jws.json"
 )
 
-// BuildPythonStatus 生成 python-status 清单的条目。状态的判断与平台后端现在的查询相同：
-// 上游说不需要移植的是 pure_python；制品仓里有这个包（已上传或有仓库地址）的是 adapted；其余是 in_progress。
+// python-status 清单里的三个状态值。pure_python 在网站上叫「验证通过」，值不变。
+const (
+	StatusAdapted    = "adapted"
+	StatusPurePython = "pure_python"
+	StatusInProgress = "in_progress"
+)
+
+// NormalizeName 是比较包名以前的统一写法：小写、去掉首尾空白（与平台后端比较包名的写法相同）。
+func NormalizeName(name string) string { return strings.ToLower(strings.TrimSpace(name)) }
+
+// wheelPackagesSQL 得出将要写进平台 python_wheels 的行所属的包（包名、版本），与 internal/platform 的 Wheels、
+// 本包的 BuildWheels 取同样的文件：为本平台编译的 wheel 文件（平台标记是 ohos_aarch64），包在制品仓的 PyPI 仓库的
+// 列表里，所属的版本标签有名字（不是空、不是 latest）。
+const wheelPackagesSQL = `SELECT DISTINCT p.name AS name, v.name AS version
+    FROM registry_files f
+    JOIN registry_packages p ON p.id = f.package_id
+    JOIN registry_versions v ON v.package_id = p.id AND v.name = f.version
+    WHERE p.registry = 'pypi' AND p.listed = 1 AND f.is_ohos_wheel = 1 AND v.name <> '' AND v.name <> 'latest'`
+
+// PlatformWheelNames 返回有本平台 wheel 文件的包名，也就是平台的 python_wheels 里本平台的文件所属的包。
+// 平台的 python_wheels 只收包版本在 python_packages 里的行，所以这里只算映像里 py_packages 有的包版本。
+// 包名已经统一成小写、去掉首尾空白。第二个值报告有没有这样的包（一个都没有就是平台表里还没有本平台的 wheel 文件）。
+func PlatformWheelNames(ctx context.Context, st *store.Store) (map[string]bool, bool, error) {
+	names := map[string]bool{}
+	rows, err := st.DB().QueryContext(ctx, `SELECT DISTINCT LOWER(TRIM(w.name)) FROM (`+wheelPackagesSQL+`) w
+	    JOIN py_packages pp ON pp.name = w.name AND pp.version = w.version`)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, false, err
+		}
+		names[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return names, len(names) > 0, nil
+}
+
+// BuildPythonStatus 生成 python-status 清单的条目，支持列表的一行一条。状态的判断与平台后端的支持列表接口相同
+// （平台的 backend/shared/python_status.py；网站上 Python 的「已适配」从 2026-12-23 起只有一种含义）：
+//
+//   - 平台表里还没有本平台的 wheel 文件时（数据没有装）按原来的办法：上游说不需要适配的是 pure_python；
+//     制品仓里有这个包（已上传或有仓库地址）的是 adapted；其余是 in_progress。
+//   - 有了以后：有本平台 wheel 文件的包是 adapted（已适配）；没有本平台 wheel 文件、而支持列表里这个包名
+//     有一行标记「否」的是 pure_python（验证通过）；其余是 in_progress（适配中）。包名按 NormalizeName 比较，
+//     所以同一个包名的各行的状态相同。
+//
 // 行按包名排序（按 Unicode 码位）。
 func BuildPythonStatus(ctx context.Context, st *store.Store) ([]StatusEntry, error) {
+	wheelNames, loaded, err := PlatformWheelNames(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	noAdapt := map[string]bool{}
+	if loaded {
+		rows, err := st.DB().QueryContext(ctx, `SELECT DISTINCT LOWER(TRIM(name)) FROM py_support WHERE flag = '否'`)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			noAdapt[name] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
 	rows, err := st.DB().QueryContext(ctx, `SELECT ps.name,
        CASE
-         WHEN ps.flag = '否' THEN 'pure_python'
+         WHEN ps.flag = '否' THEN '`+StatusPurePython+`'
          WHEN EXISTS (SELECT 1 FROM py_packages pp
                       WHERE pp.name = ps.name
                         AND (pp.uploaded_at IS NOT NULL OR pp.registry_address IS NOT NULL))
-           THEN 'adapted'
-         ELSE 'in_progress'
+           THEN '`+StatusAdapted+`'
+         ELSE '`+StatusInProgress+`'
        END,
        COALESCE(NULLIF(ps.category, ''), 'other'),
        COALESCE(ps.version, '')
@@ -83,6 +157,17 @@ func BuildPythonStatus(ctx context.Context, st *store.Store) ([]StatusEntry, err
 		if err := rows.Scan(&e.Name, &e.Status, &e.Category, &e.Version); err != nil {
 			return nil, err
 		}
+		if loaded {
+			key := NormalizeName(e.Name)
+			switch {
+			case wheelNames[key]:
+				e.Status = StatusAdapted
+			case noAdapt[key]:
+				e.Status = StatusPurePython
+			default:
+				e.Status = StatusInProgress
+			}
+		}
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {
@@ -90,6 +175,24 @@ func BuildPythonStatus(ctx context.Context, st *store.Store) ([]StatusEntry, err
 	}
 	slices.SortFunc(out, func(a, b StatusEntry) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
+}
+
+// StatusCounts 按包名数三种状态各有多少个包：一个包名（按 NormalizeName）只算一次，与平台后端支持列表接口的 stats
+// 相同。按本平台的 wheel 文件判定时，同一个包名的各行的状态相同；按原来的办法判定时，同一个包名的几行
+// 可能状态不同，这时各算它第一行的状态。返回的表以状态值为键。
+func StatusCounts(entries []StatusEntry) map[string]int {
+	statusOf := make(map[string]string, len(entries))
+	for _, e := range entries {
+		key := NormalizeName(e.Name)
+		if _, ok := statusOf[key]; !ok {
+			statusOf[key] = e.Status
+		}
+	}
+	counts := map[string]int{}
+	for _, status := range statusOf {
+		counts[status]++
+	}
+	return counts
 }
 
 // BuildNameVersions 生成只有名字与版本的清单的条目，行来自映像里的 table（py_packages 或 reg_packages）。
