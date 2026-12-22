@@ -51,6 +51,26 @@ func TestUpsertSQLKeepDescription(t *testing.T) {
 	}
 }
 
+// 只插入（InsertOnly，只写 Python 两张表的方式）：按唯一键插入平台里没有的行，已有的行不改——语句里没有
+// 「DO UPDATE SET」，冲突时什么都不做。带不带 KeepEmptyDescription 都一样。
+func TestUpsertSQLInsertOnly(t *testing.T) {
+	sp := specs["python_packages"]
+	got := upsertSQL("python_packages", sp, 2, ApplyOptions{InsertOnly: true})
+	if !strings.Contains(got, `INSERT INTO "python_packages" (`) || !strings.Contains(got, "$40)") || strings.Contains(got, "$41") {
+		t.Fatalf("两行、每行 20 列的语句不对：\n%s", got)
+	}
+	if !strings.HasSuffix(got, `ON CONFLICT ("name", "version") DO NOTHING`) {
+		t.Fatalf("只插入时冲突应当什么都不做：%s", got)
+	}
+	if strings.Contains(got, "DO UPDATE") || strings.Contains(got, "excluded.") {
+		t.Fatalf("只插入时不该有更新：%s", got)
+	}
+	sp = specs["reg_packages"]
+	if got := upsertSQL("reg_packages", sp, 1, ApplyOptions{InsertOnly: true, KeepEmptyDescription: true}); strings.Contains(got, "NULLIF") {
+		t.Fatalf("只插入时不该带保留说明的写法：%s", got)
+	}
+}
+
 // 写法里的列都要是平台表里真有的列：平台改了列而约定没跟上时，这条测试先失败。
 func TestSpecColumnsExistInPlatformSchema(t *testing.T) {
 	ddl := readSchema(t)
@@ -74,10 +94,9 @@ func TestSpecColumnsExistInPlatformSchema(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"python_wheels"} {
-		if _, ok := specs[want]; ok {
-			t.Errorf("%s 现在不写，不该有写法", want)
-		}
+	// python_wheels 没有映像的写法：它的行由组件库得出，在 wheels.go 里写（只写 Python 两张表的方式）。
+	if _, ok := specs["python_wheels"]; ok {
+		t.Errorf("python_wheels 由 wheels.go 写，不该有映像的写法")
 	}
 	if InsertColumns("python_wheels") != nil || InsertColumns("nope") != nil {
 		t.Fatal("没有写法的表应当返回空")
@@ -221,8 +240,8 @@ func TestDistinctNames(t *testing.T) {
 func TestApplyRefusesWhatItShouldNotWrite(t *testing.T) {
 	ctx := context.Background()
 	wheels, _ := TableByName("python_wheels")
-	if _, err := Apply(ctx, nil, wheels, nil, ApplyOptions{}); err == nil || !strings.Contains(err.Error(), "现在不写") {
-		t.Fatalf("python_wheels 应当拒绝：%v", err)
+	if _, err := Apply(ctx, nil, wheels, nil, ApplyOptions{}); err == nil || !strings.Contains(err.Error(), "不在这里写") {
+		t.Fatalf("python_wheels 应当拒绝（它由 ApplyWheels 写）：%v", err)
 	}
 	ps, _ := TableByName("python_support")
 	if _, err := Apply(ctx, nil, ps, nil, ApplyOptions{}); err == nil || !strings.Contains(err.Error(), ErrMirrorEmpty.Error()) {

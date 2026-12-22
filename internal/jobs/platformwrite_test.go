@@ -2,6 +2,11 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -132,5 +137,217 @@ func TestRegistryTargets(t *testing.T) {
 	// 删除名单里没有 pypi：python_packages 也不删。
 	if got := registryTargets(cfg, config.Secrets{PurgeRegistries: "conan"}, RegistryOptions{}, ok); got[0].opts.Purge || !got[1].opts.Purge {
 		t.Fatalf("删除名单里没有 pypi 时 python_packages 不该删：%+v", got)
+	}
+}
+
+// 只写 Python 两张表的方式（设置里 platform.tables 既有 python_wheels 又有 python_packages）：registry 这件事只写
+// 这两张表——python_packages 只插入，python_wheels 按文件名插入；reg_packages 不在要写的表里。删除名单、只采集
+// 给出的几个包都不改变这种方式（这种方式下不删除任何行）。
+func TestRegistryTargetsPythonTables(t *testing.T) {
+	cfg := config.Default()
+	cfg.Platform.Tables = []string{"python_packages", "python_wheels"}
+	want := []platformTarget{
+		{table: "python_packages", opts: platform.ApplyOptions{InsertOnly: true, SkipDelete: "只写 Python 两张表的方式，不删除任何行"}},
+		{table: "python_wheels"},
+	}
+	got := registryTargets(cfg, config.Secrets{PurgeRegistries: "pypi,conan"}, RegistryOptions{}, []cnb.Result{{Slug: "pypi", Type: "pypi", Pulled: 100}})
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("只写 Python 两张表时要写的表不对：得到 %+v，要的是 %+v", got, want)
+	}
+	for _, tg := range got {
+		if tg.table == "reg_packages" || tg.opts.Purge {
+			t.Errorf("这种方式下不写 reg_packages，也不删除：%+v", tg)
+		}
+	}
+	got = registryTargets(cfg, config.Secrets{}, RegistryOptions{Only: []string{"pypi/numpy"}}, nil)
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("只采集给出的几个包时也是这两张表：得到 %+v", got)
+	}
+}
+
+// testPlatformDB 在环境变量 OHPCD_TEST_PG_HOST 给了 PostgreSQL 的地址时打开测试用的平台数据库，并按约定的建表语句
+// 重建那 9 张表（与 internal/platform 的连库测试用同一个库、同一份建表语句）；没有给时跳过。返回数据库与连接串。
+// 口令从环境变量 OHPCD_TEST_PG_PASSWORD 读，不进命令的参数、不显示。
+func testPlatformDB(t *testing.T) (*sql.DB, string) {
+	t.Helper()
+	host := os.Getenv("OHPCD_TEST_PG_HOST")
+	if host == "" {
+		t.Skip("没有设置 OHPCD_TEST_PG_HOST，跳过带数据库的测试")
+	}
+	envOr := func(k, def string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		return def
+	}
+	user := url.User(envOr("OHPCD_TEST_PG_USER", "ohpcd_test"))
+	if pw := os.Getenv("OHPCD_TEST_PG_PASSWORD"); pw != "" {
+		user = url.UserPassword(user.Username(), pw)
+	}
+	dsn := fmt.Sprintf("postgres://%s@/%s?host=%s&port=%s&sslmode=disable", user.String(),
+		envOr("OHPCD_TEST_PG_NAME", "ohpcd_artifacts_test"), host, envOr("OHPCD_TEST_PG_PORT", "5432"))
+	db, err := platform.Open(context.Background(), dsn)
+	if err != nil {
+		t.Fatalf("连不上测试用的数据库：%v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ddl, err := os.ReadFile(filepath.Join("..", "platform", "testdata", "platform", "schema.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, "DROP TABLE IF EXISTS hot_packages_stats, support_sync_state, npm_daily, npm_packages, python_support_daily,"+
+		" python_support, python_wheels, python_packages, reg_packages, users CASCADE")
+	execSQL(t, db, string(ddl))
+	return db, dsn
+}
+
+func execSQL(t *testing.T, db *sql.DB, q string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(q, args...); err != nil {
+		t.Fatalf("执行语句失败：%v\n%s", err, q)
+	}
+}
+
+func countSQL(t *testing.T, db *sql.DB, q string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(q, args...).Scan(&n); err != nil {
+		t.Fatalf("查询失败：%v\n%s", err, q)
+	}
+	return n
+}
+
+// pythonFixture 是一次只采集 numpy 两个版本的 registry 运行：制品仓里有这两个版本标签，文件列表页里各有一个
+// 为本平台编译的 wheel 文件。返回数据目录与设置。
+func pythonFixture(t *testing.T) (*fixture, config.Config) {
+	t.Helper()
+	f := newFixture(t)
+	f.pypiList = []map[string]any{pkg("numpy", "2.2.6", "1.26.4")}
+	f.pages["numpy"] = "<html><body>" + anchor("numpy-2.2.6-cp312-cp312-ohos_aarch64.whl", "a1") +
+		anchor("numpy-1.26.4-cp312-cp312-ohos_aarch64.whl", "b1") + "</body></html>"
+	cfg := f.config()
+	cfg.Platform.Write = true
+	cfg.Platform.Tables = []string{"python_packages", "python_wheels"}
+	return f, cfg
+}
+
+// 只写 Python 两张表的方式下跑一次 registry：平台的 reg_packages 不动；python_packages 里已有的行不改、不删
+// （版本写作 latest 的行、平台里有而制品仓里没有的行都留着），制品仓里有的包版本插进去；python_wheels 按文件名
+// 插入，指向 python_packages 里同包名同版本的行，size 写 0。结果里写着两张表各插入、跳过多少行；再跑一遍不插入。
+func TestRegistryWritesOnlyPythonTables(t *testing.T) {
+	pdb, dsn := testPlatformDB(t)
+	ctx := context.Background()
+	execSQL(t, pdb, `INSERT INTO reg_packages (name, version, category, deps) VALUES ('keep', '1.0', 'ui', '[]')`)
+	execSQL(t, pdb, `INSERT INTO python_packages (name, version, category, status, summary) VALUES
+	    ('numpy', '1.26.4', 'utilities', 'adapted', '平台里的说明'), ('numpy', 'latest', 'utilities', 'adapted', ''),
+	    ('gone', '1.0', 'utilities', 'adapted', '')`)
+	f, cfg := pythonFixture(t)
+	sec := config.Secrets{RegistryUser: "cnb", RegistryToken: "t", DatabaseURL: dsn}
+	platformResults := func(report map[string]any) []platform.ApplyResult {
+		t.Helper()
+		pres, ok := report["platform"].([]platform.ApplyResult)
+		if !ok || len(pres) != 2 || pres[0].Table != "python_packages" || pres[1].Table != "python_wheels" {
+			t.Fatalf("结果里应当只有 python_packages 与 python_wheels 两张表：%v", report["platform"])
+		}
+		return pres
+	}
+	report, _, err := RunRegistry(ctx, cfg, sec, f.paths, RegistryOptions{}, f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pres := platformResults(report)
+	// 映像里 numpy 有两个版本：1.26.4 平台里已经有（跳过），2.2.6 插入。wheel 文件两个都插入。
+	if p := pres[0]; p.Inserted != 1 || p.Skipped != 1 || p.Deleted != 0 || p.DeleteSkipped == "" {
+		t.Fatalf("python_packages 的结果不对：%+v", p)
+	}
+	if p := pres[1]; p.Rows != 2 || p.Inserted != 2 || p.Skipped != 0 || p.WithoutPackage != 0 {
+		t.Fatalf("python_wheels 的结果不对：%+v", p)
+	}
+	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM reg_packages`); n != 1 {
+		t.Fatalf("只写 Python 两张表时不写 reg_packages，平台里应当还是 1 行，实际 %d", n)
+	}
+	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM reg_packages WHERE name = 'keep'`); n != 1 {
+		t.Fatal("reg_packages 里原有的行应当还在")
+	}
+	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM python_packages`); n != 4 {
+		t.Fatalf("python_packages 应当是原有的 3 行加插入的 1 行，实际 %d", n)
+	}
+	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM python_packages WHERE (name = 'numpy' AND version = '1.26.4' AND summary = '平台里的说明')
+	    OR (name = 'numpy' AND version = 'latest') OR name = 'gone'`); n != 3 {
+		t.Fatal("已有的行不改，版本写作 latest 的行、制品仓里没有的行不删")
+	}
+	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM python_wheels w JOIN python_packages p ON p.id = w.package_id
+	    WHERE p.name = 'numpy' AND p.version IN ('2.2.6', '1.26.4') AND w.size = 0 AND w.arch = 'aarch64' AND w.platform_tag = 'ohos_aarch64'`); n != 2 {
+		t.Fatalf("python_wheels 应当有指向 numpy 两个版本的两行，实际 %d", n)
+	}
+	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM python_wheels`); n != 2 {
+		t.Fatalf("python_wheels 应当只有插入的两行，实际 %d", n)
+	}
+	// 再跑一遍：两张表都没有要插入的行。
+	report, _, err = RunRegistry(ctx, cfg, sec, f.paths, RegistryOptions{}, f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pres = platformResults(report)
+	if p := pres[0]; p.Inserted != 0 || p.Skipped != 2 || p.Deleted != 0 {
+		t.Fatalf("第二遍 python_packages 的结果不对：%+v", p)
+	}
+	if p := pres[1]; p.Inserted != 0 || p.Skipped != 2 || p.WithoutPackage != 0 {
+		t.Fatalf("第二遍 python_wheels 的结果不对：%+v", p)
+	}
+	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM python_wheels`); n != 2 {
+		t.Fatalf("第二遍不应当多出行，实际 %d", n)
+	}
+}
+
+// python_packages 没有写成时不写 python_wheels：wheel 行要指向 python_packages 里的行。出错时说清两件事。
+func TestWritePlatformSkipsWheelsWhenPackagesFailed(t *testing.T) {
+	pdb, dsn := testPlatformDB(t)
+	execSQL(t, pdb, `ALTER TABLE python_packages RENAME COLUMN summary TO summary_x`)
+	ctx := context.Background()
+	f, cfg := pythonFixture(t)
+	// 先把映像写进组件库（这一遍不写平台的表）。
+	if _, _, err := RunRegistry(ctx, f.config(), config.Secrets{RegistryUser: "cnb", RegistryToken: "t"}, f.paths, RegistryOptions{}, f.log); err != nil {
+		t.Fatal(err)
+	}
+	st, err := OpenStore(f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	res, err := writePlatform(ctx, cfg, config.Secrets{DatabaseURL: dsn}, st,
+		registryTargets(cfg, config.Secrets{}, RegistryOptions{}, nil), f.log)
+	if err == nil || !strings.Contains(err.Error(), "没有这些列") || !strings.Contains(err.Error(), "python_packages 没有写成，不写 python_wheels") {
+		t.Fatalf("应当报错并说清两张表的情况：%v", err)
+	}
+	if len(res) != 1 || res[0].Table != "python_packages" {
+		t.Fatalf("结果里只应当有 python_packages 一张表：%+v", res)
+	}
+	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM python_wheels`); n != 0 {
+		t.Fatalf("python_wheels 不应当写，实际 %d 行", n)
+	}
+}
+
+// 设置里 platform.tables 没有选的表不写，结果里记一笔（not_selected），不算出错：只写 Python 两张表时，
+// 别的事涉及的表（例如 Conan 采集的 reg_packages）不动。
+func TestWritePlatformNotSelected(t *testing.T) {
+	pdb, dsn := testPlatformDB(t)
+	ctx := context.Background()
+	execSQL(t, pdb, `INSERT INTO reg_packages (name, version, category, deps) VALUES ('keep', '1.0', 'ui', '[]')`)
+	f, cfg := pythonFixture(t)
+	st, err := OpenStore(f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	res, err := writePlatform(ctx, cfg, config.Secrets{DatabaseURL: dsn}, st, conanTargets(), f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 || res[0].Table != "reg_packages" || !res[0].NotSelected || res[0].Inserted != 0 {
+		t.Fatalf("没有选的表应当在结果里记一笔，不写：%+v", res)
+	}
+	if n := countSQL(t, pdb, `SELECT COUNT(*) FROM reg_packages WHERE name = 'keep'`); n != 1 {
+		t.Fatal("reg_packages 里的行不应当动")
 	}
 }

@@ -1,0 +1,166 @@
+package platform
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+)
+
+// python_wheels 的写入（只写 Python 两张表的方式，设计第 8.7 节；架构会话第 41 条）。
+//
+// 这张表没有映像：行由组件库的 registry_files 得出（Wheels）。写法是只插入——按文件名插入平台里没有的行，
+// 平台里已有同一文件名的行不改，不删任何行。一个事务。
+//
+// size 写 0，表示未知：文件列表页不带文件大小，而这一列不能为空（《制品数据发布格式 约定》第 3.6 节：
+// 平台表里 0 表示未知）。文件大小从哪里取另行决定。python_tag、abi_tag、sha256 三列在平台的表里也不能为空，
+// 没有值时写空串。
+
+// WheelRow 是将要写进 python_wheels 的一行。
+type WheelRow struct {
+	Name        string // 包名
+	Version     string // 版本号（版本标签）
+	Filename    string
+	PythonTag   string
+	ABITag      string
+	PlatformTag string
+	SHA256      string
+}
+
+// wheelColumns 是写 python_wheels 时用到的列；package_id、size 由语句里算出，uploaded_at 取表的默认值。
+var wheelColumns = []string{"package_id", "arch", "python_tag", "abi_tag", "platform_tag", "filename", "size", "sha256"}
+
+// wheelsTable 是放进这一次的 wheel 行的临时表，事务结束时自动删掉。
+const wheelsTable = "ohpcd_artifacts_wheels"
+
+// Wheels 从组件库得出将要写进 python_wheels 的行，与发布文件 python-wheels.json.gz 取同样的文件
+// （internal/catalog 的 BuildWheels）：为本平台编译的 wheel 文件（平台标记是 ohos_aarch64），包在制品仓的
+// PyPI 仓库的列表里，所属的版本标签有名字（不是空、不是 latest）。同一个文件名只留一行。
+func Wheels(ctx context.Context, db *sql.DB) ([]WheelRow, error) {
+	rows, err := db.QueryContext(ctx, `SELECT p.name, v.name, f.filename, f.python_tag, f.abi_tag, f.platform_tag, f.sha256
+	    FROM registry_files f
+	    JOIN registry_packages p ON p.id = f.package_id
+	    JOIN registry_versions v ON v.package_id = p.id AND v.name = f.version
+	    WHERE p.registry = 'pypi' AND p.listed = 1 AND f.is_ohos_wheel = 1 AND v.name <> '' AND v.name <> 'latest'
+	    ORDER BY f.filename`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WheelRow
+	seen := map[string]bool{}
+	for rows.Next() {
+		var w WheelRow
+		var py, abi, plat, sha sql.NullString
+		if err := rows.Scan(&w.Name, &w.Version, &w.Filename, &py, &abi, &plat, &sha); err != nil {
+			return nil, err
+		}
+		w.PythonTag, w.ABITag, w.PlatformTag, w.SHA256 = py.String, abi.String, plat.String, sha.String
+		if w.Filename == "" || seen[w.Filename] {
+			continue
+		}
+		seen[w.Filename] = true
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// ApplyWheels 把 wheel 行写进平台的 python_wheels：一个事务；按文件名插入，平台里已有同一文件名的行不改，不删任何行。
+//
+// 每一行的 package_id 按包名与版本在 python_packages 里找，所以要在 python_packages 写完以后调用。
+// 找不到的行（这个包版本不在平台的 python_packages 里）跳过，行数记在结果的 WithoutPackage 里。
+// 没有任何一行时也打开事务核对表有哪些列。
+func ApplyWheels(ctx context.Context, db *sql.DB, wheels []WheelRow) (ApplyResult, error) {
+	res := ApplyResult{Table: "python_wheels", DeleteSkipped: "只插入，不删除"}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer tx.Rollback()
+	cols, err := platformColumns(ctx, tx, "python_wheels")
+	if err != nil {
+		return res, err
+	}
+	if missing := missingColumns(cols, wheelColumns); len(missing) > 0 {
+		return res, fmt.Errorf("平台的表 python_wheels 没有这些列，不能写：%s", strings.Join(missing, "、"))
+	}
+	rows := dedupeWheels(wheels)
+	res.Rows = len(rows)
+	if err := fillWheels(ctx, tx, rows); err != nil {
+		return res, fmt.Errorf("写平台的表 python_wheels: %w", err)
+	}
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+wheelsTable+` w
+	    LEFT JOIN python_packages p ON p.name = w.name AND p.version = w.version
+	    WHERE p.id IS NULL`).Scan(&res.WithoutPackage)
+	if err != nil {
+		return res, fmt.Errorf("写平台的表 python_wheels: %w", err)
+	}
+	// 编号（id）不给，由表的自增默认值填上；size 写 0（表示未知）。
+	n, err := execCount(ctx, tx, `INSERT INTO python_wheels (package_id, arch, python_tag, abi_tag, platform_tag, filename, size, sha256)
+	    SELECT p.id, 'aarch64', w.python_tag, w.abi_tag, w.platform_tag, w.filename, 0, w.sha256
+	    FROM `+wheelsTable+` w JOIN python_packages p ON p.name = w.name AND p.version = w.version
+	    ON CONFLICT (filename) DO NOTHING`)
+	if err != nil {
+		return res, fmt.Errorf("写平台的表 python_wheels: %w", err)
+	}
+	res.Inserted = n
+	res.Skipped = len(rows) - n - res.WithoutPackage
+	if res.Skipped < 0 {
+		res.Skipped = 0
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// dedupeWheels 按文件名去掉重复的行，保留先出现的一行。
+func dedupeWheels(wheels []WheelRow) []WheelRow {
+	seen := make(map[string]bool, len(wheels))
+	out := make([]WheelRow, 0, len(wheels))
+	for _, w := range wheels {
+		if w.Filename == "" || seen[w.Filename] {
+			continue
+		}
+		seen[w.Filename] = true
+		out = append(out, w)
+	}
+	return out
+}
+
+// fillWheels 把这一次的 wheel 行放进临时表（每 500 行一条语句）。临时表里没有值的列是空串。
+func fillWheels(ctx context.Context, tx *sql.Tx, rows []WheelRow) error {
+	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS `+wheelsTable+` (
+	    name text NOT NULL, version text NOT NULL, arch text NOT NULL,
+	    python_tag text NOT NULL DEFAULT '', abi_tag text NOT NULL DEFAULT '',
+	    platform_tag text NOT NULL, filename text PRIMARY KEY, sha256 text NOT NULL DEFAULT '') ON COMMIT DROP`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM `+wheelsTable); err != nil {
+		return err
+	}
+	const per = 500
+	for start := 0; start < len(rows); start += per {
+		end := start + per
+		if end > len(rows) {
+			end = len(rows)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "INSERT INTO %s (name, version, arch, python_tag, abi_tag, platform_tag, filename, sha256) VALUES ", wheelsTable)
+		// 每行 7 个参数（arch 写常量）；编号接着上一行往下数。
+		const params = 7
+		args := make([]any, 0, (end-start)*params)
+		for i, w := range rows[start:end] {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, "($%d,$%d,'aarch64',$%d,$%d,$%d,$%d,$%d)",
+				i*params+1, i*params+2, i*params+3, i*params+4, i*params+5, i*params+6, i*params+7)
+			args = append(args, w.Name, w.Version, w.PythonTag, w.ABITag, w.PlatformTag, w.Filename, w.SHA256)
+		}
+		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+			return fmt.Errorf("放进第 %d 到 %d 行: %w", start+1, end, err)
+		}
+	}
+	return nil
+}

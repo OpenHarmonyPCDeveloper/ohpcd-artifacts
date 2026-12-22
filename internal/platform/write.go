@@ -17,7 +17,7 @@ import (
 // 组件库里这张表的映像。每件事写完自己的库以后调用（internal/jobs 的 writePlatform）。
 // 映像的行整表写入：旧采集每次同步也是把列表里的每一行都插入或更新一遍，写入量相同。
 //
-// python_wheels 没有映像，现在不写：文件列表页不带文件大小，而这张表的 size 不能为空（设计第 13 节第 2 项）。
+// python_wheels 没有映像，由 registry_files 得出的行来写，只插入（wheels.go）。
 
 // ApplyOptions 是写一张表时的开关。
 type ApplyOptions struct {
@@ -27,15 +27,21 @@ type ApplyOptions struct {
 	// KeepEmptyDescription：reg_packages 的说明一列，映像里的值是空（NULL 或空串）时保留平台里的值，与拉取次数的写法相同。
 	// conan 这件事写 reg_packages 时为真（conan 的命令行列不出说明）；制品仓同步不用它，说明用取到的值改写。
 	KeepEmptyDescription bool
+	// InsertOnly：只插入平台里没有的行，已有的行不改，不删任何行（只写 Python 两张表的方式，设计第 8.7 节）。
+	InsertOnly bool
 }
 
 // ApplyResult 是写一张表的结果。
 type ApplyResult struct {
-	Table         string `json:"table"`
-	Rows          int    `json:"rows"`                     // 映像里的行数，每一行都做了插入或更新
-	Deleted       int    `json:"deleted"`                  // 按删除规则删掉的行数
-	DeletedLatest int    `json:"deleted_latest,omitempty"` // python_packages：版本写作 latest 的行
-	DeleteSkipped string `json:"delete_skipped,omitempty"` // 有删除规则而这一次没有删的原因
+	Table          string `json:"table"`
+	Rows           int    `json:"rows"`                      // 映像里的行数；不是只插入的方式时，每一行都做了插入或更新
+	Deleted        int    `json:"deleted"`                   // 按删除规则删掉的行数
+	DeletedLatest  int    `json:"deleted_latest,omitempty"`  // python_packages：版本写作 latest 的行
+	DeleteSkipped  string `json:"delete_skipped,omitempty"`  // 有删除规则而这一次没有删的原因
+	Inserted       int    `json:"inserted,omitempty"`        // 只插入的方式：插入的行数
+	Skipped        int    `json:"skipped,omitempty"`         // 只插入的方式：平台里已经有、没有动的行数
+	WithoutPackage int    `json:"without_package,omitempty"` // python_wheels：包版本不在 python_packages 里、跳过的行数
+	NotSelected    bool   `json:"not_selected,omitempty"`    // 设置里 platform.tables 没有选这张表，这一次没有写
 }
 
 // ErrMirrorEmpty 表示映像是空的，而这张表的映像不应该为空（上游取到的东西为空时组件不写映像）。
@@ -168,12 +174,12 @@ func TableByName(name string) (Table, bool) {
 const maxParams = 8000
 
 // Apply 把一张映像的全部行写进平台对应的表：一个事务里先按唯一键插入或更新，再按删除规则删除。
-// mirror 是映像的行，至少要有 InsertColumns 里的列。
+// mirror 是映像的行，至少要有 InsertColumns 里的列。opts.InsertOnly 为真时只插入平台里没有的行：已有的行不改，不删除。
 func Apply(ctx context.Context, db *sql.DB, t Table, mirror []Row, opts ApplyOptions) (ApplyResult, error) {
 	res := ApplyResult{Table: t.Name}
 	sp, ok := specs[t.Name]
 	if !ok {
-		return res, fmt.Errorf("表 %s 现在不写（没有映像）", t.Name)
+		return res, fmt.Errorf("表 %s 没有映像，不在这里写", t.Name)
 	}
 	if len(mirror) == 0 && !sp.allowEmpty {
 		return res, fmt.Errorf("表 %s：%w", t.Name, ErrMirrorEmpty)
@@ -194,6 +200,10 @@ func Apply(ctx context.Context, db *sql.DB, t Table, mirror []Row, opts ApplyOpt
 	if err != nil {
 		return res, fmt.Errorf("写平台的表 %s: %w", t.Name, err)
 	}
+	if opts.InsertOnly {
+		res.Inserted, res.Skipped = res.Rows, len(mirror)-res.Rows
+		res.Rows = len(mirror)
+	}
 	if err := deleteStale(ctx, tx, t, sp, mirror, opts, &res); err != nil {
 		return res, fmt.Errorf("清理平台的表 %s: %w", t.Name, err)
 	}
@@ -203,7 +213,8 @@ func Apply(ctx context.Context, db *sql.DB, t Table, mirror []Row, opts ApplyOpt
 	return res, nil
 }
 
-// upsertMirror 把映像的行分成几段，每段一条语句插入或更新。返回插入或更新的行数。
+// upsertMirror 把映像的行分成几段，每段一条语句插入或更新。返回插入的行数（不是只插入的方式时，
+// 每一行都是插入或更新，所以等于映像的行数；只插入的方式时是实际插入的行数）。
 func upsertMirror(ctx context.Context, tx *sql.Tx, t Table, sp writeSpec, cols []column, mirror []Row, opts ApplyOptions) (int, error) {
 	per := maxParams / len(sp.insert)
 	if per < 1 {
@@ -232,7 +243,7 @@ func upsertMirror(ctx context.Context, tx *sql.Tx, t Table, sp writeSpec, cols [
 		affected, _ := n.RowsAffected()
 		total += int(affected)
 	}
-	if total != len(mirror) {
+	if !opts.InsertOnly && total != len(mirror) {
 		return total, fmt.Errorf("插入或更新了 %d 行，映像里有 %d 行", total, len(mirror))
 	}
 	return total, nil
@@ -242,7 +253,7 @@ func upsertMirror(ctx context.Context, tx *sql.Tx, t Table, sp writeSpec, cols [
 const descriptionUpdate = "description = COALESCE(NULLIF(excluded.description, ''), reg_packages.description)"
 
 // upsertSQL 生成一条插入或更新的语句，n 是这一条语句里的行数。opts.KeepEmptyDescription 为真时，
-// reg_packages 的说明一列改成「映像里是空就保留平台里的值」。
+// reg_packages 的说明一列改成「映像里是空就保留平台里的值」。opts.InsertOnly 为真时按唯一键冲突的行什么都不做。
 func upsertSQL(table string, sp writeSpec, n int, opts ApplyOptions) string {
 	updates := sp.update
 	if opts.KeepEmptyDescription && table == "reg_packages" {
@@ -268,6 +279,10 @@ func upsertSQL(table string, sp writeSpec, n int, opts ApplyOptions) string {
 			fmt.Fprintf(&b, "$%d", i*len(sp.insert)+j+1)
 		}
 		b.WriteString(")")
+	}
+	if opts.InsertOnly {
+		fmt.Fprintf(&b, " ON CONFLICT (%s) DO NOTHING", quoteList(keysOf(table)))
+		return b.String()
 	}
 	fmt.Fprintf(&b, " ON CONFLICT (%s) DO UPDATE SET %s", quoteList(keysOf(table)), strings.Join(updates, ", "))
 	return b.String()
@@ -317,6 +332,10 @@ const keepTable = "ohpcd_artifacts_keep"
 //     匹配这个样式的行里的行。映像里匹配的包名数少于平台表里匹配的不同包名数的 60% 时不删。
 func deleteStale(ctx context.Context, tx *sql.Tx, t Table, sp writeSpec, mirror []Row, opts ApplyOptions, res *ApplyResult) error {
 	if !sp.hasDelete {
+		return nil
+	}
+	if opts.InsertOnly {
+		res.DeleteSkipped = "只插入，不删除"
 		return nil
 	}
 	switch t.Name {

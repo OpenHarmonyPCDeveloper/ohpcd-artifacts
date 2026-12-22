@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/platform"
 )
 
 // Config 是设置文件的全部内容。没有写的项取默认值。
@@ -26,6 +28,31 @@ type Config struct {
 // Platform 是组件与平台数据库之间关系的设置。
 type Platform struct {
 	Write bool `yaml:"write"` // 切换以后为真：每件事写完自己的库以后，把这件事涉及的表写进平台的数据库。并行运行期间为假，组件只写自己的库
+	// Tables 是 platform.tables：只写这几张表（约定的 9 张表的表名），没有写时这件事涉及的表都写。
+	// 恰好是 python_wheels 与 python_packages 两张时是「只写 Python 两张表」的方式（PythonTables）；写了 python_wheels
+	// 就只能是这两张。
+	Tables []string `yaml:"tables"`
+}
+
+// Selected 报告 platform.tables 选没选这张表；没有写 platform.tables 时都选。
+func (p Platform) Selected(table string) bool {
+	if len(p.Tables) == 0 {
+		return true
+	}
+	for _, t := range p.Tables {
+		if strings.EqualFold(strings.TrimSpace(t), table) {
+			return true
+		}
+	}
+	return false
+}
+
+// PythonTables 报告是不是「只写 Python 两张表」的方式（设计第 8.7 节；架构会话第 41 条）：platform.tables 恰好是
+// python_wheels 与 python_packages 两张。这种方式下 registry 只写这两张表，不写 reg_packages；python_packages 只插入
+// 平台里没有的行，已有的行不改，不删任何行（不看 registry.purge_registries）；python_wheels 按文件名插入。
+// 没有写 platform.tables（这件事涉及的表都写）或者还选了别的表时，不是这种方式。
+func (p Platform) PythonTables() bool {
+	return len(p.Tables) == 2 && p.Selected("python_wheels") && p.Selected("python_packages")
 }
 
 // Registry 是制品仓接口的设置，默认值与平台后端现在的相同。
@@ -160,6 +187,25 @@ func Load(path string) (Config, error) {
 	}
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("读设置文件 %s: %w", path, err)
+	}
+	// platform.tables：去掉首尾空白与空项，合并重复的，表名统一成小写；表名要是约定的表之一。
+	// 写了 python_wheels 时只能写这两张表（python_wheels 由 python_packages 里的行得出，不与别的表一起写）。
+	var tables []string
+	seen := map[string]bool{}
+	for _, t := range cfg.Platform.Tables {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t == "" || seen[t] {
+			continue
+		}
+		if _, ok := platform.TableByName(t); !ok {
+			return cfg, fmt.Errorf("设置文件 %s：platform.tables 里的 %s 不是约定的表", path, t)
+		}
+		seen[t] = true
+		tables = append(tables, t)
+	}
+	cfg.Platform.Tables = tables
+	if seen["python_wheels"] && !(len(tables) == 2 && seen["python_packages"]) {
+		return cfg, fmt.Errorf("设置文件 %s：platform.tables 里有 python_wheels 时只能写 python_wheels 与 python_packages 这两张表", path)
 	}
 	if n := len(cfg.Registry.Registries); n == 0 {
 		cfg.Registry.Registries = Default().Registry.Registries

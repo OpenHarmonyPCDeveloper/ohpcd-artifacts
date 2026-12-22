@@ -1,0 +1,322 @@
+package jobs
+
+import (
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
+)
+
+// wheelsFixture 是一次采集：numpy 两个版本（2.2.6 有四个运行时版本的 wheel，1.26.4 有一个 3.12 的和一个纯 Python 的）、
+// 制品仓里有文件但没有这个版本标签的 numpy 9.9.9、gsd（cp311-abi3）、charset-normalizer 两个版本（一个 3.12 的，一个纯 Python 的）。
+// python_packages 5 行；写进 python_wheels 的是 7 个文件（纯 Python 的与没有版本标签的不算）；按设计稿第 8.2 节的七条规则
+// 适配单元 10 个（3.12 四个，3.13、3.14、3.15 各两个），有 wheel 的包 3 个、包版本 4 个。
+func wheelsFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	f.pypiList = []map[string]any{pkg("numpy", "2.2.6", "1.26.4"), pkg("gsd", "5.0.1"), pkg("charset-normalizer", "3.4.9", "3.4.7")}
+	f.pages["numpy"] = "<html><body>" + strings.Join([]string{
+		anchor("numpy-2.2.6-cp312-cp312-ohos_aarch64.whl", "a1"),
+		anchor("numpy-2.2.6-cp313-cp313-ohos_aarch64.whl", "a2"),
+		anchor("numpy-2.2.6-cp314-cp314-ohos_aarch64.whl", "a3"),
+		anchor("numpy-2.2.6-cp315-cp315-ohos_aarch64.whl", "a4"),
+		anchor("numpy-1.26.4-cp312-cp312-ohos_aarch64.whl", "b1"),
+		anchor("numpy-1.26.4-py3-none-any.whl", "b2"),
+		anchor("numpy-9.9.9-cp312-cp312-ohos_aarch64.whl", "c1"),
+	}, "") + "</body></html>"
+	f.pages["gsd"] = "<html><body>" + anchor("gsd-5.0.1-cp311-abi3-ohos_aarch64.whl", "d1") + "</body></html>"
+	f.pages["charset-normalizer"] = "<html><body>" +
+		anchor("charset_normalizer-3.4.9-cp312-cp312-ohos_aarch64.whl", "e1") +
+		anchor("charset_normalizer-3.4.7-py3-none-any.whl", "e2") + "</body></html>"
+	if _, _, err := RunRegistry(context.Background(), f.config(), config.Secrets{RegistryUser: "cnb", RegistryToken: "t"}, f.paths, RegistryOptions{}, f.log); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// python-load：从组件库生成装载、核对、撤回三个脚本，清单，wheel 文件的清单。数字与内容照上面的采集结果。
+func TestPythonLoadGeneratesFiles(t *testing.T) {
+	f := wheelsFixture(t)
+	out := filepath.Join(t.TempDir(), "out")
+	report, err := RunPythonLoad(context.Background(), f.paths, PythonLoadOptions{OutDir: out}, f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{"python_packages_rows": 5, "python_wheels_rows": 7, "units": 10,
+		"packages_with_wheels": 3, "versions_with_wheels": 4, "other_platform_tags": 0} {
+		if got := report[name].(float64); int(got) != want {
+			t.Errorf("%s：得到 %v，要的是 %d", name, got, want)
+		}
+	}
+	byRuntime := report["units_by_runtime"].(map[string]any)
+	for rt, want := range map[string]int{"3.12": 4, "3.13": 2, "3.14": 2, "3.15": 2} {
+		if got := int(byRuntime[rt].(float64)); got != want {
+			t.Errorf("%s 的适配单元：得到 %d，要的是 %d", rt, got, want)
+		}
+	}
+	if report["out_dir"] != out {
+		t.Errorf("结果里的输出目录不对：%v", report["out_dir"])
+	}
+	if files := report["ledger_files"].([]any); len(files) != 2 || files[0] != "python_packages.inserted.csv" || files[1] != "python_wheels.inserted.csv" {
+		t.Errorf("结果里的台账文件名不对：%v", files)
+	}
+	read := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	load := read("load.sql")
+	for _, want := range []string{
+		"\\copy ld_seen_pkg FROM PROGRAM 'f=python_packages.inserted.csv; if [ -f \"$f\" ]; then cat -- \"$f\"; else printf \"%s\\n\" \"id,name,version\"; fi' CSV HEADER",
+		"RAISE EXCEPTION '当前目录里已经有一次装载记下的行",
+		"INSERT INTO python_packages\n    (name, version, summary,",
+		"ON CONFLICT (name, version) DO NOTHING",
+		"ON CONFLICT (filename) DO NOTHING",
+		"'aarch64', w.python_tag, w.abi_tag, w.platform_tag, w.filename, 0, w.sha256",
+		"\\copy ld_pkg_ids TO 'python_packages.inserted.csv' CSV HEADER",
+	} {
+		if !strings.Contains(load, want) {
+			t.Errorf("装载脚本里应当有 %q", want)
+		}
+	}
+	// 没有版本标签的文件（numpy 9.9.9）与纯 Python 的 wheel 不写。
+	if strings.Contains(load, "numpy-9.9.9") || strings.Contains(load, "py3-none-any") {
+		t.Error("没有版本标签的文件、不是为本平台编译的 wheel 不该在装载脚本里")
+	}
+	if strings.Contains(load, "UPDATE") || strings.Contains(load, "DELETE FROM") {
+		t.Error("装载脚本不该有更新或删除")
+	}
+	// 台账在提交以前写。
+	if strings.Index(load, "\\copy ld_pkg_ids TO") > strings.Index(load, "COMMIT;") {
+		t.Error("台账应当在提交以前写")
+	}
+	verify := read("verify.sql")
+	for _, want := range []string{"BEGIN READ ONLY", "ROLLBACK;", "('3.12', 4), ('3.13', 2), ('3.14', 2), ('3.15', 2)", "SELECT count(*) AS 适配单元数, 10 AS 期望 FROM covered"} {
+		if !strings.Contains(verify, want) {
+			t.Errorf("核对脚本里应当有 %q", want)
+		}
+	}
+	if strings.Contains(verify, "INSERT") || strings.Contains(verify, "DELETE") || strings.Contains(verify, "UPDATE") {
+		t.Error("核对脚本只读")
+	}
+	rollback := read("rollback.sql")
+	for _, want := range []string{
+		"\\copy rb_pkg FROM 'python_packages.inserted.csv' CSV HEADER",
+		"DELETE FROM python_wheels WHERE id IN (SELECT id FROM rb_wheel);\nDELETE FROM python_packages WHERE id IN (SELECT id FROM rb_pkg);",
+	} {
+		if !strings.Contains(rollback, want) {
+			t.Errorf("撤回脚本里应当有 %q", want)
+		}
+	}
+	// 清单里的 SHA-256 与文件对得上（四个数据文件）。
+	files := report["files_sha256"].(map[string]any)
+	if len(files) != 4 {
+		t.Fatalf("清单里应当有四个文件的 SHA-256：%v", files)
+	}
+	manifest, err := os.ReadFile(filepath.Join(out, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"load.sql", "verify.sql", "rollback.sql", "python-wheels.tsv.gz"} {
+		sum := sha256Hex(t, read(name))
+		if sum != files[name] || !strings.Contains(string(manifest), sum) {
+			t.Errorf("%s 的 SHA-256 不对：文件是 %s，清单里是 %v", name, sum, files[name])
+		}
+	}
+	// wheel 文件的清单：带表头，每个文件一行，按文件名排序。
+	zr, err := gzip.NewReader(strings.NewReader(read("python-wheels.tsv.gz")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsv, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(tsv), "\n"), "\n")
+	if len(lines) != 8 || lines[0] != "name\tversion\tpython_tag\tabi_tag\tplatform_tag\tarch\tfilename" ||
+		lines[1] != "charset-normalizer\t3.4.9\tcp312\tcp312\tohos_aarch64\taarch64\tcharset_normalizer-3.4.9-cp312-cp312-ohos_aarch64.whl" ||
+		lines[2] != "gsd\t5.0.1\tcp311\tabi3\tohos_aarch64\taarch64\tgsd-5.0.1-cp311-abi3-ohos_aarch64.whl" ||
+		lines[7] != "numpy\t2.2.6\tcp315\tcp315\tohos_aarch64\taarch64\tnumpy-2.2.6-cp315-cp315-ohos_aarch64.whl" {
+		t.Fatalf("wheel 文件的清单不对：%q", lines)
+	}
+	// 输出目录里已经有这些文件时不覆盖。
+	if _, err := RunPythonLoad(context.Background(), f.paths, PythonLoadOptions{OutDir: out}, f.log); err == nil || !strings.Contains(err.Error(), "不覆盖") {
+		t.Fatalf("第二次生成应当拒绝覆盖：%v", err)
+	}
+}
+
+// 用 psql 真的跑一遍装载、核对、撤回（找得到 psql、并且环境变量 OHPCD_TEST_PG_HOST 给了数据库时才运行）：
+// 平台里已有的行不动；装载以后核对脚本的数与清单相同；再装载一次被挡住；撤回以后两张表回到装载以前的样子，
+// 平台里原有的 wheel 行还在；撤回以后在同一个目录里再装载被挡住、撤回第二次时因为行已经不在而拒绝；换一个目录可以再装；
+// 没有台账文件的目录里撤回不进行。台账文件写在运行 psql 时的当前目录里。
+func TestPythonLoadScriptsRoundTrip(t *testing.T) {
+	if _, err := exec.LookPath("psql"); err != nil {
+		t.Skip("找不到 psql，跳过用 psql 跑脚本的测试")
+	}
+	pdb, _ := testPlatformDB(t)
+	execSQL(t, pdb, `INSERT INTO python_packages (name, version, category, status, summary) VALUES
+	    ('numpy', '1.26.4', 'utilities', 'adapted', '平台里的说明'), ('unrelated', '1.0', 'utilities', 'adapted', '')`)
+	execSQL(t, pdb, `INSERT INTO python_wheels (package_id, arch, python_tag, abi_tag, platform_tag, filename, size, sha256)
+	    VALUES ((SELECT id FROM python_packages WHERE name = 'unrelated'), 'aarch64', 'cp312', 'cp312', 'ohos_aarch64',
+	            'unrelated-1.0-cp312-cp312-ohos_aarch64.whl', 999, '平台里的值')`)
+	before := []int{countSQL(t, pdb, `SELECT count(*) FROM python_packages`), countSQL(t, pdb, `SELECT count(*) FROM python_wheels`)}
+	f := wheelsFixture(t)
+	out := filepath.Join(t.TempDir(), "out")
+	ledger := filepath.Join(t.TempDir(), "ledger")
+	if err := os.MkdirAll(ledger, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunPythonLoad(context.Background(), f.paths, PythonLoadOptions{OutDir: out}, f.log); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "load.sql")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 装载：numpy 1.26.4 平台里已经有（不插入、不改）；其余 4 个包版本插入。wheel 文件 7 个都插入。
+	got, err := runPsql(t, ledger, filepath.Join(out, "load.sql"))
+	if err != nil {
+		t.Fatalf("装载失败：%v\n%s", err, got)
+	}
+	for _, want := range []string{"python_packages：这次给的行|5", "python_packages：插入|4", "python_packages：平台里已经有、没有动|1",
+		"python_wheels：这次给的行|7", "python_wheels：插入|7", "python_wheels：平台里已经有、没有动|0", "python_wheels：包版本不在 python_packages 里、没有写|0"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("装载的结果里应当有 %q；输出是：\n%s", want, got)
+		}
+	}
+	// 第一次装载时台账文件还不存在：没有出错的信息。
+	if strings.Contains(got, "ERROR") || strings.Contains(got, "错误") {
+		t.Errorf("第一次装载的输出里不该有出错的信息：\n%s", got)
+	}
+	if got := countSQL(t, pdb, `SELECT count(*) FROM python_packages WHERE name = 'numpy' AND version = '1.26.4' AND summary = '平台里的说明'`); got != 1 {
+		t.Error("平台里已有的行不应当改")
+	}
+	if n := []int{countSQL(t, pdb, `SELECT count(*) FROM python_packages`), countSQL(t, pdb, `SELECT count(*) FROM python_wheels`)}; n[0] != before[0]+4 || n[1] != before[1]+7 {
+		t.Fatalf("装载以后两张表应当各多 4 行与 7 行，得到 %v（装载以前 %v）", n, before)
+	}
+	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels WHERE filename <> 'unrelated-1.0-cp312-cp312-ohos_aarch64.whl'
+	    AND (size <> 0 OR arch <> 'aarch64' OR uploaded_at IS NULL)`); got != 0 {
+		t.Error("装载进去的 wheel 行 size 应当是 0、arch 是 aarch64、uploaded_at 有值")
+	}
+	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels w JOIN python_packages p ON p.id = w.package_id
+	    WHERE p.name = 'numpy' AND p.version = '1.26.4' AND w.filename = 'numpy-1.26.4-cp312-cp312-ohos_aarch64.whl' AND w.sha256 = 'b1'`); got != 1 {
+		t.Error("numpy 1.26.4 的 wheel 应当指向平台里原有的那一行")
+	}
+	ledgerLines := func(name string) int {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(ledger, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+		return len(lines) - 1
+	}
+	if ledgerLines("python_packages.inserted.csv") != 4 || ledgerLines("python_wheels.inserted.csv") != 7 {
+		t.Fatal("台账里应当记下插入的 4 行与 7 行")
+	}
+
+	// 核对：适配单元按运行时版本是 4、2、2、2，合计 10，与清单相同（平台里原有的 unrelated 那一行也算一个）。
+	got, err = runPsql(t, ledger, filepath.Join(out, "verify.sql"))
+	if err != nil {
+		t.Fatalf("核对失败：%v\n%s", err, got)
+	}
+	if !strings.Contains(got, "3.12|5|4") || !strings.Contains(got, "3.13|2|2") || !strings.Contains(got, "3.14|2|2") ||
+		!strings.Contains(got, "3.15|2|2") || !strings.Contains(got, "11|10") {
+		t.Errorf("核对脚本的结果不对；输出是：\n%s", got)
+	}
+
+	// 再装载一次：台账目录里已经有上一次记下的行，被挡住，两张表不变。
+	if got, err := runPsql(t, ledger, filepath.Join(out, "load.sql")); err == nil || !strings.Contains(got, "当前目录里已经有一次装载记下的行") {
+		t.Fatalf("第二次装载应当被挡住：%v\n%s", err, got)
+	}
+	if n := countSQL(t, pdb, `SELECT count(*) FROM python_wheels`); n != before[1]+7 {
+		t.Fatal("第二次装载被挡住以后表不应当变")
+	}
+	// 撤回：只删这次装入的行。
+	got, err = runPsql(t, ledger, filepath.Join(out, "rollback.sql"))
+	if err != nil {
+		t.Fatalf("撤回失败：%v\n%s", err, got)
+	}
+	if !strings.Contains(got, "python_wheels：删除|7") || !strings.Contains(got, "python_packages：删除|4") {
+		t.Errorf("撤回的结果不对；输出是：\n%s", got)
+	}
+	if n := []int{countSQL(t, pdb, `SELECT count(*) FROM python_packages`), countSQL(t, pdb, `SELECT count(*) FROM python_wheels`)}; n[0] != before[0] || n[1] != before[1] {
+		t.Fatalf("撤回以后两张表应当回到装载以前：%v（装载以前 %v）", n, before)
+	}
+	if got := countSQL(t, pdb, `SELECT count(*) FROM python_wheels WHERE filename = 'unrelated-1.0-cp312-cp312-ohos_aarch64.whl' AND size = 999 AND sha256 = '平台里的值'`); got != 1 {
+		t.Error("撤回不该动平台里原有的 wheel 行")
+	}
+	// 撤回以后台账文件还在：同一个目录里再装载被挡住；撤回第二次时台账里的行已经不在，拒绝。
+	if got, err := runPsql(t, ledger, filepath.Join(out, "load.sql")); err == nil || !strings.Contains(got, "当前目录里已经有一次装载记下的行") {
+		t.Fatalf("撤回以后在同一个目录里装载应当被挡住：%v\n%s", err, got)
+	}
+	if got, err := runPsql(t, ledger, filepath.Join(out, "rollback.sql")); err == nil || !strings.Contains(got, "已经不在了") {
+		t.Fatalf("第二次撤回应当拒绝：%v\n%s", err, got)
+	}
+	// 换一个空的目录可以再装一次。
+	again := filepath.Join(t.TempDir(), "again")
+	if err := os.MkdirAll(again, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := runPsql(t, again, filepath.Join(out, "load.sql")); err != nil {
+		t.Fatalf("换目录以后装载失败：%v\n%s", err, got)
+	}
+	if n := countSQL(t, pdb, `SELECT count(*) FROM python_wheels`); n != before[1]+7 {
+		t.Fatal("换台账目录装载以后表应当与第一次装载以后相同")
+	}
+}
+
+// runPsql 在 dir 目录里用 psql 跑一个脚本，返回输出与出错。连接参数只从环境变量 OHPCD_TEST_PG_* 换成 psql 的环境变量，
+// 不进命令的参数。
+func runPsql(t *testing.T, dir, script string) (string, error) {
+	t.Helper()
+	envOr := func(k, def string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		return def
+	}
+	// 本机的命令（cat）要找得到：PATH 只有 psql 所在的目录与系统的几个目录。
+	psqlPath, err := exec.LookPath("psql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "PATH=") {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, "PATH="+filepath.Dir(psqlPath)+":/usr/local/bin:/usr/bin:/bin",
+		"PGHOST="+os.Getenv("OHPCD_TEST_PG_HOST"),
+		"PGPORT="+envOr("OHPCD_TEST_PG_PORT", "5432"),
+		"PGUSER="+envOr("OHPCD_TEST_PG_USER", "ohpcd_test"),
+		"PGDATABASE="+envOr("OHPCD_TEST_PG_NAME", "ohpcd_artifacts_test"),
+		"PGCONNECT_TIMEOUT=10")
+	if pw := os.Getenv("OHPCD_TEST_PG_PASSWORD"); pw != "" {
+		env = append(env, "PGPASSWORD="+pw)
+	}
+	cmd := exec.Command(psqlPath, "-X", "-A", "-P", "pager=off", "-v", "ON_ERROR_STOP=1", "-f", filepath.ToSlash(script))
+	cmd.Dir = dir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// sha256Hex 是一段内容的 SHA-256（十六进制）。
+func sha256Hex(t *testing.T, s string) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}

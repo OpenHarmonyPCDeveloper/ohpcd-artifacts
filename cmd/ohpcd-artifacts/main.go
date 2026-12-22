@@ -23,6 +23,9 @@
 //	    在本机的控制套接字上接收平台的调用：请组件做一次 registry，按运行编号查结果，读状态文件。
 //	    平时没有常驻进程：没有连接、也没有自己启动的运行在进行时，120 秒后退出。
 //	    鉴权用环境变量 OHPCD_ARTIFACTS_CONTROL_TOKEN 里的令牌；没有配置时拒绝一切请求。
+//	ohpcd-artifacts python-load --out-dir <目录>
+//	    从组件自己的库生成把 Python 两张表装进一个平台数据库用的文件：装载、核对、撤回三个脚本，清单，
+//	    wheel 文件的清单。只读组件自己的库，不连数据库。
 //
 // 每个子命令都接受：
 //
@@ -66,6 +69,7 @@ func main() {
 	var only string
 	var skipFiles, refetchFiles, noPush bool
 	var examples int
+	var outDir string
 	switch job {
 	case "registry":
 		fs.StringVar(&only, "only", "", "只处理这些项，逗号分隔：仓库名（如 pypi）或「仓库名/包名」（如 pypi/numpy）")
@@ -77,6 +81,8 @@ func main() {
 		fs.BoolVar(&noPush, "no-push", false, "只生成、比较，不推送")
 	case "compare":
 		fs.IntVar(&examples, "examples", 20, "每类差别最多列出几条例子；核对时可以调大，把全部差别列出来")
+	case "python-load":
+		fs.StringVar(&outDir, "out-dir", "", "输出目录：装载、核对、撤回三个脚本，清单，wheel 文件的清单写在这里（里面已经有这些文件时不覆盖）")
 	case "conan", "brew", "serve", "seed-adapted", "help", "-h", "--help":
 		// 这几个子命令现在没有自己的选项。
 	default:
@@ -177,6 +183,14 @@ func main() {
 			printErr("seed-adapted", err)
 		}
 		os.Exit(jobs.ExitCode(err))
+	case "python-load":
+		started := time.Now()
+		report, err := jobs.RunPythonLoad(ctx, paths, jobs.PythonLoadOptions{OutDir: outDir}, log)
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			printErr("python-load", err)
+			os.Exit(1)
+		}
 	case "serve":
 		// 收到停止的请求（systemctl stop）时结束：自己启动的运行记成中断。
 		serveCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -219,6 +233,8 @@ func usage() {
   serve      在本机套接字上接收平台的调用
   compare    并行运行期间比对组件与旧采集写出的内容（--examples N 调大例子的条数）
   seed-adapted 切换时运行一次：把平台表里现有的适配包行抄进组件的库，只抄没有的行
+  python-load 从自己的库生成把 Python 两张表装进平台数据库用的文件：装载、核对、撤回三个脚本与清单
+             （--out-dir <目录>；不连平台的数据库）
 
 选项（每个子命令都接受）：
   --config <文件>     设置文件（默认 /etc/ohpcd-artifacts/config.yaml）
