@@ -1,0 +1,21 @@
+# 探测用的工作流：从 GitHub 的运行环境对采集的各个来源各发一次只读请求（《制品采集-流水线运行与发布 设计》第 11.1 节第一步）。
+# 只用手动触发，不定时；不采集、不推送、不发布；不读取任何机密。
+# 仓库的默认权限是只读，这个工作流不需要写权限。动作用完整的提交号固定（actions/checkout v7.0.1）。
+# 每个请求不重试；整个作业限时 15 分钟。结果写在这一步的摘要和日志里。
+name: 探测来源
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: 对各个来源各发一次只读请求
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: 取组件的源码（取 Go 模块这一步要用 go.mod）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 探测
+        run: python3 .github/probe/probe_sources.py

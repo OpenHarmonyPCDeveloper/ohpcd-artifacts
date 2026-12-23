@@ -28,6 +28,7 @@
 | `internal/schema`、`internal/schemas`、`internal/contract`、`internal/readers` | 约定核对用到的那一部分：JSON Schema 子集的解释器、三份模式文件的副本、格式与兼容性核对、各读方解析规则的 Go 转写 |
 | `testdata/published`、`testdata/samples` | 固定下来的两批发布文件与样例（见「测试」一节） |
 | `tools/mksamples` | 从固定下来的那一批生成样例的程序 |
+| `.github/workflows/probe-sources.yml`、`.github/probe/probe_sources.py` | 探测用的工作流，只用手动触发：从 GitHub 的运行环境对采集的各个来源各发一次只读请求（不重试、不带凭据），另装固定版本的 Conan 2、取 Go 模块各一次。不采集、不推送、不发布、不读取任何机密；仓库的默认权限是只读。每个来源的状态码、用时、限流的应答头写在这一步的摘要和日志里 |
 
 ## 用法
 
