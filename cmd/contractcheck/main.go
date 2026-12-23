@@ -1,10 +1,13 @@
-// contractcheck 按《制品数据发布格式 约定》核对发布集（distro 仓库 data 分支上的 6 个文件与发现文档）。
+// contractcheck 按《制品数据发布格式 约定》核对发布集（distro 仓库 data 分支上的 6 个文件与发现文档），以及流水线发布的数据包。
 //
 //	check-set       --dir <目录>                 核对目录里每个文件的格式，以及指纹与文件是否一致
 //	check-baseline  --dir <目录> --baseline <文件> 核对目录里的文件与基线逐字节相同，并通过格式核对
 //	compare         --baseline <目录> --candidate <目录> [--json]
 //	                                             核对新的一批相对旧的一批是「只增」还是「不兼容」
 //	readers         --dir <目录>                 打印每个读方模型在各文件上读到的条数
+//	check-release   --dir <目录> [--tag <标签>] [--repository <组织/仓库>]
+//	                                             核对流水线发布的数据包（平台各表的附件、release.json、SHA256SUMS），
+//	                                             见 internal/release 的 Check；给了 --tag、--repository 时还与说明文件里的相同才算通过
 //
 // 核对全部通过时退出码是 0，有问题时是 1，用法不对时是 2。
 // compare 另有一个退出码 3：没有不兼容的改动，但有数据不同或取值有改动的文件，需要人看过。
@@ -18,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/contract"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/release"
 )
 
 func main() {
@@ -35,6 +39,8 @@ func main() {
 		code = compare(os.Args[2:])
 	case "readers":
 		code = exitCode(readers(os.Args[2:]))
+	case "check-release":
+		code = exitCode(checkRelease(os.Args[2:]))
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -55,11 +61,44 @@ func exitCode(ok bool) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "用法：contractcheck <check-set|check-baseline|compare|readers> [参数]")
+	fmt.Fprintln(os.Stderr, "用法：contractcheck <check-set|check-baseline|compare|readers|check-release> [参数]")
 	fmt.Fprintln(os.Stderr, "  check-set      --dir <目录>")
 	fmt.Fprintln(os.Stderr, "  check-baseline --dir <目录> --baseline <基线文件>")
 	fmt.Fprintln(os.Stderr, "  compare        --baseline <目录> --candidate <目录> [--json]")
 	fmt.Fprintln(os.Stderr, "  readers        --dir <目录>")
+	fmt.Fprintln(os.Stderr, "  check-release  --dir <目录> [--tag <标签>] [--repository <组织/仓库>]")
+}
+
+// checkRelease 核对一个数据包，每个文件一行，再列出发现的问题。
+func checkRelease(args []string) bool {
+	fs := flag.NewFlagSet("check-release", flag.ContinueOnError)
+	dir := fs.String("dir", "", "数据包所在的目录")
+	tag := fs.String("tag", "", "正在取的 Release 的标签；给了就与说明文件里的相同才算通过")
+	repository := fs.String("repository", "", "发布数据包的仓库（组织加仓库名）；给了就与说明文件里的相同才算通过")
+	if fs.Parse(args) != nil || *dir == "" {
+		usage()
+		return false
+	}
+	r := release.Check(*dir, release.CheckOptions{Tag: strings.TrimSpace(*tag), Repository: strings.TrimSpace(*repository)})
+	ok := true
+	for _, f := range r.Files {
+		state := "通过"
+		if !f.OK {
+			state, ok = "不通过", false
+		}
+		if f.Rows >= 0 {
+			fmt.Printf("%s：%d 字节，%d 行，%s\n", f.Name, f.Bytes, f.Rows, state)
+		} else {
+			fmt.Printf("%s：%d 字节，%s\n", f.Name, f.Bytes, state)
+		}
+	}
+	printList("问题：", r.Problems)
+	if r.Passed() {
+		fmt.Println("结论：通过")
+	} else {
+		fmt.Println("结论：不通过")
+	}
+	return ok && r.Passed()
 }
 
 func checkSet(args []string) bool {

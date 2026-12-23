@@ -6,8 +6,8 @@
 
 | 程序 | 做什么 |
 |---|---|
-| `ohpcd-artifacts` | 采集制品仓、支持列表、npm 清单、Conan、brew 配方；导出发布集；并行运行期间与旧采集比对；在本机的控制套接字上接收平台的调用 |
-| `contractcheck` | 按《制品数据发布格式 约定》核对发布集。发布集指 distro 仓库 `data` 分支 `catalog/` 下的 6 个文件，加上网关对外提供的发现文档（`discovery.json`） |
+| `ohpcd-artifacts` | 采集制品仓、支持列表、npm 清单、Conan、brew 配方；导出发布集；并行运行期间与旧采集比对；在本机的控制套接字上接收平台的调用；生成流水线发布的数据包 |
+| `contractcheck` | 按《制品数据发布格式 约定》核对发布集与流水线发布的数据包。发布集指 distro 仓库 `data` 分支 `catalog/` 下的 6 个文件，加上网关对外提供的发现文档（`discovery.json`）；数据包指平台各表的附件、`release.json` 与 `SHA256SUMS` |
 
 ## 组成
 
@@ -16,8 +16,10 @@
 | `cmd/ohpcd-artifacts` | 采集组件的命令行程序 |
 | `cmd/contractcheck` | 核对发布集的命令行程序 |
 | `internal/config` | 设置文件与环境变量里的凭据 |
-| `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`seed-adapted`、`python-load`、`python-reload`、`serve`；运行记录、文件锁、状态文件 |
+| `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`seed-adapted`、`python-load`、`python-reload`、`package`、`serve`；运行记录、文件锁、状态文件 |
 | `internal/pyload` | `python-load`、`python-reload`：从组件自己的库生成把 Python 两张表装进平台数据库用的文件（装载、核对、撤回三个脚本，清单） |
+| `internal/release` | `package`：从组件自己的库生成流水线发布的数据包（《制品数据发布格式 约定》第 3.6、3.7 节）——平台各表的 13 个附件、说明文件 `release.json`、校验文件 `SHA256SUMS`；`contractcheck check-release` 核对这样的数据包 |
+| `internal/buildinfo` | 组件自己的版本与提交号（编译时写进程序），以及运行中的程序的 SHA-256；`package` 把它们写进说明文件 |
 | `internal/store` | 组件自己的库（SQLite，表结构在 `schema_1.sql`、`schema_2.sql`、`schema_3.sql`，按文件名里的序号依次执行，库里记着执行到第几版） |
 | `internal/cnb`、`internal/pipindex`、`internal/wheel` | 制品仓接口的客户端；pip 索引文件列表页的读取；wheel 文件名的解析 |
 | `internal/platform` | 平台 9 张表的列定义，逐行比较两边的内容，连接平台的库（只读） |
@@ -49,6 +51,7 @@ go build -o contractcheck ./cmd/contractcheck
 | `seed-adapted` | 切换的时候运行一次：把平台的表 `npm_packages` 里现有的适配包行（`@ohos-ports/` 下、类型是 `adapted`）抄进组件自己的库，只抄组件的库里没有的行 | 组件自己的库；只读平台的表 |
 | `python-load` | 从自己的库生成把 Python 两张表装进一个平台数据库用的文件：装载、核对、撤回三个脚本，清单，wheel 文件的清单（见「每件事的细节」）。`--out-dir <目录>` 是输出目录，里面已经有这些文件时不覆盖 | 输出目录里的 5 个文件；不连数据库，不记运行 |
 | `python-reload` | 平台的表里已经有数据时用：生成同名的 5 个文件，内容不同——装载脚本只插入平台里没有的行，并把已有的 wheel 文件行的 `uploaded_at`、`size` 与 `sha256` 改成这次数据里的值（见「每件事的细节」）。`--out-dir <目录>` 同上 | 输出目录里的 5 个文件；不连数据库，不记运行 |
+| `package` | 从自己的库生成流水线发布的数据包：平台各表的 13 个附件、说明文件 `release.json`、校验文件 `SHA256SUMS`（见「每件事的细节」）。`--out-dir <目录>` 是输出目录，还不存在或者是空目录；`--repository <组织/仓库>` 是发布数据包的仓库；`--tag <标签>` 不给时是 `catalog-<世界时的日期与时分>`；`--registry-report <文件>` 是这一次运行里 `registry` 的输出；`--cold-start` 表示这一次运行是冷启动 | 输出目录里的 15 个文件；只读组件自己的库，不连数据库，不加锁、不记运行 |
 | `serve` | 在本机的控制套接字上接收平台的调用（见「控制接口」一节） | 组件自己的库、运行记录、状态文件 |
 
 每个子命令都接受：
@@ -69,6 +72,8 @@ ohpcd-artifacts export --no-push
 ohpcd-artifacts compare
 ohpcd-artifacts python-load --out-dir <输出目录>
 ohpcd-artifacts python-reload --out-dir <输出目录>
+ohpcd-artifacts registry > <registry 的输出>.json
+ohpcd-artifacts package --out-dir <输出目录> --repository <组织/仓库> --registry-report <registry 的输出>.json
 ohpcd-artifacts serve
 ```
 
@@ -81,7 +86,7 @@ ohpcd-artifacts serve
 | 2 | 用法不对 |
 | 3 | 这件事已有运行在进行（文件锁被占用）。`serve` 不用这个退出码：同一件事已在运行时，它回 `409` |
 
-每次运行的标准输出是一份 JSON（`result`，有的带 `details`、`elapsed_seconds`；`serve` 不输出）；日志写在标准错误输出。
+每次运行的标准输出是一份 JSON（`result`，有的带 `details`、`elapsed_seconds`；`registry` 带 `--only` 时另有 `only`，列出给出的几项；`serve` 不输出）；日志写在标准错误输出。
 
 ### 同一件事只跑一个
 
@@ -168,6 +173,13 @@ ohpcd-artifacts serve
 
   演练时 `target` 写 `rehearsal`。`expect_wheels` 的数由运行的人在装载以前只读地数出来（`SELECT count(*) FROM python_wheels;`），装载与核对时填同一个数；`ledger_dir` 是一个事先建好的空目录，装载与核对、撤回用同一个。
 
+- `package`：从组件自己的库生成流水线发布的数据包（《制品数据发布格式 约定》第 3.6、3.7 节）。只读自己的库，不连数据库，不加锁、不记运行，不写状态文件。输出目录里 15 个文件：
+  - `platform/` 下的 13 个附件：平台各表的全部行，每行一个紧凑的 JSON 对象，整个文件用 gzip 压缩——`python_support`、`npm_packages`、`python_packages`、`reg_packages` 各有主数据与易变数据两个附件，`python_support_daily`、`npm_daily`、`python_wheels` 各一个，`support_sync_state`、`hot_packages_stats` 只有易变数据的一个。行按唯一键排序且不重复；时间写成世界时的 `年-月-日T时:分:秒Z`，日期写成 `年-月-日`，整数写成整数，空值写 `null`；压缩包的头部不写生成时间与原文件名。同一批行两次写出的附件字节相同。`python_wheels` 的行由库里的文件记录得出（与只写 Python 两张表的方式取同样的文件）：没有大小写 0，没有版本标签推送时间的 `uploaded_at` 写 `null`。
+  - `release.json`：说明文件——格式版本、标签、仓库名、生成时间、是不是冷启动、组件的版本、提交号与程序的 SHA-256、各来源最近一次成功运行结束的时刻、每个附件的字节数、SHA-256 与行数；`python_packages`、`reg_packages` 的主数据附件另带 `delete_allowed`（读的一方写进平台的表时允不允许删除列表里没有的行），`reg_packages` 允许删除时另带 `url_pattern`。
+  - `SHA256SUMS`：每个附件与 `release.json` 一行，写法与 `sha256sum` 的输出相同（`sha256sum -c SHA256SUMS` 能直接核对）。
+
+  `delete_allowed` 的规则与组件直接写平台的表时相同：`python_packages` 要删除名单（`registry.purge_registries`）里有 `pypi`、并且这一次 `registry` 完整地同步了 `pypi`、没有出错；`reg_packages` 要删除名单里有类型不是 `pypi` 的仓、这一次完整地同步了它、取详情失败的包不超过 20%（`registry` 的输出里只有全部的仓合计跳过的条数，所以按合计判断，比按单个仓判断更严）。这一次没有运行 `registry`（没有给 `--registry-report`）、`registry` 用了 `--only`、或者没有同步设置里的全部仓库时，两张表都不允许删除。删除名单里有几个类型不是 `pypi` 的仓时 `reg_packages` 也不删除（说明文件里只记得出一个网页地址样式）。
+  映像是空的而这张表的映像不应该为空时（`python_support`、`npm_packages`、`python_packages`、`reg_packages`；上游取到的东西为空时组件不写映像）不生成数据包：这样的数据包发出去，读的一方会把它当成完整的数据。
 - `seed-adapted`：切换的时候运行一次，不放进定时运行。读平台的表 `npm_packages` 里 `@ohos-ports/` 下、类型是 `adapted` 的行，把组件的库里没有的包名抄进组件自己的库，已有的行不覆盖；抄进来的行各列照平台上的值（版本、是否平台二进制、发布时间、第一次与最后一次见到的时间），以后与搜索取到的适配包行一样处理。为什么要抄：旧采集从不删除 `@ohos-ports/` 下的适配包行，npm 的搜索接口返回不全，平台的表里留着搜索现在不返回的包；组件的库是从空开始的，不抄的话切换后发布的 npm 清单会少这些包。旧采集在切换以前还在往平台的表里加行，所以这一步放在切换的步骤里运行一次，不重复运行。这一步与 `support` 互斥（两者都写组件库里的 `npm_packages`），`support` 正在运行时退出码是 3，等它结束以后再运行。结果里是三个数：`platform_adapted_rows`（平台的表里的适配包行）、`inserted`（抄进来的）、`already_present`（组件的库里已有的）；运行记录的细节里记着抄进去的包名（`inserted_names`）。这一步不写状态文件。对平台的表只在只读事务里查询。
 
 ## 数据目录、运行记录与状态文件
@@ -289,9 +301,14 @@ ohpcd-artifacts serve
 
 # 打印每个读方模型在各文件上读到的条数
 ./contractcheck readers --dir <目录>
+
+# 核对一个流水线发布的数据包（package 写出的目录）；给了 --tag、--repository 时，还要与说明文件里的相同才算通过
+./contractcheck check-release --dir <目录> [--tag <标签>] [--repository <组织/仓库>]
 ```
 
-退出码：`check-set`、`check-baseline`、`readers` 通过是 0、有问题是 1；`compare` 只增（或没有变化、只多了新文件）是 0、有不兼容的改动是 1、没有不兼容的改动但有「数据不同」或「取值有改动」的文件是 3；用法不对是 2。
+`check-release` 核对：`release.json` 是约定的写法（缩进 2 格、末尾一个换行、键的顺序固定）；`SHA256SUMS` 每行的写法与 `sha256sum` 的输出相同、按名字排序、不重复，有 `release.json` 的一行；目录里的文件恰好是说明文件列出的附件加上 `release.json` 与 `SHA256SUMS`；每个附件的字节数、SHA-256、行数与两个文件里记的相同；`platform/` 下每个附件的内容合乎约定（每行的键与顺序、值的写法、按唯一键排序且不重复、紧凑的写法、压缩包的头部）。
+
+退出码：`check-set`、`check-baseline`、`readers`、`check-release` 通过是 0、有问题是 1；`compare` 只增（或没有变化、只多了新文件）是 0、有不兼容的改动是 1、没有不兼容的改动但有「数据不同」或「取值有改动」的文件是 3；用法不对是 2。
 
 `check-set` 的指纹来源：目录里有 `discovery.json` 时用它的 `catalog_fingerprints`，否则用导出过程写出的 `fingerprints.json`，两者都没有时只核对文件格式。
 
@@ -330,6 +347,7 @@ go run ./tools/mksamples  # 重新生成 testdata/samples
 - 只是数据更新时判为「数据不同」或「取值有改动」，不判为不兼容（`TestDataChangesAreNotIncompatible`）。
 - 数据分支上相邻的两批真实文件：六个文件的字节都不同，没有不兼容的改动；数据没有变的文件判为「没有变化」（`TestTwoHourlyBatchesAreCompatible`）。
 - 三份模式文件只用到解释器支持的关键字（`TestSchemasUseOnlySupportedKeywords`、`TestSchemaRefNodesHaveNoSiblingRules`）。
+- 数据包（`internal/release`）：13 个附件里每一行的键与约定第 3.6 节的表相同、顺序相同，行按唯一键排序，值的类型合乎列的类型与规定（约定第 8 节的用例 9、10、11；`TestAttachmentsMatchAgreedFormat`）；列的类型与能不能为空与平台表的建表语句相同（`TestColumnKindsMatchPlatformSchema`）；同一批行两次写出的附件字节相同（用例 12；`TestAttachmentsAreByteIdentical`）；说明文件与校验文件的写法（`TestManifestAndSumsShape`）；核对能查出改一个字节、少一个附件、多一个文件、说明文件少列或多列、校验文件少一行、行数不对、键的顺序不对（用例 13、24；`TestCheckPassesAndDetectsEveryChange`），以及附件内容不合约定的各种情形（`TestValidateAttachmentRejectsBadContent`）；校验文件能用 `sha256sum -c` 核对（`TestSumsMatchesSha256sum`）；`delete_allowed` 的各种情形（`TestDeleteDecision`）。`internal/jobs` 的 `TestRunPackageProducesCheckableRelease` 从命令这一层生成数据包并核对。
 
 ## 约定
 

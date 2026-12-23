@@ -23,6 +23,12 @@
 //	    在本机的控制套接字上接收平台的调用：请组件做一次 registry，按运行编号查结果，读状态文件。
 //	    平时没有常驻进程：没有连接、也没有自己启动的运行在进行时，120 秒后退出。
 //	    鉴权用环境变量 OHPCD_ARTIFACTS_CONTROL_TOKEN 里的令牌；没有配置时拒绝一切请求。
+//	ohpcd-artifacts package --out-dir <目录> --repository <组织/仓库> [--tag <标签>] [--registry-report <文件>] [--cold-start]
+//	    从组件自己的库生成流水线发布的数据包（《制品数据发布格式 约定》第 3.6、3.7 节）：平台各表的 13 个附件、
+//	    说明文件 release.json 与校验文件 SHA256SUMS，写进 --out-dir（还不存在，或者是空目录）。
+//	    只读组件自己的库，不连数据库，不加锁、不记运行。--tag 不给时是 catalog-<世界时的日期与时分>。
+//	    --registry-report 是这一次运行里 registry 写到标准输出的 JSON 存成的文件：说明文件里两张表允不允许删除按它判断，
+//	    不给时都不允许删除。--cold-start 表示这一次运行是冷启动（数据目录是新的）。
 //	ohpcd-artifacts python-load --out-dir <目录>
 //	    从组件自己的库生成把 Python 两张表装进一个平台数据库用的文件：装载、核对、撤回三个脚本，清单，
 //	    wheel 文件的清单。只读组件自己的库，不连数据库。装载与撤回脚本用 psql 执行时要带 -v target=production（或演练用的
@@ -75,8 +81,15 @@ func main() {
 	var only string
 	var skipFiles, refetchFiles, noPush bool
 	var examples int
-	var outDir string
+	var outDir, tag, repository, registryReport string
+	var coldStart bool
 	switch job {
+	case "package":
+		fs.StringVar(&outDir, "out-dir", "", "数据包写到的目录（还不存在，或者是空目录）")
+		fs.StringVar(&repository, "repository", "", "发布数据包的仓库在 GitHub 上的名字（组织加仓库名）")
+		fs.StringVar(&tag, "tag", "", "这一期的标签（不给时是 catalog-<世界时的日期与时分>）")
+		fs.StringVar(&registryReport, "registry-report", "", "这一次运行里 registry 写到标准输出的 JSON 存成的文件；不给时不允许删除")
+		fs.BoolVar(&coldStart, "cold-start", false, "这一次运行是冷启动：数据目录是新的，没有沿用以前的数据")
 	case "registry":
 		fs.StringVar(&only, "only", "", "只处理这些项，逗号分隔：仓库名（如 pypi）或「仓库名/包名」（如 pypi/numpy）")
 		fs.BoolVar(&skipFiles, "skip-files", false, "不取文件列表页")
@@ -128,7 +141,12 @@ func main() {
 		}
 		started := time.Now()
 		report, details, err := jobs.RunRegistry(ctx, cfg, sec, paths, opts, log)
-		printJSON(map[string]any{"result": report, "details": details, "elapsed_seconds": roundSeconds(time.Since(started))})
+		out := map[string]any{"result": report, "details": details, "elapsed_seconds": roundSeconds(time.Since(started))}
+		if len(opts.Only) > 0 {
+			// package 子命令靠这一项知道这一次只采集了给出的几项、不允许删除（internal/release 的 decideDelete）。
+			out["only"] = opts.Only
+		}
+		printJSON(out)
 		if err != nil {
 			printErr("registry", err)
 		}
@@ -189,6 +207,15 @@ func main() {
 			printErr("seed-adapted", err)
 		}
 		os.Exit(jobs.ExitCode(err))
+	case "package":
+		started := time.Now()
+		report, err := jobs.RunPackage(ctx, cfg, sec, paths, jobs.PackageOptions{OutDir: outDir, Tag: tag, Repository: repository,
+			RegistryReport: registryReport, ColdStart: coldStart}, log)
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			printErr("package", err)
+			os.Exit(1)
+		}
 	case "python-load", "python-reload":
 		started := time.Now()
 		run := jobs.RunPythonLoad
@@ -243,6 +270,8 @@ func usage() {
   serve      在本机套接字上接收平台的调用
   compare    并行运行期间比对组件与旧采集写出的内容（--examples N 调大例子的条数）
   seed-adapted 切换时运行一次：把平台表里现有的适配包行抄进组件的库，只抄没有的行
+  package    从自己的库生成流水线发布的数据包：平台各表的 13 个附件、release.json、SHA256SUMS
+             （--out-dir <目录> --repository <组织/仓库>；不连平台的数据库）
   python-load 从自己的库生成把 Python 两张表装进平台数据库用的文件：装载、核对、撤回三个脚本与清单
              （--out-dir <目录>；不连平台的数据库）
   python-reload 平台的表里已经有数据时用：生成同名的五个文件，装载脚本只插入平台里没有的行，并更新已有的行的
