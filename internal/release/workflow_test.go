@@ -461,8 +461,15 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(work, "runner-temp", "out", "previous")); err != nil {
 		t.Fatal(err)
 	}
-	if code, out := runStep(byName("package", "取上一期的说明文件、校验文件与状态附件"), ""); code == 0 || !strings.Contains(out, "SHA-256 与说明文件里记的不同") {
-		t.Errorf("上一期的状态附件坏了时那一步应停下并写明原因：退出码 %d\n%s", code, out)
+	// 停下的说明写明是哪一期（标签）、哪一道核对没有过，运行记录的摘要里也有；不写出文件里的内容。
+	stopped := "上一期（" + tag3 + "）里的状态附件核对不过，这一次运行停下"
+	if code, out := runStep(byName("package", "取上一期的说明文件、校验文件与状态附件"), ""); code == 0 ||
+		!strings.Contains(out, "SHA-256 与说明文件里记的不同") || !strings.Contains(out, stopped) ||
+		!strings.Contains(out, "没有过的核对：\n问题：state.tar.gz：SHA-256 与说明文件里记的不同") {
+		t.Errorf("上一期的状态附件坏了时那一步应停下，并写明是哪一期、哪一道核对没有过：退出码 %d\n%s", code, out)
+	}
+	if s := summaryText(); !strings.Contains(s, stopped) || !strings.Contains(s, "问题：state.tar.gz：SHA-256 与说明文件里记的不同") {
+		t.Errorf("运行记录的摘要里应写明是哪一期、哪一道核对没有过：\n%s", s)
 	}
 }
 

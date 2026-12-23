@@ -76,9 +76,12 @@ jobs:
           gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$RUNNER_TEMP/out/previous"
           # 只取这三个文件，不取 13 个数据附件（上一期没有状态附件时 gh 会报没有这样的附件，不算错）。
           # 状态附件核对不过时停下：已发布的 Release 里有损坏的东西，不能悄悄丢开以前的采集记录、按冷启动处理。
+          # 停下时写明是哪一期、哪一道核对没有过：核对程序写出的「问题：」各行只有文件名与字节数，不写出文件里的内容。
+          # 停下以后怎样恢复，见 README「发布数据包的工作流」一节。
           gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern state.tar.gz --dir "$RUNNER_TEMP/out/previous" || true
           code=0
-          "$RUNNER_TEMP/bin/contractcheck" check-state --dir "$RUNNER_TEMP/out/previous" --tag "$previous" || code=$?
+          "$RUNNER_TEMP/bin/contractcheck" check-state --dir "$RUNNER_TEMP/out/previous" --tag "$previous" > "$RUNNER_TEMP/out/check-state.txt" || code=$?
+          cat "$RUNNER_TEMP/out/check-state.txt"
           case $code in
             0) ;;
             3)
@@ -87,7 +90,11 @@ jobs:
               rm -f "$RUNNER_TEMP/out/previous/state.tar.gz"
               ;;
             *)
-              echo "上一期（$previous）里的状态附件核对不过（退出码 $code）：已发布的 Release 里有损坏的东西，这一次运行停下，不按冷启动处理。"
+              {
+                echo "上一期（$previous）里的状态附件核对不过，这一次运行停下，不按冷启动处理：已发布的 Release 里有损坏的东西。"
+                echo "没有过的核对："
+                grep '^问题：' "$RUNNER_TEMP/out/check-state.txt" || echo "  - 核对程序以 $code 退出，没有写明是哪一道核对。"
+              } | tee -a "$GITHUB_STEP_SUMMARY"
               exit 1
               ;;
           esac
