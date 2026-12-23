@@ -8,17 +8,28 @@
 //	check-release   --dir <目录> [--tag <标签>] [--repository <组织/仓库>]
 //	                                             核对流水线发布的数据包（平台各表的附件、release.json、SHA256SUMS），
 //	                                             见 internal/release 的 Check；给了 --tag、--repository 时还与说明文件里的相同才算通过
+//	release-decide  --current <release.json> [--previous <上一期的 release.json>] [--min-age 6h] [--now <时间>]
+//	                                             判断这一期要不要建 Release：主数据与上一期不同，或者距上一期满 --min-age 才建
+//	release-select  --list <文件> [--previous|--drafts] [--max-age 336h] [--now <时间>]
+//	                                             按 gh release list --json tagName,isDraft,publishedAt 的输出挑出标签，一行一个：
+//	                                             不带选择项时是发布了新的一期以后要删除的旧 Release，
+//	                                             --previous 是上一期的标签，--drafts 是流水线留下的草稿
+//	release-restore --dir <目录>                 把从 Release 下载下来的一批文件按说明文件放回数据包的目录结构
 //
 // 核对全部通过时退出码是 0，有问题时是 1，用法不对时是 2。
 // compare 另有一个退出码 3：没有不兼容的改动，但有数据不同或取值有改动的文件，需要人看过。
+// release-decide 要建 Release 时退出码是 0，不建时是 3。
 package main
 
 import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/contract"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/release"
@@ -41,6 +52,12 @@ func main() {
 		code = exitCode(readers(os.Args[2:]))
 	case "check-release":
 		code = exitCode(checkRelease(os.Args[2:]))
+	case "release-decide":
+		code = releaseDecide(os.Args[2:])
+	case "release-select":
+		code = releaseSelect(os.Args[2:])
+	case "release-restore":
+		code = releaseRestore(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -60,13 +77,20 @@ func exitCode(ok bool) int {
 	return 1
 }
 
+// notNeeded 是 release-decide 的第三个退出码：这一期不建 Release。
+const notNeeded = 3
+
 func usage() {
-	fmt.Fprintln(os.Stderr, "用法：contractcheck <check-set|check-baseline|compare|readers|check-release> [参数]")
-	fmt.Fprintln(os.Stderr, "  check-set      --dir <目录>")
-	fmt.Fprintln(os.Stderr, "  check-baseline --dir <目录> --baseline <基线文件>")
-	fmt.Fprintln(os.Stderr, "  compare        --baseline <目录> --candidate <目录> [--json]")
-	fmt.Fprintln(os.Stderr, "  readers        --dir <目录>")
-	fmt.Fprintln(os.Stderr, "  check-release  --dir <目录> [--tag <标签>] [--repository <组织/仓库>]")
+	fmt.Fprintln(os.Stderr, "用法：contractcheck <check-set|check-baseline|compare|readers|check-release|release-decide|release-select|release-restore> [参数]")
+	fmt.Fprintln(os.Stderr, "  check-set       --dir <目录>")
+	fmt.Fprintln(os.Stderr, "  check-baseline  --dir <目录> --baseline <基线文件>")
+	fmt.Fprintln(os.Stderr, "  compare         --baseline <目录> --candidate <目录> [--json]")
+	fmt.Fprintln(os.Stderr, "  readers         --dir <目录>")
+	fmt.Fprintln(os.Stderr, "  check-release   --dir <目录> [--tag <标签>] [--repository <组织/仓库>]")
+	fmt.Fprintln(os.Stderr, "  release-decide  --current <release.json> [--previous <上一期的 release.json>] [--min-age 6h] [--now <时间>]")
+	fmt.Fprintln(os.Stderr, "  release-select  --list <文件> [--previous|--drafts] [--max-age 336h] [--now <时间>]")
+	fmt.Fprintln(os.Stderr, "  release-restore --dir <目录>")
+	fmt.Fprintln(os.Stderr, "退出码：通过 0，有问题 1，用法不对 2；compare 另有 3（需要人看过）；release-decide 另有 3（这一期不建 Release）")
 }
 
 // checkRelease 核对一个数据包，每个文件一行，再列出发现的问题。
@@ -99,6 +123,140 @@ func checkRelease(args []string) bool {
 		fmt.Println("结论：不通过")
 	}
 	return ok && r.Passed()
+}
+
+// releaseDecide 判断这一期要不要建 Release：要建时退出码 0，不建时是 3；出错是 1，用法不对是 2。
+// --now 给了时按它判断距今多久（年-月-日T时:分:秒Z，或者带时区的写法）；不给就是现在。
+func releaseDecide(args []string) int {
+	fs := flag.NewFlagSet("release-decide", flag.ContinueOnError)
+	current := fs.String("current", "", "这一期的说明文件 release.json")
+	previous := fs.String("previous", "", "最新一个 Release 里的说明文件；还没有 Release 时不给")
+	minAge := fs.Duration("min-age", release.DefaultMinPublishAge, "主数据没有变化时，两期之间至少隔多久才再建一期")
+	now := fs.String("now", "", "按什么时间判断距上一期多久；不给就是现在")
+	if fs.Parse(args) != nil || *current == "" {
+		usage()
+		return 2
+	}
+	at, code := parseNow(*now)
+	if code != 0 {
+		return code
+	}
+	var prev []byte
+	if *previous != "" {
+		var err error
+		if prev, err = os.ReadFile(*previous); err != nil {
+			fmt.Println("读不了上一期的说明文件：", err)
+			return 1
+		}
+	}
+	cur, err := os.ReadFile(*current)
+	if err != nil {
+		fmt.Println("读不了这一期的说明文件：", err)
+		return 1
+	}
+	d, err := release.DecidePublish(prev, cur, at, *minAge)
+	if err != nil {
+		fmt.Println("判断不了这一期要不要建 Release：", err)
+		return 1
+	}
+	printList("与上一期不同的附件：", d.Changed)
+	printList("上一期有、这一期没有的附件：", d.Removed)
+	if d.Publish {
+		fmt.Println("结论：这一期建 Release——" + d.Reason)
+		return 0
+	}
+	fmt.Println("结论：这一期不建 Release——" + d.Reason)
+	return notNeeded
+}
+
+// releaseSelect 按 gh release list 的输出挑出标签，一行一个写到标准输出：不带选择项时是发布了新的一期以后要删除的
+// 旧 Release（超过 --max-age 的，最新的一期与上一期除外），--previous 是上一期的标签，--drafts 是流水线留下的草稿。
+// 没有要给出的标签时什么都不输出。出错是 1，用法不对是 2。
+func releaseSelect(args []string) int {
+	fs := flag.NewFlagSet("release-select", flag.ContinueOnError)
+	list := fs.String("list", "", "gh release list --json tagName,isDraft,publishedAt 的输出（文件，- 是标准输入）")
+	previous := fs.Bool("previous", false, "给出上一期的标签")
+	drafts := fs.Bool("drafts", false, "给出流水线留下的草稿的标签")
+	maxAge := fs.Duration("max-age", release.DefaultReleaseMaxAge, "一个 Release 保留多久")
+	now := fs.String("now", "", "按什么时间判断保留期；不给就是现在")
+	if fs.Parse(args) != nil || *list == "" || (*previous && *drafts) {
+		usage()
+		return 2
+	}
+	at, code := parseNow(*now)
+	if code != 0 {
+		return code
+	}
+	var data []byte
+	var err error
+	if *list == "-" {
+		data, err = io.ReadAll(os.Stdin)
+	} else {
+		data, err = os.ReadFile(*list)
+	}
+	if err != nil {
+		fmt.Println("读不了 Release 的清单：", err)
+		return 1
+	}
+	releases, err := release.ParseReleaseList(data)
+	if err != nil {
+		fmt.Println("读不了 Release 的清单：", err)
+		return 1
+	}
+	var tags []string
+	switch {
+	case *previous:
+		if tag, ok := release.PreviousRelease(releases); ok {
+			tags = []string{tag}
+		}
+	case *drafts:
+		tags = release.StaleDrafts(releases)
+	default:
+		d := release.DecidePrune(releases, at, *maxAge)
+		tags = d.Delete
+		// 最新的一期与上一期超过保留期也不删；写到这里是为了在运行记录里看得到。
+		if len(d.Kept) > 0 {
+			fmt.Fprintln(os.Stderr, "超过保留期、因为是最新的两期而留下的："+strings.Join(d.Kept, "、"))
+		}
+	}
+	for _, tag := range tags {
+		fmt.Println(tag)
+	}
+	return 0
+}
+
+// releaseRestore 把从 Release 下载下来的一批文件放回数据包的目录结构；放回以后再用 check-release 核对。
+func releaseRestore(args []string) int {
+	fs := flag.NewFlagSet("release-restore", flag.ContinueOnError)
+	dir := fs.String("dir", "", "从 Release 下载下来的文件所在的目录")
+	if fs.Parse(args) != nil || *dir == "" {
+		usage()
+		return 2
+	}
+	moved, err := release.RestoreLayout(*dir)
+	if err != nil {
+		fmt.Println("放回目录结构出错：", err)
+		return 1
+	}
+	for _, name := range moved {
+		fmt.Printf("%s 放回 platform/ 目录\n", name)
+	}
+	fmt.Printf("结论：放回了 %d 个附件\n", len(moved))
+	return 0
+}
+
+// parseNow 读 --now：不给就是现在。读不懂时打印原因并返回退出码 1。
+func parseNow(now string) (time.Time, int) {
+	if now == "" {
+		return time.Now(), 0
+	}
+	// RFC3339Nano 的写法读的时候也认不带小数秒的（2026-12-23T12:00:00Z）。
+	at, err := time.Parse(time.RFC3339Nano, now)
+	if err != nil {
+		fmt.Println("读不懂 --now 的时间", strconv.Quote(now), "：要写成 2026-12-23T12:00:00Z")
+		return time.Time{}, 1
+	}
+	return at, 0
 }
 
 func checkSet(args []string) bool {

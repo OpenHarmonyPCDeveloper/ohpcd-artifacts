@@ -1,0 +1,151 @@
+# 正式的采集与发布：采集各个来源，生成数据包，发布到本仓库的 Release（《制品采集-流水线运行与发布 设计》第 4.2 节、第 5 节、第 6 节）。
+# 现在只写了「生成数据包」与「发布」两段；采集那一段还没有写（下面标着「还没有写」的那一步），
+# 所以这个工作流现在运行起来会在那一步停下：不生成数据包，也不发布。
+# 只用手动触发；定时的运行等仓库的可见性定了以后再开（架构会话第 66 条）。
+# 仓库的默认权限是只读。只有「建 Release」的那一个作业另外要写权限，用来建 Release、上传附件、删除旧的 Release。
+# 同一时间只运行一个：后来的排队，不取消正在运行的那个。用到的动作都固定到完整的提交号。
+name: 采集并发布
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: publish
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  package:
+    name: 生成数据包
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
+      publish: ${{ steps.decide.outputs.publish }}
+    steps:
+      - name: 取组件的源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 编程序（用的 Go 的版本写在 go.mod 里；运行机上自带的比它旧时，go 命令自己取那一个版本）
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/data" "$RUNNER_TEMP/out" "$RUNNER_TEMP/run"
+          go build -trimpath -o "$RUNNER_TEMP/bin/ohpcd-artifacts" ./cmd/ohpcd-artifacts
+          go build -trimpath -o "$RUNNER_TEMP/bin/contractcheck" ./cmd/contractcheck
+      # 采集那一段（恢复状态、装 Conan 2、依次运行组件的各个子命令，registry 的输出存成 $RUNNER_TEMP/out/registry.json）
+      # 写好以后替换这一步。
+      - name: 采集（还没有写）
+        run: |
+          echo "采集那一段还没有写进这个工作流文件。这一次运行到这里停下：不生成数据包，也不发布。"
+          exit 1
+      - name: 生成数据包并核对
+        id: package
+        run: |
+          # 现在每一次运行都是冷启动（上面还没有恢复状态那一步）：采集那一段写好以后，这里改成按恢复状态的结果给 --cold-start。
+          if [ ! -f "$RUNNER_TEMP/out/registry.json" ]; then
+            echo "采集那一段没有写出 registry 的输出，不生成数据包。"
+            exit 1
+          fi
+          tag="$(date -u +catalog-%Y%m%d-%H%M)"
+          mkdir "$RUNNER_TEMP/out/package"
+          "$RUNNER_TEMP/bin/ohpcd-artifacts" package --data-dir "$RUNNER_TEMP/data" --run-dir "$RUNNER_TEMP/run" \
+            --out-dir "$RUNNER_TEMP/out/package" --repository "$GITHUB_REPOSITORY" --tag "$tag" \
+            --registry-report "$RUNNER_TEMP/out/registry.json" --cold-start > "$RUNNER_TEMP/out/package.json"
+          "$RUNNER_TEMP/bin/contractcheck" check-release --dir "$RUNNER_TEMP/out/package" --tag "$tag" --repository "$GITHUB_REPOSITORY" \
+            | tee "$RUNNER_TEMP/out/check.txt"
+          {
+            echo "### 数据包（$tag）"
+            echo '```'
+            cat "$RUNNER_TEMP/out/check.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: 取上一期的说明文件
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,publishedAt --limit 1000 > "$RUNNER_TEMP/out/releases.json"
+          previous="$("$RUNNER_TEMP/bin/contractcheck" release-select --list "$RUNNER_TEMP/out/releases.json" --previous)"
+          if [ -z "$previous" ]; then
+            echo "仓库里还没有流水线发布的 Release。"
+            exit 0
+          fi
+          mkdir "$RUNNER_TEMP/out/previous"
+          gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern release.json --dir "$RUNNER_TEMP/out/previous"
+          echo "上一期：$previous"
+      - name: 判断这一期要不要建 Release
+        id: decide
+        run: |
+          args=(release-decide --current "$RUNNER_TEMP/out/package/release.json")
+          if [ -f "$RUNNER_TEMP/out/previous/release.json" ]; then
+            args+=(--previous "$RUNNER_TEMP/out/previous/release.json")
+          fi
+          code=0
+          "$RUNNER_TEMP/bin/contractcheck" "${args[@]}" > "$RUNNER_TEMP/out/decision.txt" || code=$?
+          cat "$RUNNER_TEMP/out/decision.txt"
+          {
+            echo "### 这一期要不要建 Release"
+            echo '```'
+            cat "$RUNNER_TEMP/out/decision.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          case $code in
+            0) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            3) echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "判断这一期要不要建 Release 时出错（退出码 $code）。"; exit 1 ;;
+          esac
+      - name: 把这一期的数据包交给「建 Release」的作业
+        if: steps.decide.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: |
+            ${{ runner.temp }}/out/package
+            ${{ runner.temp }}/out/decision.txt
+          retention-days: 1
+          if-no-files-found: error
+  release:
+    name: 建 Release
+    needs: package
+    if: needs.package.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: 取组件的源码（编核对程序要用；不把令牌留在检出的目录里）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 编核对程序
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -trimpath -o "$RUNNER_TEMP/bin/contractcheck" ./cmd/contractcheck
+      - name: 取回这一期的数据包
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/handover
+      # 建 Release 的做法在 release.sh 里：删上一次留下的草稿 → 建草稿并上传 → 下载回来逐个核对 → 发布 → 删保留期以前的 Release。
+      - name: 建 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.package.outputs.tag }}
+        run: |
+          {
+            echo "制品采集的数据包。说明文件 release.json 与校验文件 SHA256SUMS 记着每个附件的名字、字节数与 SHA-256；"
+            echo "名字带 platform/ 的附件在这个 Release 里的名字不带目录。"
+            echo
+            cat "$RUNNER_TEMP/handover/decision.txt"
+          } > "$RUNNER_TEMP/notes.md"
+          code=0
+          bash .github/publish/release.sh "$RUNNER_TEMP/handover/package" "$TAG" "$GITHUB_REPOSITORY" \
+            "$RUNNER_TEMP/bin/contractcheck" "$RUNNER_TEMP/notes.md" "$GITHUB_SHA" | tee "$RUNNER_TEMP/release.log" || code=$?
+          {
+            echo "### 建 Release（$TAG）"
+            echo '```'
+            cat "$RUNNER_TEMP/release.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $code

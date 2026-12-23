@@ -18,7 +18,7 @@
 | `internal/config` | 设置文件与环境变量里的凭据 |
 | `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`seed-adapted`、`python-load`、`python-reload`、`package`、`serve`；运行记录、文件锁、状态文件 |
 | `internal/pyload` | `python-load`、`python-reload`：从组件自己的库生成把 Python 两张表装进平台数据库用的文件（装载、核对、撤回三个脚本，清单） |
-| `internal/release` | `package`：从组件自己的库生成流水线发布的数据包（《制品数据发布格式 约定》第 3.6、3.7 节）——平台各表的 13 个附件、说明文件 `release.json`、校验文件 `SHA256SUMS`；`contractcheck check-release` 核对这样的数据包 |
+| `internal/release` | `package`：从组件自己的库生成流水线发布的数据包（《制品数据发布格式 约定》第 3.6、3.7 节）——平台各表的 13 个附件、说明文件 `release.json`、校验文件 `SHA256SUMS`；`contractcheck check-release` 核对这样的数据包。发布数据包时用到的三个判断也在这里：这一期要不要建 Release、发布了以后删哪些旧的 Release、从 Release 下载下来的文件怎样放回数据包的目录（`contractcheck release-decide`、`release-select`、`release-restore`） |
 | `internal/buildinfo` | 组件自己的版本与提交号（编译时写进程序），以及运行中的程序的 SHA-256；`package` 把它们写进说明文件 |
 | `internal/store` | 组件自己的库（SQLite，表结构在 `schema_1.sql`、`schema_2.sql`、`schema_3.sql`，按文件名里的序号依次执行，库里记着执行到第几版） |
 | `internal/cnb`、`internal/pipindex`、`internal/wheel` | 制品仓接口的客户端；pip 索引文件列表页的读取；wheel 文件名的解析 |
@@ -29,10 +29,11 @@
 | `testdata/published`、`testdata/samples` | 固定下来的两批发布文件与样例（见「测试」一节） |
 | `tools/mksamples` | 从固定下来的那一批生成样例的程序 |
 | `.github/workflows/probe-sources.yml`、`.github/probe/probe_sources.py` | 探测用的工作流，只用手动触发：从 GitHub 的运行环境对采集的各个来源各发一次只读请求（不重试、不带凭据），另装固定版本的 Conan 2、取 Go 模块各一次。不采集、不推送、不发布、不读取任何机密；仓库的默认权限是只读。每个来源的状态码、用时、限流的应答头写在这一步的摘要和日志里 |
+| `.github/workflows/publish.yml`、`.github/publish/release.sh` | 发布数据包用的工作流（见「发布数据包的工作流」一节），现在只用手动触发。采集那一段还没有写进这个工作流，现在运行起来会在那一步停下，不生成数据包、不发布 |
 
 ## 用法
 
-在仓库根目录编译（Go 1.27 及以上）：
+在仓库根目录编译（Go 1.27 及以上；`go.mod` 的 `toolchain` 一行写着编程序用的版本，运行机器上自带的 Go 比它旧时，`go` 命令自己取那一个版本来用）：
 
 ```sh
 go build -o ohpcd-artifacts ./cmd/ohpcd-artifacts
@@ -305,11 +306,24 @@ ohpcd-artifacts serve
 
 # 核对一个流水线发布的数据包（package 写出的目录）；给了 --tag、--repository 时，还要与说明文件里的相同才算通过
 ./contractcheck check-release --dir <目录> [--tag <标签>] [--repository <组织/仓库>]
+
+# 判断这一期要不要建 Release：这一期的说明文件与上一期的比较，只比主数据的附件；主数据有变化，或者距上一期满 6 小时（--min-age）才建
+./contractcheck release-decide --current <这一期的 release.json> [--previous <上一期的 release.json>] [--min-age 6h]
+
+# 按 gh release list --json tagName,isDraft,publishedAt 的输出挑出标签，一行一个：
+#   不带选择项——发布了新的一期以后要删除的旧 Release（超过 14 天，最新的一期与上一期除外）；
+#   --previous——上一期的标签；--drafts——流水线留下的草稿
+./contractcheck release-select --list <文件> [--previous|--drafts] [--max-age 336h]
+
+# 把从 Release 下载下来的一批文件按说明文件放回数据包的目录结构（Release 里的附件名不带目录）；放回以后再用 check-release 核对
+./contractcheck release-restore --dir <目录>
 ```
 
 `check-release` 核对：`release.json` 是约定的写法（缩进 2 格、末尾一个换行、键的顺序固定）；`SHA256SUMS` 每行的写法与 `sha256sum` 的输出相同、按名字排序、不重复，有 `release.json` 的一行；目录里的文件恰好是说明文件列出的附件加上 `release.json` 与 `SHA256SUMS`；每个附件的字节数、SHA-256、行数与两个文件里记的相同；`platform/` 下每个附件的内容合乎约定（每行的键与顺序、值的写法、按唯一键排序且不重复、紧凑的写法、压缩包的头部）。
 
-退出码：`check-set`、`check-baseline`、`readers`、`check-release` 通过是 0、有问题是 1；`compare` 只增（或没有变化、只多了新文件）是 0、有不兼容的改动是 1、没有不兼容的改动但有「数据不同」或「取值有改动」的文件是 3；用法不对是 2。
+`release-decide` 只比主数据的附件：拉取次数与每一行的同步时间每次采集都会变，拿它们比会得出「每一期都有变化」；这些易变数据的附件每一期照常带在数据包里，但不参与比较。
+
+退出码：`check-set`、`check-baseline`、`readers`、`check-release` 通过是 0、有问题是 1；`compare` 只增（或没有变化、只多了新文件）是 0、有不兼容的改动是 1、没有不兼容的改动但有「数据不同」或「取值有改动」的文件是 3；`release-decide` 要建 Release 是 0、不建是 3；用法不对是 2。
 
 `check-set` 的指纹来源：目录里有 `discovery.json` 时用它的 `catalog_fingerprints`，否则用导出过程写出的 `fingerprints.json`，两者都没有时只核对文件格式。
 
@@ -324,6 +338,24 @@ ohpcd-artifacts serve
 | 数据不同 | 数组的长度变了（条目有增减），需要人看 |
 | 不兼容 | 少了文件或键、改了类型、不符合模式文件、读方读不到或不接受 |
 | 基线有问题 | 旧的一批读不了 |
+
+## 发布数据包的工作流
+
+`.github/workflows/publish.yml`（名字是「采集并发布」）把数据包发布到本仓库的 Release。现在只用手动触发；定时的运行等仓库的可见性定了以后再开。采集那一段还没有写进这个工作流（标着「还没有写」的那一步），所以现在运行起来会在那一步停下，不生成数据包、不发布。已经写好的是「生成数据包」与「发布」两段：
+
+| 作业 | 做什么 |
+|---|---|
+| `package`（生成数据包） | 取源码、编程序；采集（还没有写）；`package` 生成数据包，`check-release` 核对；取上一期的说明文件；`release-decide` 判断这一期要不要建 Release；要建时把这一期的数据包交给下一个作业 |
+| `release`（建 Release） | 取源码、编核对程序；取回这一期的数据包；运行 `.github/publish/release.sh` |
+
+- 标签是 `catalog-<世界时的日期与时分>`，与 `package` 的 `--tag` 不给时的写法相同。
+- 仓库里还没有 Release，或者这一期的主数据与上一期不同，才建 Release；主数据没有变化时，距上一期满 6 小时才再建一期。不建时「建 Release」的作业不运行，运行记录的摘要里写明原因。
+- `release.sh` 依次做：再核对一遍数据包；列出 Release，删掉上一次留下的草稿；仓库里已经有同一标签的 Release 时停下（标签只写到分钟，同一分钟里不发布两期）；建草稿并上传 `release.json`、`SHA256SUMS` 与 `platform/` 下的全部附件；把草稿里的附件下载回来，`release-restore` 放回目录，`check-release` 逐个核对；核对通过才发布，并标成最新的一期；删除保留期（14 天）以前的 Release。
+- Release 里的附件名不带目录：`platform/` 下的附件在 Release 里叫它自己的文件名（`gh` 上传时取文件的基本名字）。下载以后按说明文件里记的名字放回目录。
+- 删除旧的 Release 只在发布以后做：不删最新的一期与上一期，只删标签以 `catalog-` 开头的（连同标签），别的标签不碰。删失败不影响这一次发布，在日志里写明，下一次发布以后再删。
+- 核对不过时不发布：这一次运行记为失败，草稿留给下一次运行删除。
+- 权限：工作流的默认权限是只读，只有「建 Release」的作业有 `contents: write`，用在建 Release、上传附件、删除 Release 上；用的是流水线自带的 `GITHUB_TOKEN`。取源码时不把令牌留在检出的目录里。用到的三个动作（取源码、上传、取回数据包）都固定到完整的提交号。
+- 同一时间只运行一个：后来的排队，不取消正在运行的那个。
 
 ## 测试
 
@@ -349,6 +381,7 @@ go run ./tools/mksamples  # 重新生成 testdata/samples
 - 数据分支上相邻的两批真实文件：六个文件的字节都不同，没有不兼容的改动；数据没有变的文件判为「没有变化」（`TestTwoHourlyBatchesAreCompatible`）。
 - 三份模式文件只用到解释器支持的关键字（`TestSchemasUseOnlySupportedKeywords`、`TestSchemaRefNodesHaveNoSiblingRules`）。
 - 数据包（`internal/release`）：13 个附件里每一行的键与约定第 3.6 节的表相同、顺序相同，行按唯一键排序，值的类型合乎列的类型与规定（约定第 8 节的用例 9、10、11；`TestAttachmentsMatchAgreedFormat`）；列的类型与能不能为空与平台表的建表语句相同（`TestColumnKindsMatchPlatformSchema`）；同一批行两次写出的附件字节相同（用例 12；`TestAttachmentsAreByteIdentical`）；说明文件与校验文件的写法（`TestManifestAndSumsShape`）；核对能查出改一个字节、少一个附件、多一个文件、说明文件少列或多列、校验文件少一行、行数不对、键的顺序不对（用例 13、24；`TestCheckPassesAndDetectsEveryChange`），以及附件内容不合约定的各种情形（`TestValidateAttachmentRejectsBadContent`）；校验文件能用 `sha256sum -c` 核对（`TestSumsMatchesSha256sum`）；`delete_allowed` 的各种情形（`TestDeleteDecision`）。`internal/jobs` 的 `TestRunPackageProducesCheckableRelease` 从命令这一层生成数据包并核对。
+- 发布数据包（`internal/release`）：这一期要不要建 Release——还没有 Release、主数据有变化（含上一期没有的附件）、只改了易变数据、距上一期满与不满 6 小时、说明文件读不了（`TestDecidePublishFirstRelease`、`TestDecidePublishComparesMainDataOnly`、`TestDecidePublishChangedMainData`、`TestDecidePublishReadErrors`）；用 `package` 真的生成几期数据包来比较（`TestDecidePublishWithBuiltPackages`）；发布了以后删哪些旧的 Release（`TestDecidePrune`）、草稿与上一期（`TestStaleDraftsAndPreviousRelease`）、读 `gh release list` 的输出（`TestParseReleaseList`、`TestGHTimeFormat`）、结论里时长的写法（`TestRoundDuration`）；13 个附件在 Release 里的名字各不相同（`TestAttachmentAssetNamesAreUnique`）；下载后放回目录，目录里多出或少掉文件时拒绝（`TestRestoreLayout`、`TestRestoreLayoutRefusesUnexpectedFiles`）；`release.sh` 配一个假的 `gh` 跑一遍各种情形——第一期、有草稿与旧的 Release、传上去的附件与原来的不同、删旧的失败、标签已经用过、没有令牌（`TestReleaseScript`）；把 `publish.yml` 里各个 `run` 步骤的脚本按次序跑三轮——第一期、没有变化不建、主数据变化建第二期——程序是真的编出来的，`gh` 与 `date` 是假的（`TestPublishWorkflowSteps`）。后两个测试要跑 bash 脚本，没有 bash 时跳过；Windows 上用 Git 自带的 bash。
 
 ## 约定
 

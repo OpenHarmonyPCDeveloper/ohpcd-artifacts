@@ -2,6 +2,9 @@ module github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts
 
 go 1.27
 
+// 编程序用的 Go 的版本（运行机器上自带的 Go 比它旧时，go 命令会自己取这一个版本来用）。
+toolchain go1.27.4
+
 require (
 	github.com/jackc/pgx/v5 v5.13.0
 	golang.org/x/net v0.65.0
