@@ -1,7 +1,10 @@
-# 每次推送到 main 与每个合并请求上运行整套检查：格式、静态检查、测试（README「测试」一节）。
-# 仓库的默认权限是只读，这个工作流不需要写权限；用到的动作固定到完整的提交号。
-# Go 的版本按 go.mod（运行机上自带的比它旧时，go 命令自己取那一个版本）。连数据库的测试要另外给数据库，
-# 这里不带，它们被跳过。
+# 每次推送到 main 与每个合并请求上运行整套检查（README「测试」一节），分三个作业：
+#   格式与静态检查：gofmt、go vet、go mod tidy 与 verify、shellcheck、actionlint、gitleaks；
+#   测试：带竞态检测的 go test，连同连 PostgreSQL 16 的测试；
+#   文档与架构图：文档的中英文对应、链接是否有效，由 go test 里的 internal/repocheck 核对（在「测试」作业里）；
+#                 这里另核对架构图与生成脚本的结果一致。
+# 仓库的默认权限是只读，这些作业都不需要写权限；用到的动作固定到完整的提交号。
+# Go 的版本按 go.mod（运行机上自带的比它旧时，go 命令自己取那一个版本）。
 name: 检查
 on:
   push:
@@ -17,15 +20,17 @@ defaults:
   run:
     shell: bash
 jobs:
-  check:
-    name: 格式、静态检查、测试
+  lint:
+    name: 格式与静态检查
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
+      # 取全部提交：gitleaks 要扫描整段历史。
       - name: 取组件的源码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       # gofmt -l 列出任何文件都是排版有问题：把列出的文件写出来再停下。
       - name: 格式（gofmt -l 不列出任何文件）
         run: |
@@ -37,5 +42,75 @@ jobs:
           fi
       - name: 静态检查
         run: go vet ./...
-      - name: 测试
-        run: go test ./... -count=1
+      - name: 模块清单（go mod tidy 以后没有改动，go mod verify 通过）
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+          go mod verify
+      - name: 装 shellcheck、actionlint、gitleaks（固定版本，核对 SHA-256）
+        run: |
+          .github/ci/install-tools.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: shellcheck（所有 shell 脚本）
+        run: git ls-files -z '*.sh' | xargs -0 -r shellcheck
+      - name: actionlint（所有工作流）
+        run: actionlint
+      - name: gitleaks（全部提交历史与工作区的全部文件）
+        run: |
+          gitleaks git --redact --no-banner
+          gitleaks dir --redact --no-banner
+  test:
+    name: 测试
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ohpcd_test
+          POSTGRES_DB: ohpcd_artifacts_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U ohpcd_test -d ohpcd_artifacts_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    # 连数据库的测试只在给了 OHPCD_TEST_PG_HOST 时运行（README「测试」一节）。这个数据库只在这一个作业里存在，
+    # 端口只开在运行机自己身上，所以不设口令。
+    env:
+      OHPCD_TEST_PG_HOST: 127.0.0.1
+      OHPCD_TEST_PG_PORT: "5433"
+      OHPCD_TEST_PG_USER: ohpcd_test
+      OHPCD_TEST_PG_NAME: ohpcd_artifacts_test
+    steps:
+      - name: 取组件的源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 测试（带竞态检测，连 PostgreSQL 16）
+        run: go test ./... -count=1 -race
+  docs:
+    name: 文档与架构图
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: 取组件的源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 架构图的生成脚本量文字的宽度要用 Noto Sans CJK 字体与 Pillow。
+      - name: 装字体与 Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk python3-pil
+      - name: 架构图与生成脚本的结果一致
+        run: |
+          python3 tools/diagram/make_arch.py --out "$RUNNER_TEMP/images"
+          for lang in zh-CN en; do
+            if ! cmp -s "docs/images/architecture.$lang.svg" "$RUNNER_TEMP/images/architecture.$lang.svg"; then
+              echo "::error::docs/images/architecture.$lang.svg 与生成脚本的结果不同：运行 python3 tools/diagram/make_arch.py 以后提交。"
+              exit 1
+            fi
+          done

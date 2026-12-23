@@ -1,0 +1,18 @@
+# gitleaks 的设置：持续集成在每次合并请求上用它扫描有没有凭据（提交历史与工作区）。
+# 用默认规则；另外只放过测试代码里编造的三个假凭据，它们不是任何真实的令牌或口令。
+title = "ohpcd-artifacts"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "测试里编造的假凭据"
+paths = [
+  '''internal/jobs/(state|conan)_test\.go''',
+  '''internal/redact/redact_test\.go''',
+]
+regexTarget = "match"
+regexes = [
+  '''sk-test-0123456789''',
+  '''tok-0123456789''',
+]
