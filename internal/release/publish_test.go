@@ -637,6 +637,8 @@ func TestReleaseScript(t *testing.T) {
 		t.Fatalf("%s 里有回车符（要写成 LF）", script)
 	}
 	pk := builtPackage(t)
+	// current 是这一次运行上传的数据包：一般是不带状态附件的那一个，带状态附件的情形（第六种）换成另一个。
+	current := pk
 	opts := testOptions()
 	target := strings.Repeat("ab", 20)
 
@@ -656,7 +658,7 @@ func TestReleaseScript(t *testing.T) {
 		t.Helper()
 		work := t.TempDir()
 		pkg := filepath.Join(work, "package")
-		if err := pk.Write(pkg); err != nil {
+		if err := current.Write(pkg); err != nil {
 			t.Fatal(err)
 		}
 		state := filepath.Join(work, "state")
@@ -811,6 +813,20 @@ func TestReleaseScript(t *testing.T) {
 	// 五、参数不对、没有令牌：不调用 gh。
 	if r := run(map[string]string{"GH_TOKEN": ""}, nil); r.code != 1 || len(r.calls) != 0 {
 		t.Errorf("没有 GH_TOKEN 时应以 1 退出、不调用 gh：退出码 %d\n%s\n%v", r.code, r.output, r.calls)
+	}
+
+	// 六、数据包里带有状态附件：建草稿时一起上传；下载回来核对通过（它不列进校验文件，按说明文件里 state 一项核对）。
+	current = builtWithState(t)
+	defer func() { current = pk }()
+	r = run(nil, nil)
+	if r.code != 0 || !strings.Contains(r.output, "已发布："+opts.Tag) {
+		t.Errorf("带状态附件时应成功发布：退出码 %d\n%s", r.code, r.output)
+	}
+	if c := called(r, "create"); len(c) != 1 || !strings.HasSuffix(c[0], "/state.tar.gz") {
+		t.Errorf("建草稿的命令里应有状态附件：%v", c)
+	}
+	if !reflect.DeepEqual(r.remaining, []string{opts.Tag + "（已发布）"}) {
+		t.Errorf("仓库里应只有这一期，且已发布：%v", r.remaining)
 	}
 }
 

@@ -41,38 +41,51 @@ type manifestEntry struct {
 	sha256 string
 }
 
-// readManifest 读说明文件：取生成的时间与 files 里每一项的名字和 SHA-256。
+// manifestDoc 是 readManifest 从说明文件里取出的几项。
+type manifestDoc struct {
+	generatedAt time.Time
+	files       map[string]manifestEntry
+	state       *manifestEntry // state 一项（状态附件）；说明文件里没有这一项时为空
+}
+
+// readManifest 读说明文件：取生成的时间、files 里每一项的名字和 SHA-256，以及 state 一项（有这一项时）。
 // 只取判断要用到的几项，不要求这份说明文件合乎现在的约定——上一期的说明文件是按当时的约定写的，
 // 以后约定只增不改时，它可能比这一期的少几项，或者多出这一期不认识的键。
-func readManifest(data []byte) (time.Time, map[string]manifestEntry, error) {
+func readManifest(data []byte) (*manifestDoc, error) {
 	var doc struct {
 		GeneratedAt string `json:"generated_at"`
 		Files       []struct {
 			Name   string `json:"name"`
 			SHA256 string `json:"sha256"`
 		} `json:"files"`
+		State *struct {
+			Name string `json:"name"`
+		} `json:"state"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return time.Time{}, nil, errors.New("不是 JSON 对象")
+		return nil, errors.New("不是 JSON 对象")
 	}
 	generated, err := time.Parse(timeFormat, doc.GeneratedAt)
 	if err != nil {
-		return time.Time{}, nil, errors.New("generated_at 不是世界时的时间（年-月-日T时:分:秒Z）")
+		return nil, errors.New("generated_at 不是世界时的时间（年-月-日T时:分:秒Z）")
 	}
 	if len(doc.Files) == 0 {
-		return time.Time{}, nil, errors.New("files 是空的")
+		return nil, errors.New("files 是空的")
 	}
-	entries := make(map[string]manifestEntry, len(doc.Files))
+	out := &manifestDoc{generatedAt: generated, files: make(map[string]manifestEntry, len(doc.Files))}
 	for _, f := range doc.Files {
 		if f.Name == "" {
-			return time.Time{}, nil, errors.New("files 里有一项没有名字")
+			return nil, errors.New("files 里有一项没有名字")
 		}
-		if _, dup := entries[f.Name]; dup {
-			return time.Time{}, nil, errors.New("files 里有重复的名字 " + f.Name)
+		if _, dup := out.files[f.Name]; dup {
+			return nil, errors.New("files 里有重复的名字 " + f.Name)
 		}
-		entries[f.Name] = manifestEntry{name: f.Name, sha256: strings.ToLower(strings.TrimSpace(f.SHA256))}
+		out.files[f.Name] = manifestEntry{name: f.Name, sha256: strings.ToLower(strings.TrimSpace(f.SHA256))}
 	}
-	return generated, entries, nil
+	if doc.State != nil {
+		out.state = &manifestEntry{name: doc.State.Name}
+	}
+	return out, nil
 }
 
 // mainDataFiles 按固定的顺序给出主数据附件的名字（易变数据的附件不算，它们每次采集都会变）。
@@ -96,7 +109,7 @@ func mainDataFiles() []string {
 // previous 是最新一个 Release 的说明文件；还没有 Release 时给 nil。current 是这一期的说明文件。
 func DecidePublish(previous, current []byte, now time.Time, minAge time.Duration) (PublishDecision, error) {
 	d := PublishDecision{}
-	_, cur, err := readManifest(current)
+	cur, err := readManifest(current)
 	if err != nil {
 		return d, fmt.Errorf("这一期的说明文件 %s: %w", ManifestName, err)
 	}
@@ -104,13 +117,13 @@ func DecidePublish(previous, current []byte, now time.Time, minAge time.Duration
 		d.Publish, d.Reason = true, "还没有 Release，建第一期"
 		return d, nil
 	}
-	prevAt, prev, err := readManifest(previous)
+	prev, err := readManifest(previous)
 	if err != nil {
 		return d, fmt.Errorf("上一期的说明文件 %s: %w", ManifestName, err)
 	}
 	for _, name := range mainDataFiles() {
-		c, hasCur := cur[name]
-		p, hasPrev := prev[name]
+		c, hasCur := cur.files[name]
+		p, hasPrev := prev.files[name]
 		switch {
 		case !hasCur:
 			d.Removed = append(d.Removed, name)
@@ -120,7 +133,7 @@ func DecidePublish(previous, current []byte, now time.Time, minAge time.Duration
 			d.Changed = append(d.Changed, name)
 		}
 	}
-	d.Since = now.Sub(prevAt)
+	d.Since = now.Sub(prev.generatedAt)
 	switch {
 	case len(d.Changed)+len(d.Removed) > 0:
 		d.Publish = true
@@ -128,11 +141,11 @@ func DecidePublish(previous, current []byte, now time.Time, minAge time.Duration
 	case d.Since >= minAge:
 		d.Publish = true
 		d.Reason = fmt.Sprintf("主数据没有变化；上一期生成于 %s，距今 %s，已满 %s，建一期",
-			prevAt.Format(timeFormat), roundDuration(d.Since), roundDuration(minAge))
+			prev.generatedAt.Format(timeFormat), roundDuration(d.Since), roundDuration(minAge))
 	default:
 		d.Publish = false
 		d.Reason = fmt.Sprintf("主数据没有变化；上一期生成于 %s，距今 %s，不满 %s，这一期不建 Release",
-			prevAt.Format(timeFormat), roundDuration(d.Since), roundDuration(minAge))
+			prev.generatedAt.Format(timeFormat), roundDuration(d.Since), roundDuration(minAge))
 	}
 	return d, nil
 }
@@ -273,24 +286,33 @@ func AssetName(name string) string { return path.Base(name) }
 // RestoreLayout 把从 Release 下载下来的一批文件放回数据包的目录结构，返回挪动了的文件（按名字排序）。
 //
 // 下载下来的文件都在一层（见 AssetName）。这里按说明文件里记的名字放回原来的位置：platform/ 下的附件放进
-// platform/ 目录，说明文件与校验文件不动。放回以后目录的结构与 package 写出的一样，才能用 Check 核对
+// platform/ 目录，说明文件、校验文件与状态附件不动。放回以后目录的结构与 package 写出的一样，才能用 Check 核对
 // （校验文件里 platform/ 下的附件带着目录）。
 //
-// 目录里的文件必须正好是说明文件列出的附件加上说明文件与校验文件：多出来的文件、少掉的文件、多出来的目录都报错，
-// 这时不挪动任何文件。这里只看名字；每个文件的内容是否与说明文件相同由 Check 核对。
+// 目录里的文件必须正好是说明文件 files 列出的附件加上说明文件与校验文件，另有状态附件 state.tar.gz 时它不动
+// （说明文件里有 state 一项时必须有它；没有这一项时可以有，第 4 版以前的 Release 不带它）：多出来的文件、少掉的文件、
+// 多出来的目录都报错，这时不挪动任何文件。
+// 这里只看名字；每个文件的内容是否与说明文件相同由 Check 核对。
 func RestoreLayout(dir string) ([]string, error) {
 	data, err := os.ReadFile(filepath.Join(dir, ManifestName))
 	if err != nil {
 		return nil, fmt.Errorf("读不了 %s: %w", ManifestName, err)
 	}
-	_, entries, err := readManifest(data)
+	manifest, err := readManifest(data)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", ManifestName, err)
 	}
-	// want：Release 里的名字 → 数据包里的名字。
+	if manifest.state != nil && manifest.state.name != StateName {
+		return nil, fmt.Errorf("%s 里 state 一项的名字是 %q，应是 %s", ManifestName, manifest.state.name, StateName)
+	}
+	// want：Release 里的名字 → 数据包里的名字。状态附件在说明文件里有 state 一项时才必须要有（hasState）。
 	want := map[string]string{ManifestName: ManifestName, SumsName: SumsName}
+	hasState := manifest.state != nil
+	if hasState {
+		want[StateName] = StateName
+	}
 	var names []string
-	for name := range entries {
+	for name := range manifest.files {
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -313,6 +335,11 @@ func RestoreLayout(dir string) ([]string, error) {
 			return nil, fmt.Errorf("%s 不是文件", f.Name())
 		}
 		name, ok := want[f.Name()]
+		if !ok && f.Name() == StateName && !hasState {
+			// 说明文件里没有记状态附件而下载到了它：不算多出来的文件，留在原处。
+			ok = true
+			name = StateName
+		}
 		if !ok {
 			return nil, fmt.Errorf("多出来一个文件 %s", f.Name())
 		}

@@ -59,6 +59,7 @@ var (
 )
 
 // manifestKeys 是说明文件最外层各键的固定顺序。data_branch（两边 data 分支的提交号）现在不写，写的时候在 sources 与 files 之间。
+// 这一期带状态附件时，最后另有一项 state（约定第 3.7 节第 4 版，只增的改动）；没有时不写这一项。
 var manifestKeys = []string{"schema_version", "tag", "repository", "generated_at", "cold_start", "component", "sources", "files"}
 
 // Check 核对 dir 里的一个数据包：
@@ -67,10 +68,14 @@ var manifestKeys = []string{"schema_version", "tag", "repository", "generated_at
 //  2. SHA256SUMS 只含 ASCII 字符，每行的写法与 sha256sum 的输出相同，按名字排序、不重复，release.json 在其中一行，
 //     并且这一行与 release.json 的字节数、SHA-256 都对得上；
 //  3. 说明文件里的 tag、repository 与给出的一样（给出了才比）；
-//  4. 目录里的文件恰好是说明文件列出的附件加上 release.json 与 SHA256SUMS，不多不少；platform/ 下的附件恰好是约定的 13 个；
+//  4. 目录里的文件恰好是说明文件 files 里列出的附件加上 release.json 与 SHA256SUMS，不多不少；platform/ 下的附件恰好是约定的 13 个；
 //  5. 说明文件列出的附件加上 release.json 与 SHA256SUMS，各文件在 Release 里的名字（不带目录的那一段，AssetName）互不相同；
 //  6. 其余每个附件的字节数、SHA-256（platform/ 下的另有行数）与说明文件、校验文件都对得上；
 //  7. platform/ 下的每个附件合乎约定第 3.6.2 节：每行的键与顺序、值的写法、按唯一键排序且不重复、紧凑的写法、压缩包的头部。
+//
+// 状态附件 state.tar.gz（这一期带状态时才有）不算在第 4 步的「不多不少」里，校验文件里也没有它的一行：
+// 说明文件最外层有 state 一项时，目录里要有它列出的那一个文件，字节数与 SHA-256 与这一项相同（第 6 步）；
+// 没有这一项时目录里不能有它。第 5 步的「名字互不相同」算上它。
 //
 // 任何一个不对都记进 Problems；全部通过时 Problems 为空。
 func Check(dir string, opts CheckOptions) CheckResult {
@@ -80,7 +85,7 @@ func Check(dir string, opts CheckOptions) CheckResult {
 		r.Problems = append(r.Problems, fmt.Sprintf("读不了 %s：%v", ManifestName, err))
 		return r
 	}
-	doc, files, problems := checkManifest(manifest)
+	doc, files, stateFile, problems := checkManifest(manifest)
 	r.Problems = append(r.Problems, problems...)
 	if doc == nil {
 		return r
@@ -109,17 +114,22 @@ func Check(dir string, opts CheckOptions) CheckResult {
 	for _, f := range files {
 		want[f.name] = true
 	}
+	// 状态附件不算在「不多不少」里（约定第 3.7 节第 4 版）：说明文件里有 state 一项时目录里要有它（下面再核对内容），
+	// 没有这一项时它在不在都可以——第 4 版以前的 Release 不带它，读方与这里都不因为它判定这一批不能用。
+	if stateFile != nil && stateFile.name != "" {
+		want[stateFile.name] = true
+	}
 	for name := range want {
 		if !present[name] {
 			r.Problems = append(r.Problems, fmt.Sprintf("缺少文件 %s", name))
 		}
 	}
 	for name := range present {
-		if !want[name] {
+		if !want[name] && name != StateName {
 			r.Problems = append(r.Problems, fmt.Sprintf("多出文件 %s（说明文件里没有列出）", name))
 		}
 	}
-	r.Problems = append(r.Problems, checkAssetNames(files)...)
+	r.Problems = append(r.Problems, checkAssetNames(files, stateFile)...)
 	if sum, ok := sumsByName[ManifestName]; ok {
 		r.Files = append(r.Files, CheckedFile{Name: ManifestName, Bytes: len(manifest), Rows: -1,
 			OK: sum == sha256Hex(manifest)})
@@ -127,8 +137,11 @@ func Check(dir string, opts CheckOptions) CheckResult {
 			r.Problems = append(r.Problems, fmt.Sprintf("%s 在 %s 里的一行与文件不一致", ManifestName, SumsName))
 		}
 	}
+	if _, listed := sumsByName[StateName]; listed {
+		r.Problems = append(r.Problems, fmt.Sprintf("%s 里不该有 %s 的一行（状态附件不列进校验文件）", SumsName, StateName))
+	}
 	for _, name := range sortedKeys(want) {
-		if name == ManifestName || name == SumsName {
+		if name == ManifestName || name == SumsName || name == StateName {
 			continue
 		}
 		if _, ok := sumsByName[name]; !ok {
@@ -165,10 +178,27 @@ func Check(dir string, opts CheckOptions) CheckResult {
 		}
 		r.Files = append(r.Files, cf)
 	}
+	if stateFile != nil && stateFile.name != "" {
+		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(stateFile.name)))
+		if err != nil {
+			r.Problems = append(r.Problems, fmt.Sprintf("读不了 %s：%v", stateFile.name, err))
+		} else {
+			cf := CheckedFile{Name: stateFile.name, Bytes: len(data), Rows: -1}
+			sha := sha256Hex(data)
+			cf.OK = len(data) == stateFile.bytes && sha == stateFile.sha256
+			switch {
+			case len(data) != stateFile.bytes:
+				r.Problems = append(r.Problems, fmt.Sprintf("%s：%d 字节，说明文件里记的是 %d 字节", stateFile.name, len(data), stateFile.bytes))
+			case sha != stateFile.sha256:
+				r.Problems = append(r.Problems, fmt.Sprintf("%s：SHA-256 与说明文件里记的不同", stateFile.name))
+			}
+			r.Files = append(r.Files, cf)
+		}
+	}
 	return r
 }
 
-// manifestFile 是说明文件 files 里的一项。
+// manifestFile 是说明文件 files 里的一项，也是 state 一项的写法（这时 rows 一直是 -1）。
 type manifestFile struct {
 	name   string
 	bytes  int
@@ -176,15 +206,16 @@ type manifestFile struct {
 	rows   int // platform/ 下的附件的行数；其余是 -1
 }
 
-// checkManifest 核对说明文件的写法与各项；返回读出的对象与 files。
-func checkManifest(data []byte) (*jsonorder.Object, []manifestFile, []string) {
+// checkManifest 核对说明文件的写法与各项；返回读出的对象、files，以及 state 一项（说明文件里没有这一项时为空）。
+func checkManifest(data []byte) (*jsonorder.Object, []manifestFile, *manifestFile, []string) {
 	doc, err := jsonorder.Parse(data)
 	if err != nil {
-		return nil, nil, []string{ManifestName + " 读不懂：" + err.Error()}
+		return nil, nil, nil, []string{ManifestName + " 读不懂：" + err.Error()}
 	}
 	var problems []string
-	if got := strings.Join(doc.Keys, ","); got != strings.Join(manifestKeys, ",") {
-		problems = append(problems, fmt.Sprintf("%s 最外层各键的顺序是 [%s]，约定是 [%s]", ManifestName, got, strings.Join(manifestKeys, ", ")))
+	got, base := strings.Join(doc.Keys, ","), strings.Join(manifestKeys, ",")
+	if got != base && got != base+",state" {
+		problems = append(problems, fmt.Sprintf("%s 最外层各键的顺序是 [%s]，约定是 [%s]（带了状态附件时最后另有一项 state）", ManifestName, got, strings.Join(manifestKeys, ", ")))
 	}
 	if want := append(jsonorder.EncodeIndent(doc), '\n'); !bytes.Equal(want, data) {
 		problems = append(problems, ManifestName+" 的写法不是约定的写法（缩进 2 格、末尾一个换行）")
@@ -235,7 +266,7 @@ func checkManifest(data []byte) (*jsonorder.Object, []manifestFile, []string) {
 	}
 	items, ok := field[[]any](doc, "files")
 	if !ok || len(items) == 0 {
-		return doc, nil, append(problems, ManifestName+" 里 files 要是不为空的数组")
+		return doc, nil, nil, append(problems, ManifestName+" 里 files 要是不为空的数组")
 	}
 	var files []manifestFile
 	seen := map[string]bool{}
@@ -271,18 +302,63 @@ func checkManifest(data []byte) (*jsonorder.Object, []manifestFile, []string) {
 			}
 		}
 	}
-	return doc, files, problems
+	var stateFile *manifestFile
+	if v, ok := doc.Get("state"); ok {
+		so, isObj := v.(*jsonorder.Object)
+		if !isObj {
+			problems = append(problems, ManifestName+" 里 state 要是对象")
+		} else {
+			s, p := checkManifestState(so)
+			problems = append(problems, p...)
+			stateFile = &s
+		}
+	}
+	if stateFile != nil && seen[stateFile.name] {
+		problems = append(problems, ManifestName+" 里 "+stateFile.name+" 不该列在 files 里（它记在 state 一项里）")
+	}
+	return doc, files, stateFile, problems
+}
+
+// checkManifestState 核对说明文件里 state 一项（状态附件的名字、字节数与 SHA-256）：键的顺序、类型与取值。
+func checkManifestState(so *jsonorder.Object) (manifestFile, []string) {
+	var f manifestFile
+	var problems []string
+	if strings.Join(so.Keys, ",") != "name,bytes,sha256" {
+		problems = append(problems, ManifestName+" 里 state 的键要是 name、bytes、sha256")
+	}
+	name, okName := field[string](so, "name")
+	if !okName || name != StateName {
+		problems = append(problems, fmt.Sprintf("%s 里 state 的 name 要是 %s", ManifestName, StateName))
+	} else {
+		f.name = name
+	}
+	if n, ok := intField(so, "bytes"); !ok || n < 0 {
+		problems = append(problems, fmt.Sprintf("%s 里 state 的 bytes 要是不为负的整数", ManifestName))
+	} else {
+		f.bytes = int(n)
+	}
+	if s, ok := field[string](so, "sha256"); !ok || !hex64RE.MatchString(s) {
+		problems = append(problems, fmt.Sprintf("%s 里 state 的 sha256 要是 64 位小写的十六进制", ManifestName))
+	} else {
+		f.sha256 = s
+	}
+	f.rows = -1
+	return f, problems
 }
 
 // checkAssetNames 核对同一个 Release 里全部附件在 Release 里的名字互不相同（约定第 3.7 节）：
-// 说明文件列出的附件加上 release.json 与 SHA256SUMS，不带目录的那一段（AssetName）两两不同。
-// Release 里附件的名字没有目录，两个文件不带目录的名字相同时，上传以后分不出是哪一个。
+// 说明文件列出的附件加上 release.json、SHA256SUMS，不带目录的那一段（AssetName）两两不同；
+// 这一期带状态附件时也算上它。Release 里附件的名字没有目录，两个文件不带目录的名字相同时，上传以后分不出是哪一个。
 // 返回发现的问题，按 Release 里的名字排序。
-func checkAssetNames(files []manifestFile) []string {
+func checkAssetNames(files []manifestFile, stateFile *manifestFile) []string {
 	owners := map[string][]string{ManifestName: {ManifestName}, SumsName: {SumsName}}
 	for _, f := range files {
 		a := AssetName(f.name)
 		owners[a] = append(owners[a], f.name)
+	}
+	if stateFile != nil {
+		a := AssetName(stateFile.name)
+		owners[a] = append(owners[a], stateFile.name)
 	}
 	var assets []string
 	for a := range owners {

@@ -9,8 +9,8 @@
 #   1. 再核对一遍要上传的数据包（名字、字节数、行数、SHA-256，以及标签与仓库名和说明文件里的相同）；
 #   2. 列出 Release，删掉流水线上一次留下的草稿（上一次建 Release 失败、或者传附件传到一半中断时留下的）；
 #      仓库里已经有同一标签的 Release 时停下（标签只写到分钟，同一分钟里不发布两期）；
-#   3. 建一个草稿 Release，标签指向给出的提交，上传说明文件、校验文件与 platform/ 下的全部附件
-#      （Release 里的附件名不带目录：gh 上传时取文件的基本名字）；
+#   3. 建一个草稿 Release，标签指向给出的提交，上传说明文件、校验文件与 platform/ 下的全部附件，
+#      数据包里带有状态附件（state.tar.gz）时也上传它（Release 里的附件名不带目录：gh 上传时取文件的基本名字）；
 #   4. 把草稿里的附件下载回来，按说明文件放回目录，逐个核对；
 #   5. 核对无误才发布（改成正式发布，并标成最新的一期）。核对不过就停下，这一次运行记为失败，草稿留给下一次运行删；
 #   6. 发布以后删除保留期以前的 Release：不删最新的一期与上一期，不碰不是流水线建的标签。
@@ -66,9 +66,12 @@ if gh release view "$tag" "${repo[@]}" --json tagName > /dev/null 2>&1; then
 	fail "仓库里已经有一个标签是 $tag 的 Release；标签只写到分钟，请过一分钟再运行"
 fi
 
-# 3. 建草稿并上传全部附件。
-gh release create "$tag" "${repo[@]}" --draft --target "$target" --title "$tag" --notes-file "$notes" \
-	"$dir/release.json" "$dir/SHA256SUMS" "$dir"/platform/*.jsonl.gz
+# 3. 建草稿并上传全部附件。状态附件只在数据包里有它时上传（说明文件里记了 state 一项才有，第 1 步核对过）。
+files=("$dir/release.json" "$dir/SHA256SUMS" "$dir"/platform/*.jsonl.gz)
+if [ -f "$dir/state.tar.gz" ]; then
+	files+=("$dir/state.tar.gz")
+fi
+gh release create "$tag" "${repo[@]}" --draft --target "$target" --title "$tag" --notes-file "$notes" "${files[@]}"
 
 # 4. 下载回来，放回目录，逐个核对。
 mkdir "$work/downloaded"

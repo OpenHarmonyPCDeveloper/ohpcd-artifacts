@@ -23,12 +23,23 @@
 //	    在本机的控制套接字上接收平台的调用：请组件做一次 registry，按运行编号查结果，读状态文件。
 //	    平时没有常驻进程：没有连接、也没有自己启动的运行在进行时，120 秒后退出。
 //	    鉴权用环境变量 OHPCD_ARTIFACTS_CONTROL_TOKEN 里的令牌；没有配置时拒绝一切请求。
-//	ohpcd-artifacts package --out-dir <目录> --repository <组织/仓库> [--tag <标签>] [--registry-report <文件>] [--cold-start]
+//	ohpcd-artifacts package --out-dir <目录> --repository <组织/仓库> [--tag <标签>] [--registry-report <文件>] [--cold-start] [--state <文件>]
 //	    从组件自己的库生成流水线发布的数据包（《制品数据发布格式 约定》第 3.6、3.7 节）：平台各表的 13 个附件、
 //	    说明文件 release.json 与校验文件 SHA256SUMS，写进 --out-dir（还不存在，或者是空目录）。
 //	    只读组件自己的库，不连数据库，不加锁、不记运行。--tag 不给时是 catalog-<世界时的日期与时分>。
 //	    --registry-report 是这一次运行里 registry 写到标准输出的 JSON 存成的文件：说明文件里两张表允不允许删除按它判断，
 //	    不给时都不允许删除。--cold-start 表示这一次运行是冷启动（数据目录是新的）。
+//	    --state 是这一次运行里 state save 写出的状态包：给了时数据包里带上它，说明文件里另记一项 state（约定第 3.7 节第 4 版）。
+//	ohpcd-artifacts state save --out <文件> [--tag <标签>] [--run-id <编号>]
+//	    把数据目录里的状态（库、配方清单、指纹文件等最上一层的文件）存成一个状态包，给下一次运行取回。
+//	    这一次运行拿到的凭据的值出现在这些文件里时不存。
+//	ohpcd-artifacts state restore --in <文件> [--expect-tag <标签>]
+//	    把状态包取回数据目录（要是空的）。逐个核对包里的文件与包里的说明文件，核对不过不取；
+//	    包里的表结构版本比这个程序的新时也不取，按冷启动处理（退出码仍是 0，输出里 cold_start 是真）。
+//	ohpcd-artifacts state info --in <文件>
+//	    读一个状态包的说明文件：表结构版本号、存状态的时刻、标签、运行编号、各个文件的名字与摘要。
+//	ohpcd-artifacts state schema-version
+//	    打印这个程序认识的表结构版本号（流水线用它组成状态缓存的键）。
 //	ohpcd-artifacts python-load --out-dir <目录>
 //	    从组件自己的库生成把 Python 两张表装进一个平台数据库用的文件：装载、核对、撤回三个脚本，清单，
 //	    wheel 文件的清单。只读组件自己的库，不连数据库。装载与撤回脚本用 psql 执行时要带 -v target=production（或演练用的
@@ -63,6 +74,7 @@ import (
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/jobs"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/redact"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/state"
 )
 
 func main() {
@@ -74,6 +86,16 @@ func main() {
 		os.Exit(2)
 	}
 	job := os.Args[1]
+	// state save|restore|info|schema-version [选项]：子命令后面还有一层「动作」。
+	args := os.Args[2:]
+	stateAction := ""
+	if job == "state" {
+		if len(os.Args) < 3 {
+			usage()
+			os.Exit(2)
+		}
+		stateAction, args = os.Args[2], os.Args[3:]
+	}
 	fs := flag.NewFlagSet(job, flag.ContinueOnError)
 	configPath := fs.String("config", "/etc/ohpcd-artifacts/config.yaml", "设置文件")
 	dataDir := fs.String("data-dir", "/var/lib/ohpcd-artifacts", "数据目录")
@@ -83,6 +105,7 @@ func main() {
 	var examples int
 	var outDir, tag, repository, registryReport string
 	var coldStart bool
+	var stateOut, stateIn, stateRunID, expectTag string
 	switch job {
 	case "package":
 		fs.StringVar(&outDir, "out-dir", "", "数据包写到的目录（还不存在，或者是空目录）")
@@ -90,6 +113,25 @@ func main() {
 		fs.StringVar(&tag, "tag", "", "这一期的标签（不给时是 catalog-<世界时的日期与时分>）")
 		fs.StringVar(&registryReport, "registry-report", "", "这一次运行里 registry 写到标准输出的 JSON 存成的文件；不给时不允许删除")
 		fs.BoolVar(&coldStart, "cold-start", false, "这一次运行是冷启动：数据目录是新的，没有沿用以前的数据")
+		fs.StringVar(&stateIn, "state", "", "这一次运行里 state save 写出的状态包；给了时数据包里带上它")
+	case "state":
+		switch stateAction {
+		case "save":
+			fs.StringVar(&stateOut, "out", "", "状态包写到的文件")
+			fs.StringVar(&tag, "tag", "", "这一次运行给这一期定的标签；不给时是空")
+			fs.StringVar(&stateRunID, "run-id", "", "这一次运行的编号；不给时是空")
+		case "restore":
+			fs.StringVar(&stateIn, "in", "", "要取回的状态包")
+			fs.StringVar(&expectTag, "expect-tag", "", "要取的那一期的标签；给了时状态包的说明文件里的 tag 要与它相同")
+		case "info":
+			fs.StringVar(&stateIn, "in", "", "状态包")
+		case "schema-version":
+			// 没有自己的选项。
+		default:
+			fmt.Fprintf(os.Stderr, "不认识的子命令：state %s\n\n", stateAction)
+			usage()
+			os.Exit(2)
+		}
 	case "registry":
 		fs.StringVar(&only, "only", "", "只处理这些项，逗号分隔：仓库名（如 pypi）或「仓库名/包名」（如 pypi/numpy）")
 		fs.BoolVar(&skipFiles, "skip-files", false, "不取文件列表页")
@@ -109,7 +151,7 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-	if err := fs.Parse(os.Args[2:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
 	if job == "help" || job == "-h" || job == "--help" {
@@ -117,10 +159,14 @@ func main() {
 		return
 	}
 
-	cfg, err := config.Load(*configPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "读设置文件出错:", redact.String(err.Error()))
-		os.Exit(1)
+	// state 的几件事只看数据目录，不读设置文件（流水线里恢复状态在准备环境以前，那时还没有设置文件）。
+	var cfg config.Config
+	if job != "state" {
+		var err error
+		if cfg, err = config.Load(*configPath); err != nil {
+			fmt.Fprintln(os.Stderr, "读设置文件出错:", redact.String(err.Error()))
+			os.Exit(1)
+		}
 	}
 	paths := jobs.Paths{DataDir: *dataDir, RunDir: *runDir}
 	// 命令行在数据目录里运行：不依赖启动程序时的当前目录（见 jobs.SetCommandWorkDir）。
@@ -210,11 +256,39 @@ func main() {
 	case "package":
 		started := time.Now()
 		report, err := jobs.RunPackage(ctx, cfg, sec, paths, jobs.PackageOptions{OutDir: outDir, Tag: tag, Repository: repository,
-			RegistryReport: registryReport, ColdStart: coldStart}, log)
+			RegistryReport: registryReport, ColdStart: coldStart, StateFile: stateIn}, log)
 		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
 		if err != nil {
 			printErr("package", err)
 			os.Exit(1)
+		}
+	case "state":
+		switch stateAction {
+		case "save":
+			started := time.Now()
+			report, err := jobs.RunStateSave(sec, paths, jobs.StateSaveOptions{Out: stateOut, Tag: tag, RunID: stateRunID}, log)
+			printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+			if err != nil {
+				printErr("state save", err)
+				os.Exit(1)
+			}
+		case "restore":
+			started := time.Now()
+			report, err := jobs.RunStateRestore(paths, jobs.StateRestoreOptions{In: stateIn, ExpectTag: expectTag}, log)
+			printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+			if err != nil {
+				printErr("state restore", err)
+				os.Exit(1)
+			}
+		case "info":
+			report, err := jobs.RunStateInfo(stateIn)
+			printJSON(map[string]any{"result": report})
+			if err != nil {
+				printErr("state info", err)
+				os.Exit(1)
+			}
+		case "schema-version":
+			fmt.Println(state.SchemaVersion())
 		}
 	case "python-load", "python-reload":
 		started := time.Now()
@@ -271,7 +345,9 @@ func usage() {
   compare    并行运行期间比对组件与旧采集写出的内容（--examples N 调大例子的条数）
   seed-adapted 切换时运行一次：把平台表里现有的适配包行抄进组件的库，只抄没有的行
   package    从自己的库生成流水线发布的数据包：平台各表的 13 个附件、release.json、SHA256SUMS
-             （--out-dir <目录> --repository <组织/仓库>；不连平台的数据库）
+             （--out-dir <目录> --repository <组织/仓库>；不连平台的数据库；--state <文件> 时另带状态附件）
+  state      save --out <文件>：把数据目录里的状态存成状态包；restore --in <文件>：把状态包取回空的数据目录；
+             info --in <文件>：读状态包的说明文件；schema-version：打印这个程序认识的表结构版本号
   python-load 从自己的库生成把 Python 两张表装进平台数据库用的文件：装载、核对、撤回三个脚本与清单
              （--out-dir <目录>；不连平台的数据库）
   python-reload 平台的表里已经有数据时用：生成同名的五个文件，装载脚本只插入平台里没有的行，并更新已有的行的

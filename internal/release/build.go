@@ -23,10 +23,11 @@ import (
 // 说明文件里现在不写两边 data 分支的提交号与主数据附件在 data 分支上的编号，Release 里没有签名文件——推 data 分支与
 // 发布签名放进以后的计划（《制品采集-流水线运行与发布 设计》第 8.7 节）。
 
-// ManifestName 与 SumsName 是说明文件与校验文件的名字。
+// ManifestName 与 SumsName 是说明文件与校验文件的名字；StateName 是状态附件的名字（约定第 3.7 节，第 4 版起）。
 const (
 	ManifestName = "release.json"
 	SumsName     = "SHA256SUMS"
+	StateName    = "state.tar.gz"
 )
 
 // Component 是组件的版本与这一次运行的程序。
@@ -131,6 +132,7 @@ type Options struct {
 	Registries  []string      // 设置里的制品仓列表（仓库名）
 	Purge       []string      // 删除名单里的仓库（仓库名）
 	Registry    *RegistrySync // 这一次运行里 registry 这件事的输出；这一次没有运行 registry、没有给出它的输出时为空
+	State       []byte        // 状态附件 state.tar.gz 的内容（组件的 state save 写出的文件）；这一期不带状态时为空
 }
 
 // DefaultTag 给出默认的标签：catalog 加世界时的日期与时分。
@@ -173,12 +175,13 @@ type File struct {
 	Rows int // 附件里的行数
 }
 
-// Package 是生成好的一个数据包：13 个附件、说明文件与校验文件，都在内存里。
+// Package 是生成好的一个数据包：13 个附件、说明文件与校验文件，都在内存里；带了状态附件时另有它一个文件。
 type Package struct {
 	GeneratedAt string          // 这一批数据生成的时间（世界时，年-月-日T时:分:秒Z）
 	Attachments []File          // 按名字排序
 	Manifest    []byte          // release.json
 	Sums        []byte          // SHA256SUMS
+	State       []byte          // 状态附件 state.tar.gz；这一期不带状态时为空
 	Delete      map[string]bool // python_packages、reg_packages 这一次写进平台时允不允许删除（约定第 3.6.3 节第 5 点）
 	URLPattern  string          // reg_packages 删除时匹配的网页地址样式；不允许删除时是空
 	Notes       []string        // 生成时记下的话：两张表为什么允许或不允许删除
@@ -216,6 +219,7 @@ func Build(ctx context.Context, db *sql.DB, opts Options) (*Package, error) {
 		return nil, err
 	}
 	pk.GeneratedAt = opts.GeneratedAt.UTC().Format(timeFormat)
+	pk.State = opts.State
 	pk.Manifest = pk.manifest(opts, sources)
 	pk.Sums = pk.sums()
 	return pk, nil
@@ -313,6 +317,8 @@ func lastSyncTimes(ctx context.Context, db *sql.DB) (*jsonorder.Object, error) {
 // manifest 写说明文件 release.json（约定第 3.7 节）：缩进 2 格，末尾一个换行，键的顺序固定。
 // files 按 name 排序；platform/ 下的附件另带 rows，python_packages、reg_packages 另带 delete_allowed，
 // reg_packages 允许删除时另带 url_pattern。
+// 这一期带状态附件时，最外层在 files 后面另有一项 state：状态附件的名字、字节数与 SHA-256（约定第 3.7 节第 4 版，只增的改动）。
+// 状态附件不算进 files，也不写进校验文件：读方只取 files 里的附件，不必取它（internal/state）。
 func (pk *Package) manifest(o Options, sources *jsonorder.Object) []byte {
 	doc := jsonorder.New()
 	doc.Set("schema_version", 1)
@@ -345,11 +351,19 @@ func (pk *Package) manifest(o Options, sources *jsonorder.Object) []byte {
 		files = append(files, fo)
 	}
 	doc.Set("files", files)
+	if pk.State != nil {
+		so := jsonorder.New()
+		so.Set("name", StateName)
+		so.Set("bytes", len(pk.State))
+		so.Set("sha256", sha256Hex(pk.State))
+		doc.Set("state", so)
+	}
 	return append(jsonorder.EncodeIndent(doc), '\n')
 }
 
 // sums 写校验文件 SHA256SUMS（约定第 3.7 节）：一行是「64 位小写十六进制的 SHA-256、两个空格、附件的名字」，
-// 按名字排序，格式与 sha256sum 的输出相同；列出除它自己与签名文件以外的全部附件，其中有 release.json 的一行。
+// 按名字排序，格式与 sha256sum 的输出相同；列出除它自己、签名文件与状态附件以外的全部附件，其中有 release.json 的一行。
+// 状态附件不列：读方用 sha256sum -c 核对时不必取它；它的字节数与 SHA-256 记在说明文件的 state 一项里。
 func (pk *Package) sums() []byte {
 	type entry struct{ name, sum string }
 	es := []entry{{ManifestName, sha256Hex(pk.Manifest)}}
@@ -367,7 +381,7 @@ func (pk *Package) sums() []byte {
 	return b.Bytes()
 }
 
-// Write 把数据包写进 dir：平台各表的附件在 platform/ 子目录里，说明文件与校验文件在最上一层。
+// Write 把数据包写进 dir：平台各表的附件在 platform/ 子目录里，说明文件与校验文件在最上一层；带了状态附件时它也在最上一层。
 // dir 还不存在时建它；已经有 dir 时里面不能有文件（免得与新写出的文件混在一起）。
 // 文件的权限 0644、目录 0755。写到一半出错时留下已经写出的文件，由调用方处理这一段输出。
 func (pk *Package) Write(dir string) error {
@@ -394,6 +408,11 @@ func (pk *Package) Write(dir string) error {
 	}
 	if err := write(SumsName, pk.Sums); err != nil {
 		return fmt.Errorf("写 %s: %w", SumsName, err)
+	}
+	if pk.State != nil {
+		if err := write(StateName, pk.State); err != nil {
+			return fmt.Errorf("写 %s: %w", StateName, err)
+		}
 	}
 	return nil
 }

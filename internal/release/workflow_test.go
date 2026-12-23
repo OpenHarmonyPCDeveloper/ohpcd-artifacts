@@ -85,24 +85,52 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		t.Fatalf("publish.yml 的 %s 作业里没有以「%s」开头的一步", jobName, prefix)
 		return step{}
 	}
+	// 步骤的次序：恢复状态在采集以前，存状态在采集以后、生成数据包以前，存缓存在最后。
+	var order []string
+	for _, s := range wf.Jobs["package"].Steps {
+		order = append(order, s.Name)
+	}
+	at := func(prefix string) int {
+		for i, n := range order {
+			if strings.HasPrefix(n, prefix) {
+				return i
+			}
+		}
+		t.Fatalf("没有以「%s」开头的一步：%v", prefix, order)
+		return -1
+	}
+	if !(at("取缓存里的状态") < at("恢复状态") && at("恢复状态") < at("采集") && at("采集") < at("存状态") &&
+		at("存状态") < at("生成数据包") && at("生成数据包") < at("判断") && at("把状态存进缓存") == len(order)-1) {
+		t.Errorf("步骤的次序不对：%v", order)
+	}
 
 	work := t.TempDir()
 	slash := func(p string) string { return filepath.ToSlash(p) }
 	temp := slash(filepath.Join(work, "runner-temp"))
 	state := slash(filepath.Join(work, "state"))
-	for _, d := range []string{filepath.Join(work, "runner-temp", "data"), filepath.Join(work, "runner-temp", "out"), work + "/state"} {
+	// 模拟 Actions 的缓存：里面只有最近一次存的状态包。
+	cacheStore := filepath.Join(work, "state-cache")
+	for _, d := range []string{filepath.Join(work, "runner-temp", "data"), filepath.Join(work, "runner-temp", "out"), work + "/state", cacheStore} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// 库里写固定的一批数据；registry 的输出按「同步过」写一份最小的。
-	st, err := store.Open(filepath.Join(work, "runner-temp", "data", "artifacts.db"))
+	// 库由采集那一步写出；这里不跑采集，每轮直接往数据目录里放一个带固定数据的库（恢复状态取回的库会被它替换掉）。
+	seedDir := filepath.Join(work, "seed")
+	if err := os.MkdirAll(seedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedDB := filepath.Join(seedDir, "artifacts.db")
+	st, err := store.Open(seedDB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
 	seed(t, st.DB())
-	if err := os.WriteFile(filepath.Join(work, "runner-temp", "out", "registry.json"), []byte(`{"registries":[]}`), 0o644); err != nil {
+	if err := store.Checkpoint(st.DB()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "brew-manifest.json"), []byte("{\"count\":12}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(work, "bin")
@@ -116,10 +144,37 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "date"), []byte(fakeDate), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	nowEpoch := ""
+	nowEpoch, runID := "", ""
 	log := slash(filepath.Join(work, "gh.log"))
 	outputsFile := filepath.Join(work, "outputs")
 	summary := filepath.Join(work, "summary.md")
+	// outputs 记各个步骤写到输出文件里的项，键是「步骤的 id.项名」。输出文件是各个步骤接着写的，
+	// 所以每一步跑完只读它新加在末尾的那几行（GitHub 的做法：一步的输出是它自己写的那几行）。
+	outputs := map[string]string{}
+	outputEnd := 0
+	readOutputs := func(id string) {
+		b, _ := os.ReadFile(outputsFile)
+		added := string(b)
+		if len(added) >= outputEnd {
+			added = added[outputEnd:]
+		}
+		outputEnd = len(b)
+		for _, line := range strings.Split(strings.TrimSpace(added), "\n") {
+			k, v, ok := strings.Cut(line, "=")
+			if ok {
+				outputs[id+"."+k] = v
+			}
+		}
+	}
+	// resolve 把工作流里的表达式按这一轮的情形代入：步骤的输出、运行编号、运行机的临时目录。
+	resolve := func(s string) string {
+		s = regexp.MustCompile(`\$\{\{ steps\.(\w+)\.outputs\.(\w+) \}\}`).ReplaceAllStringFunc(s, func(m string) string {
+			parts := regexp.MustCompile(`\w+`).FindAllString(m, -1)
+			return outputs[parts[1]+"."+parts[3]]
+		})
+		s = strings.ReplaceAll(s, "${{ github.run_id }}", runID)
+		return strings.ReplaceAll(s, "${{ runner.temp }}", temp)
+	}
 
 	// runStep 按 GitHub 的做法跑一步的脚本（bash，出错即停、管道里出错也算）。工作流里 env 下的表达式按这一轮的情形代入。
 	runStep := func(s step, tag string) (int, string) {
@@ -127,15 +182,14 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		env := append(os.Environ(),
 			"PATH="+bashPath(bin, filepath.Join(runtime.GOROOT(), "bin"), usrBin),
 			"RUNNER_TEMP="+temp, "GITHUB_REPOSITORY="+testOptions().Repository, "GITHUB_SHA="+strings.Repeat("cd", 20),
-			"GITHUB_OUTPUT="+slash(outputsFile), "GITHUB_STEP_SUMMARY="+slash(summary),
+			"GITHUB_RUN_ID="+runID, "GITHUB_OUTPUT="+slash(outputsFile), "GITHUB_STEP_SUMMARY="+slash(summary),
 			"GH_TOKEN=x", "GH_FAKE_LOG="+log, "GH_FAKE_STATE="+state, "FAKE_NOW="+nowEpoch, "TZ=UTC")
 		for k, v := range s.Env {
 			v = strings.ReplaceAll(v, "${{ github.token }}", "x")
 			v = strings.ReplaceAll(v, "${{ needs.package.outputs.tag }}", tag)
-			v = strings.ReplaceAll(v, "${{ runner.temp }}", temp)
-			env = append(env, k+"="+v)
+			env = append(env, k+"="+resolve(v))
 		}
-		cmd := exec.Command(bash, "-e", "-o", "pipefail", "-c", s.Run)
+		cmd := exec.Command(bash, "-e", "-o", "pipefail", "-c", resolve(s.Run))
 		cmd.Dir = root
 		cmd.Env = env
 		out, err := cmd.CombinedOutput()
@@ -145,19 +199,23 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		} else if err != nil {
 			t.Fatal(err)
 		}
+		readOutputs(s.ID)
 		return code, string(out)
 	}
-	round := func(name string, at time.Time) (tag string, publish bool) {
+	cached := filepath.Join(cacheStore, "state.tar.gz")
+	// round 跑一轮（相当于一次新的运行，运行机临时的目录是新的）。cacheHit：这一轮取缓存里的状态时取到了没有
+	// （Actions 的缓存可能已经被清掉）。采集那一步不跑：走到它时把带固定数据的库放进数据目录。
+	round := func(name string, at time.Time, cacheHit bool) (tag string, publish bool) {
 		t.Helper()
 		nowEpoch = strconv.FormatInt(at.Unix(), 10)
-		// 每一轮相当于一次新的运行：运行机临时的目录里只有这一轮写的东西（registry 的输出由采集那一步写出，这里再写一份）。
-		for _, d := range []string{filepath.Join(work, "runner-temp", "out"), filepath.Join(work, "runner-temp", "handover")} {
-			if err := os.RemoveAll(d); err != nil {
+		runID = "run-" + strconv.FormatInt(at.Unix(), 10)
+		for _, d := range []string{"out", "handover", "data", "cache"} {
+			if err := os.RemoveAll(filepath.Join(work, "runner-temp", d)); err != nil {
 				t.Fatal(err)
 			}
-		}
-		if err := os.MkdirAll(filepath.Join(work, "runner-temp", "out"), 0o755); err != nil {
-			t.Fatal(err)
+			if err := os.MkdirAll(filepath.Join(work, "runner-temp", d), 0o755); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := os.WriteFile(filepath.Join(work, "runner-temp", "out", "registry.json"), []byte(`{"registries":[]}`), 0o644); err != nil {
 			t.Fatal(err)
@@ -165,30 +223,60 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		if err := os.WriteFile(outputsFile, nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		// 编程序的那一步只在还没有编出来时跑（编一次要几十秒）；其余每一步每轮都跑。
+		// 每一轮是一次新的运行：运行的摘要也是新的。
+		if err := os.WriteFile(summary, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outputs, outputEnd = map[string]string{}, 0
 		if _, err := os.Stat(filepath.Join(work, "runner-temp", "bin", "ohpcd-artifacts"+exeSuffix())); err != nil {
 			if code, out := runStep(byName("package", "编程序"), tag); code != 0 {
 				t.Fatalf("%s：「编程序」这一步以 %d 退出：\n%s", name, code, out)
 			}
 		}
-		for _, prefix := range []string{"生成数据包并核对", "取上一期的说明文件", "判断这一期要不要建 Release"} {
-			if code, out := runStep(byName("package", prefix), tag); code != 0 {
-				t.Fatalf("%s：「%s」这一步以 %d 退出：\n%s", name, prefix, code, out)
+		for _, s := range wf.Jobs["package"].Steps {
+			switch {
+			case strings.HasPrefix(s.Name, "编程序"):
+			case strings.HasPrefix(s.Name, "取缓存里的状态"):
+				// 动作不跑：取到了缓存里的状态时，把它放到动作会放的文件上。
+				if cacheHit {
+					if b, err := os.ReadFile(cached); err == nil {
+						if err := os.MkdirAll(filepath.Join(work, "runner-temp", "cache"), 0o755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(work, "runner-temp", "cache", "state.tar.gz"), b, 0o644); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			case strings.HasPrefix(s.Name, "采集"):
+				// 采集那一步还没有写：这里直接放进带固定数据的库，当作采集已经做过。
+				b, err := os.ReadFile(seedDB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(work, "runner-temp", "data", "artifacts.db"), b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(work, "runner-temp", "data", "brew-manifest.json"), []byte("{\"count\":12}\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			case strings.HasPrefix(s.Name, "把状态存进缓存"):
+				// 动作不跑：前面的步骤都成功时才走到这里，把这一轮存的状态包当作缓存里的那一份。
+				b, err := os.ReadFile(filepath.Join(work, "runner-temp", "out", "state.tar.gz"))
+				if err != nil {
+					t.Fatalf("%s：这一轮没有存状态：%v", name, err)
+				}
+				if err := os.WriteFile(cached, b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			case s.Run == "":
+			default:
+				if code, out := runStep(s, tag); code != 0 {
+					t.Fatalf("%s：「%s」这一步以 %d 退出：\n%s", name, s.Name, code, out)
+				}
 			}
 		}
-		b, err := os.ReadFile(outputsFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-			k, v, _ := strings.Cut(line, "=")
-			if k == "tag" {
-				tag = v
-			}
-			if k == "publish" {
-				publish = v == "true"
-			}
-		}
+		tag, publish = outputs["package.tag"], outputs["decide.publish"] == "true"
 		if !regexp.MustCompile(`^catalog-\d{8}-\d{4}$`).MatchString(tag) {
 			t.Fatalf("%s：这一期的标签不对：%q", name, tag)
 		}
@@ -224,10 +312,18 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		b, _ := os.ReadFile(summary)
 		return string(b)
 	}
+	// manifestOf 读这一轮生成的数据包的说明文件。
+	manifestOf := func() string {
+		b, err := os.ReadFile(filepath.Join(work, "runner-temp", "out", "package", ManifestName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
 
-	// 第一轮：仓库里还没有 Release，建第一期。
+	// 第一轮：仓库里还没有 Release，缓存里也没有状态——按冷启动处理；建第一期，Release 里带着状态附件。
 	start := time.Date(2026, 12, 23, 10, 1, 0, 0, time.UTC)
-	tag1, publish := round("第一轮", start)
+	tag1, publish := round("第一轮", start, false)
 	if !publish || tags() != tag1 {
 		t.Fatalf("第一轮应建第一期（%s）；仓库里的 Release：%s", tag1, tags())
 	}
@@ -237,23 +333,91 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	if meta, _ := os.ReadFile(filepath.Join(work, "state", tag1, "meta")); !strings.HasPrefix(string(meta), "published ") {
 		t.Fatalf("第一期应是已发布的：%s", meta)
 	}
-	if s := summaryText(); !strings.Contains(s, "结论：通过") || !strings.Contains(s, "已发布："+tag1) || !strings.Contains(s, "建第一期") {
+	if s := summaryText(); !strings.Contains(s, "结论：通过") || !strings.Contains(s, "已发布："+tag1) || !strings.Contains(s, "建第一期") ||
+		!strings.Contains(s, "按冷启动处理") || !strings.Contains(s, "已存") {
 		t.Errorf("运行记录的摘要不对：\n%s", s)
 	}
-	// 第二轮：数据没有变、距上一期不满 6 小时，不建。
-	if tag, publish := round("第二轮", start.Add(10*time.Minute)); publish || tags() != tag1 {
+	if m := manifestOf(); !strings.Contains(m, `"cold_start": true`) || !strings.Contains(m, `"state": {`) {
+		t.Errorf("第一轮的说明文件应写明冷启动、带状态附件：%s", m)
+	}
+	if b, err := os.ReadFile(filepath.Join(work, "state", tag1, StateName)); err != nil || len(b) == 0 {
+		t.Errorf("第一期的 Release 里应有状态附件：%v", err)
+	}
+	if _, err := os.Stat(cached); err != nil {
+		t.Fatalf("第一轮成功以后缓存里应有状态包：%v", err)
+	}
+
+	// 第二轮：数据没有变、距上一期不满 6 小时，不建；状态取自缓存，不是冷启动。
+	if tag, publish := round("第二轮", start.Add(10*time.Minute), true); publish || tags() != tag1 {
 		t.Fatalf("第二轮数据没有变化，不应建 Release（%s）；仓库里的 Release：%s", tag, tags())
 	}
-	if s := summaryText(); !strings.Contains(s, "这一期不建 Release——主数据没有变化") {
-		t.Errorf("运行记录的摘要里要写明不建的原因：\n%s", s)
+	if s := summaryText(); !strings.Contains(s, "这一期不建 Release——主数据没有变化") || !strings.Contains(s, "取回了缓存里的状态") {
+		t.Errorf("运行记录的摘要里要写明不建的原因与状态的来源：\n%s", s)
 	}
-	// 第三轮：主数据变了，建第二期；第一期在保留期以内，留着。
+	if m := manifestOf(); !strings.Contains(m, `"cold_start": false`) {
+		t.Errorf("第二轮取回了状态，说明文件里应不是冷启动：%s", m)
+	}
+
+	// 第二轮之二：缓存里的状态包坏了（截掉一半）——丢开它，改取上一期 Release 里的。
+	good, _ := os.ReadFile(cached)
+	badBytes := good[:len(good)/2]
+	if err := os.WriteFile(cached, badBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, publish := round("第二轮之二", start.Add(15*time.Minute), true); publish || tags() != tag1 {
+		t.Fatalf("缓存里的状态坏了时改取 Release 里的状态，数据没有变化，不应建 Release；仓库里的 Release：%s", tags())
+	}
+	if s := summaryText(); !strings.Contains(s, "缓存里的状态核对不过") || !strings.Contains(s, "取回了上一期 Release（"+tag1+"）里的状态附件") ||
+		strings.Contains(s, "按冷启动处理") {
+		t.Errorf("缓存里的状态坏了时应写明改取 Release 里的：%s", s)
+	}
+
+	// 第三轮：主数据变了，缓存已被清掉——从上一期 Release 取回状态，建第二期；第一期在保留期以内，留着。
 	if _, err := st.DB().Exec(`UPDATE py_packages SET summary = '又改了' WHERE name = 'numpy'`); err != nil {
 		t.Fatal(err)
 	}
-	tag3, publish := round("第三轮", start.Add(20*time.Minute))
+	if err := store.Checkpoint(st.DB()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(cached); err != nil {
+		t.Fatal(err)
+	}
+	tag3, publish := round("第三轮", start.Add(20*time.Minute), false)
 	if !publish || tags() != fmt.Sprintf("%s %s", tag1, tag3) {
 		t.Fatalf("第三轮主数据变了，应建第二期（%s）；仓库里的 Release：%s", tag3, tags())
+	}
+	if s := summaryText(); !strings.Contains(s, "取回了上一期 Release（"+tag1+"）里的状态附件") {
+		t.Errorf("第三轮应从 Release 里取回状态：%s", s)
+	}
+	if m := manifestOf(); !strings.Contains(m, `"cold_start": false`) {
+		t.Errorf("第三轮取回了状态，说明文件里应不是冷启动：%s", m)
+	}
+
+	// 第三轮之二：上一期 Release 里的状态附件坏了（已发布的 Release 里有损坏的东西）：取上一期那一步停下，不按冷启动处理。
+	releaseState := filepath.Join(work, "state", tag3, StateName)
+	b, err := os.ReadFile(releaseState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)/2] ^= 0x5a
+	if err := os.WriteFile(releaseState, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nowEpoch = strconv.FormatInt(start.Add(25*time.Minute).Unix(), 10)
+	runID = "run-broken"
+	if err := os.WriteFile(outputsFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(summary, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outputs, outputEnd = map[string]string{}, 0
+	// 这一步在新的运行里跑：上一期下载到的目录要是新的。
+	if err := os.RemoveAll(filepath.Join(work, "runner-temp", "out", "previous")); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := runStep(byName("package", "取上一期的说明文件、校验文件与状态附件"), ""); code == 0 || !strings.Contains(out, "SHA-256 与说明文件里记的不同") {
+		t.Errorf("上一期的状态附件坏了时那一步应停下并写明原因：退出码 %d\n%s", code, out)
 	}
 }
 

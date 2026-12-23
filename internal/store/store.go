@@ -59,13 +59,46 @@ func (s *Store) Path() string { return s.path }
 // DB 返回底层的连接池，给要用事务的调用方。
 func (s *Store) DB() *sql.DB { return s.db }
 
+// SchemaVersion 是这个程序认识的表结构的版本号：与库里的 PRAGMA user_version 是同一种写法，每加一个 schema_<版本>.sql 加一。
+// 流水线用它给状态文件的缓存键带上版本号：表结构升了以后，旧版本的状态不再从缓存里取。
+func SchemaVersion() int {
+	names, err := schemaNames()
+	if err != nil {
+		return 0
+	}
+	return len(names)
+}
+
+// UserVersion 读一个库的表结构版本号（PRAGMA user_version）。
+func UserVersion(db *sql.DB) (int, error) {
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return 0, fmt.Errorf("读表结构的版本号: %w", err)
+	}
+	return version, nil
+}
+
+// Checkpoint 把 WAL 里的内容写进库文件，并把 WAL 截成空的。存状态以前调用：存下来的库文件是完整的，不带 WAL 文件。
+// 有别的连接正占着库时（busy 不为 0）返回错误，这时不存。
+func Checkpoint(db *sql.DB) error {
+	var busy, logPages, checkpointed int
+	if err := db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &checkpointed); err != nil {
+		return fmt.Errorf("把 WAL 写进库文件: %w", err)
+	}
+	if busy != 0 {
+		return errors.New("把 WAL 写进库文件：库正被别的连接占着")
+	}
+	return nil
+}
+
 // Begin 开始一个事务。
 func (s *Store) Begin() (*sql.Tx, error) { return s.db.Begin() }
 
-func migrate(db *sql.DB) error {
+// schemaNames 按版本号从小到大给出全部表结构文件的名字（文件名形如 schema_<版本>.sql）。
+func schemaNames() ([]string, error) {
 	entries, err := fs.ReadDir(schemas, ".")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var names []string
 	for _, e := range entries {
@@ -73,8 +106,15 @@ func migrate(db *sql.DB) error {
 			names = append(names, e.Name())
 		}
 	}
-	// 文件名形如 schema_<版本>.sql，按版本号从小到大执行。
 	sortStrings(names)
+	return names, nil
+}
+
+func migrate(db *sql.DB) error {
+	names, err := schemaNames()
+	if err != nil {
+		return err
+	}
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err

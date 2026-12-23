@@ -1,7 +1,8 @@
-# 正式的采集与发布：采集各个来源，生成数据包，发布到本仓库的 Release（《制品采集-流水线运行与发布 设计》第 4.2 节、第 5 节、第 6 节）。
-# 现在只写了「生成数据包」与「发布」两段；采集那一段还没有写（下面标着「还没有写」的那一步），
-# 所以这个工作流现在运行起来会在那一步停下：不生成数据包，也不发布。
-# 只用手动触发；定时的运行等仓库的可见性定了以后再开（架构会话第 66 条）。
+# 正式的采集与发布：恢复状态，采集各个来源，存状态，生成数据包，发布到本仓库的 Release
+# （《制品采集-流水线运行与发布 设计》第 4.2 节、第 5 节、第 6 节）。
+# 现在写了「恢复状态」「存状态」「生成数据包」与「发布」几段；采集那一段还没有写（下面标着「还没有写」的那一步），
+# 所以这个工作流现在运行起来会在那一步停下：不存状态，不生成数据包，也不发布。
+# 只用手动触发；定时的运行等采集那一段写好、手动运行成功一次以后再开（架构会话第 72 条）。
 # 仓库的默认权限是只读。只有「建 Release」的那一个作业另外要写权限，用来建 Release、上传附件、删除旧的 Release。
 # 同一时间只运行一个：后来的排队，不取消正在运行的那个。用到的动作都固定到完整的提交号。
 name: 采集并发布
@@ -30,38 +31,31 @@ jobs:
           persist-credentials: false
       - name: 编程序（用的 Go 的版本写在 go.mod 里；运行机上自带的比它旧时，go 命令自己取那一个版本）
         run: |
-          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/data" "$RUNNER_TEMP/out" "$RUNNER_TEMP/run"
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/cache" "$RUNNER_TEMP/data" "$RUNNER_TEMP/out" "$RUNNER_TEMP/run"
           go build -trimpath -o "$RUNNER_TEMP/bin/ohpcd-artifacts" ./cmd/ohpcd-artifacts
           go build -trimpath -o "$RUNNER_TEMP/bin/contractcheck" ./cmd/contractcheck
-      # 采集那一段（恢复状态、装 Conan 2、依次运行组件的各个子命令，registry 的输出存成 $RUNNER_TEMP/out/registry.json）
-      # 写好以后替换这一步。
-      - name: 采集（还没有写）
+      # 状态（组件自己的库与数据目录最上一层的那几个文件）有两个来处，都取不到就按冷启动处理：
+      # Actions 的缓存（每一次成功的运行都存，快）与上一期 Release 里的状态附件（备用的那一份）。
+      # 缓存键带上表结构的版本号与这一次的运行编号；只按表结构版本号与运行编号匹配，不取别的版本留下的状态。
+      - name: 定状态缓存的键
+        id: state-key
         run: |
-          echo "采集那一段还没有写进这个工作流文件。这一次运行到这里停下：不生成数据包，也不发布。"
-          exit 1
-      - name: 生成数据包并核对
-        id: package
-        run: |
-          # 现在每一次运行都是冷启动（上面还没有恢复状态那一步）：采集那一段写好以后，这里改成按恢复状态的结果给 --cold-start。
-          if [ ! -f "$RUNNER_TEMP/out/registry.json" ]; then
-            echo "采集那一段没有写出 registry 的输出，不生成数据包。"
-            exit 1
-          fi
-          tag="$(date -u +catalog-%Y%m%d-%H%M)"
-          mkdir "$RUNNER_TEMP/out/package"
-          "$RUNNER_TEMP/bin/ohpcd-artifacts" package --data-dir "$RUNNER_TEMP/data" --run-dir "$RUNNER_TEMP/run" \
-            --out-dir "$RUNNER_TEMP/out/package" --repository "$GITHUB_REPOSITORY" --tag "$tag" \
-            --registry-report "$RUNNER_TEMP/out/registry.json" --cold-start > "$RUNNER_TEMP/out/package.json"
-          "$RUNNER_TEMP/bin/contractcheck" check-release --dir "$RUNNER_TEMP/out/package" --tag "$tag" --repository "$GITHUB_REPOSITORY" \
-            | tee "$RUNNER_TEMP/out/check.txt"
+          version="$("$RUNNER_TEMP/bin/ohpcd-artifacts" state schema-version)"
           {
-            echo "### 数据包（$tag）"
-            echo '```'
-            cat "$RUNNER_TEMP/out/check.txt"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - name: 取上一期的说明文件
+            echo "prefix=artifacts-state-linux-${version}-"
+            echo "key=artifacts-state-linux-${version}-${GITHUB_RUN_ID}"
+          } >> "$GITHUB_OUTPUT"
+      - name: 取缓存里的状态
+        id: state-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cache/state.tar.gz
+          key: ${{ steps.state-key.outputs.key }}
+          restore-keys: ${{ steps.state-key.outputs.prefix }}
+      # 上一期的三个文件：说明文件、校验文件与状态附件（较早的 Release 没有状态附件）。
+      # 后面判断「这一期要不要建 Release」时也用这里的说明文件。
+      - name: 取上一期的说明文件、校验文件与状态附件
+        id: previous
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -73,7 +67,81 @@ jobs:
           fi
           mkdir "$RUNNER_TEMP/out/previous"
           gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern release.json --dir "$RUNNER_TEMP/out/previous"
+          gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$RUNNER_TEMP/out/previous"
+          # 只取这三个文件，不取 13 个数据附件（上一期没有状态附件时 gh 会报没有这样的附件，不算错）。
+          # 状态附件核对不过时停下：已发布的 Release 里有损坏的东西，不能悄悄丢开以前的采集记录、按冷启动处理。
+          gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern state.tar.gz --dir "$RUNNER_TEMP/out/previous" || true
+          code=0
+          "$RUNNER_TEMP/bin/contractcheck" check-state --dir "$RUNNER_TEMP/out/previous" --tag "$previous" || code=$?
+          case $code in
+            0) ;;
+            3)
+              # 较早的 Release 不带状态附件：缓存里也没有状态时，这一次运行按冷启动处理。
+              echo "上一期（$previous）不带状态附件。"
+              rm -f "$RUNNER_TEMP/out/previous/state.tar.gz"
+              ;;
+            *)
+              echo "上一期（$previous）里的状态附件核对不过（退出码 $code）：已发布的 Release 里有损坏的东西，这一次运行停下，不按冷启动处理。"
+              exit 1
+              ;;
+          esac
+          echo "tag=$previous" >> "$GITHUB_OUTPUT"
           echo "上一期：$previous"
+      - name: 恢复状态
+        id: state
+        run: |
+          cache="-"
+          if [ -s "$RUNNER_TEMP/cache/state.tar.gz" ]; then cache="$RUNNER_TEMP/cache/state.tar.gz"; fi
+          previous="-"
+          if [ -d "$RUNNER_TEMP/out/previous" ]; then previous="$RUNNER_TEMP/out/previous"; fi
+          tag="${{ steps.previous.outputs.tag }}"
+          if [ -z "$tag" ]; then tag="-"; fi
+          bash .github/publish/state.sh restore "$RUNNER_TEMP/data" "$RUNNER_TEMP/bin/ohpcd-artifacts" \
+            "$cache" "$previous" "$tag" "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
+      # 采集那一段（装 Conan 2、依次运行组件的各个子命令，registry 的输出存成 $RUNNER_TEMP/out/registry.json）
+      # 写好以后替换这一步。
+      - name: 采集（还没有写）
+        run: |
+          echo "采集那一段还没有写进这个工作流文件。这一次运行到这里停下：不存状态，不生成数据包，也不发布。"
+          exit 1
+      - name: 定这一期的标签
+        id: tag
+        run: |
+          tag="$(date -u +catalog-%Y%m%d-%H%M)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      # 采集结束以后、生成数据包以前存状态：这一次建了 Release 时，数据包里带上它作为这一期的状态附件；
+      # 这一次的运行都成功以后再存进缓存（这个作业的最后一步）。
+      - name: 存状态
+        run: |
+          bash .github/publish/state.sh save "$RUNNER_TEMP/data" "$RUNNER_TEMP/bin/ohpcd-artifacts" \
+            "$RUNNER_TEMP/out/state.tar.gz" "${{ steps.tag.outputs.tag }}" "$GITHUB_RUN_ID" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 生成数据包并核对
+        id: package
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          COLD_START: ${{ steps.state.outputs.cold_start }}
+        run: |
+          if [ ! -f "$RUNNER_TEMP/out/registry.json" ]; then
+            echo "采集那一段没有写出 registry 的输出，不生成数据包。"
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/out/package"
+          args=(package --data-dir "$RUNNER_TEMP/data" --run-dir "$RUNNER_TEMP/run" \
+            --out-dir "$RUNNER_TEMP/out/package" --repository "$GITHUB_REPOSITORY" --tag "$TAG" \
+            --registry-report "$RUNNER_TEMP/out/registry.json" --state "$RUNNER_TEMP/out/state.tar.gz")
+          if [ "$COLD_START" = "true" ]; then
+            args+=(--cold-start)
+          fi
+          "$RUNNER_TEMP/bin/ohpcd-artifacts" "${args[@]}" > "$RUNNER_TEMP/out/package.json"
+          "$RUNNER_TEMP/bin/contractcheck" check-release --dir "$RUNNER_TEMP/out/package" --tag "$TAG" --repository "$GITHUB_REPOSITORY" \
+            | tee "$RUNNER_TEMP/out/check.txt"
+          {
+            echo "### 数据包（$TAG）"
+            echo '```'
+            cat "$RUNNER_TEMP/out/check.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: 判断这一期要不要建 Release
         id: decide
         run: |
@@ -105,6 +173,12 @@ jobs:
             ${{ runner.temp }}/out/decision.txt
           retention-days: 1
           if-no-files-found: error
+      # 这一个作业里前面的步骤都成功时才走到这里：建没建 Release 都把状态存进缓存，给下一次运行用。
+      - name: 把状态存进缓存
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/out/state.tar.gz
+          key: ${{ steps.state-key.outputs.key }}
   release:
     name: 建 Release
     needs: package
@@ -136,6 +210,7 @@ jobs:
           {
             echo "制品采集的数据包。说明文件 release.json 与校验文件 SHA256SUMS 记着每个附件的名字、字节数与 SHA-256；"
             echo "名字带 platform/ 的附件在这个 Release 里的名字不带目录。"
+            echo "state.tar.gz 是这一次运行存下的状态（组件的库等），只给流水线下一次运行取回用：读方不取它，它的字节数与 SHA-256 记在说明文件的 state 一项里。"
             echo
             cat "$RUNNER_TEMP/handover/decision.txt"
           } > "$RUNNER_TEMP/notes.md"

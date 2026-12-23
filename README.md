@@ -18,7 +18,8 @@
 | `internal/config` | 设置文件与环境变量里的凭据 |
 | `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`seed-adapted`、`python-load`、`python-reload`、`package`、`serve`；运行记录、文件锁、状态文件 |
 | `internal/pyload` | `python-load`、`python-reload`：从组件自己的库生成把 Python 两张表装进平台数据库用的文件（装载、核对、撤回三个脚本，清单） |
-| `internal/release` | `package`：从组件自己的库生成流水线发布的数据包（《制品数据发布格式 约定》第 3.6、3.7 节）——平台各表的 13 个附件、说明文件 `release.json`、校验文件 `SHA256SUMS`；`contractcheck check-release` 核对这样的数据包。发布数据包时用到的三个判断也在这里：这一期要不要建 Release、发布了以后删哪些旧的 Release、从 Release 下载下来的文件怎样放回数据包的目录（`contractcheck release-decide`、`release-select`、`release-restore`） |
+| `internal/release` | `package`：从组件自己的库生成流水线发布的数据包（《制品数据发布格式 约定》第 3.6、3.7 节）——平台各表的 13 个附件、说明文件 `release.json`、校验文件 `SHA256SUMS`，可以另带状态附件 `state.tar.gz`（流水线下一次运行取回状态用）；`contractcheck check-release` 核对这样的数据包，`check-state` 核对从 Release 下载下来的说明文件、校验文件与状态附件三个文件。发布数据包时用到的三个判断也在这里：这一期要不要建 Release、发布了以后删哪些旧的 Release、从 Release 下载下来的文件怎样放回数据包的目录（`contractcheck release-decide`、`release-select`、`release-restore`） |
+| `internal/state` | `state save`、`state restore`、`state info`：把数据目录最上一层的文件存成一个包（包里第一个文件是它的说明 `state.json`），逐个核对包里的文件与说明以后放回数据目录 |
 | `internal/buildinfo` | 组件自己的版本与提交号（编译时写进程序），以及运行中的程序的 SHA-256；`package` 把它们写进说明文件 |
 | `internal/store` | 组件自己的库（SQLite，表结构在 `schema_1.sql`、`schema_2.sql`、`schema_3.sql`，按文件名里的序号依次执行，库里记着执行到第几版） |
 | `internal/cnb`、`internal/pipindex`、`internal/wheel` | 制品仓接口的客户端；pip 索引文件列表页的读取；wheel 文件名的解析 |
@@ -29,7 +30,7 @@
 | `testdata/published`、`testdata/samples` | 固定下来的两批发布文件与样例（见「测试」一节） |
 | `tools/mksamples` | 从固定下来的那一批生成样例的程序 |
 | `.github/workflows/probe-sources.yml`、`.github/probe/probe_sources.py` | 探测用的工作流，只用手动触发：从 GitHub 的运行环境对采集的各个来源各发一次只读请求（不重试、不带凭据），另装固定版本的 Conan 2、取 Go 模块各一次。不采集、不推送、不发布、不读取任何机密；仓库的默认权限是只读。每个来源的状态码、用时、限流的应答头写在这一步的摘要和日志里 |
-| `.github/workflows/publish.yml`、`.github/publish/release.sh` | 发布数据包用的工作流（见「发布数据包的工作流」一节），现在只用手动触发。采集那一段还没有写进这个工作流，现在运行起来会在那一步停下，不生成数据包、不发布 |
+| `.github/workflows/publish.yml`、`.github/publish/release.sh`、`.github/publish/state.sh` | 发布数据包用的工作流（见「发布数据包的工作流」一节），现在只用手动触发。采集那一段还没有写进这个工作流，现在运行起来会在那一步停下，不生成数据包、不发布 |
 
 ## 用法
 
@@ -53,8 +54,8 @@ go build -o contractcheck ./cmd/contractcheck
 | `seed-adapted` | 切换的时候运行一次：把平台的表 `npm_packages` 里现有的适配包行（`@ohos-ports/` 下、类型是 `adapted`）抄进组件自己的库，只抄组件的库里没有的行 | 组件自己的库；只读平台的表 |
 | `python-load` | 从自己的库生成把 Python 两张表装进一个平台数据库用的文件：装载、核对、撤回三个脚本，清单，wheel 文件的清单（见「每件事的细节」）。`--out-dir <目录>` 是输出目录，里面已经有这些文件时不覆盖 | 输出目录里的 5 个文件；不连数据库，不记运行 |
 | `python-reload` | 平台的表里已经有数据时用：生成同名的 5 个文件，内容不同——装载脚本只插入平台里没有的行，并把已有的 wheel 文件行的 `uploaded_at`、`size` 与 `sha256` 改成这次数据里的值（见「每件事的细节」）。`--out-dir <目录>` 同上 | 输出目录里的 5 个文件；不连数据库，不记运行 |
-| `package` | 从自己的库生成流水线发布的数据包：平台各表的 13 个附件、说明文件 `release.json`、校验文件 `SHA256SUMS`（见「每件事的细节」）。`--out-dir <目录>` 是输出目录，还不存在或者是空目录；`--repository <组织/仓库>` 是发布数据包的仓库；`--tag <标签>` 不给时是 `catalog-<世界时的日期与时分>`；`--registry-report <文件>` 是这一次运行里 `registry` 的输出；`--cold-start` 表示这一次运行是冷启动 | 输出目录里的 15 个文件；只读组件自己的库，不连数据库，不加锁、不记运行 |
-| `serve` | 在本机的控制套接字上接收平台的调用（见「控制接口」一节） | 组件自己的库、运行记录、状态文件 |
+| `package` | 从自己的库生成流水线发布的数据包：平台各表的 13 个附件、说明文件 `release.json`、校验文件 `SHA256SUMS`（见「每件事的细节」）。`--out-dir <目录>` 是输出目录，还不存在或者是空目录；`--repository <组织/仓库>` 是发布数据包的仓库；`--tag <标签>` 不给时是 `catalog-<世界时的日期与时分>`；`--registry-report <文件>` 是这一次运行里 `registry` 的输出；`--cold-start` 表示这一次运行是冷启动；`--state <文件>` 带上状态附件（`state save` 写出的包，先核对它没有损坏），说明文件里多一项 `state` | 输出目录里的 15 个文件（带状态附件时 16 个）；只读组件自己的库，不连数据库，不加锁、不记运行 |
+| `state` | 存下与取回组件的状态，给流水线用（`.github/publish/state.sh` 调用）。`state save --out <文件> [--tag <标签>] [--run-id <运行编号>]` 把数据目录最上一层的文件（库、brew 配方清单、指纹等；不含目录与符号链接）存成一个包，包里第一个文件是它的说明 `state.json`（表结构的版本号、存下的时间、标签、运行编号、组件的提交号，与每个文件的名字、字节数、SHA-256）；`state restore --in <文件> [--expect-tag <标签>]` 逐个核对包里的文件与说明以后把它放回数据目录（数据目录里已经有东西、标签与 `--expect-tag` 不同时拒绝；包里的表结构版本号比程序新时按冷启动处理，不报错）；`state info --in <文件>` 读包里的说明；`state schema-version` 打印程序的表结构版本号。`save` 发现这一次运行拿到的凭据的值出现在要存的文件里时不存、报错并写出那个文件的名字（不写出凭据的值）。不读设置文件（`--config` 给了也不读），不连数据库，不加锁、不记运行 | `save` 写出一个文件；`restore` 写数据目录最上一层的文件 |
 
 每个子命令都接受：
 
@@ -75,7 +76,9 @@ ohpcd-artifacts compare
 ohpcd-artifacts python-load --out-dir <输出目录>
 ohpcd-artifacts python-reload --out-dir <输出目录>
 ohpcd-artifacts registry > <registry 的输出>.json
-ohpcd-artifacts package --out-dir <输出目录> --repository <组织/仓库> --registry-report <registry 的输出>.json
+ohpcd-artifacts package --out-dir <输出目录> --repository <组织/仓库> --registry-report <registry 的输出>.json --state <状态包>
+ohpcd-artifacts state save --data-dir <数据目录> --out <状态包> --tag <标签> --run-id <运行编号>
+ohpcd-artifacts state restore --data-dir <数据目录> --in <状态包> --expect-tag <标签>
 ohpcd-artifacts serve
 ```
 
@@ -317,13 +320,19 @@ ohpcd-artifacts serve
 
 # 把从 Release 下载下来的一批文件按说明文件放回数据包的目录结构（Release 里的附件名不带目录）；放回以后再用 check-release 核对
 ./contractcheck release-restore --dir <目录>
+
+# 核对从同一个 Release 下载下来的三个文件：release.json、SHA256SUMS、state.tar.gz 都在 <目录> 这一层（不下载 13 个数据附件）；
+#   通过是 0，有问题是 1，说明文件里没有 state 一项（这一期不带状态附件）是 3
+./contractcheck check-state --dir <目录> [--tag <正在取的 Release 的标签>]
 ```
 
-`check-release` 核对：`release.json` 是约定的写法（缩进 2 格、末尾一个换行、键的顺序固定）；`SHA256SUMS` 每行的写法与 `sha256sum` 的输出相同、按名字排序、不重复，有 `release.json` 的一行；目录里的文件恰好是说明文件列出的附件加上 `release.json` 与 `SHA256SUMS`；这些文件在 Release 里的名字（不带目录的那一段）互不相同；每个附件的字节数、SHA-256、行数与两个文件里记的相同；`platform/` 下每个附件的内容合乎约定（每行的键与顺序、值的写法、按唯一键排序且不重复、紧凑的写法、压缩包的头部）。
+`check-release` 核对：`release.json` 是约定的写法（缩进 2 格、末尾一个换行、键的顺序固定）；`SHA256SUMS` 每行的写法与 `sha256sum` 的输出相同、按名字排序、不重复，有 `release.json` 的一行；目录里的文件恰好是说明文件列出的附件加上 `release.json` 与 `SHA256SUMS`（状态附件 `state.tar.gz` 不算在里面：说明文件里有 `state` 一项时要有它，字节数与 SHA-256 与这一项相同；没有这一项时可有可无）；这些文件在 Release 里的名字（不带目录的那一段）互不相同；每个附件的字节数、SHA-256、行数与两个文件里记的相同；`platform/` 下每个附件的内容合乎约定（每行的键与顺序、值的写法、按唯一键排序且不重复、紧凑的写法、压缩包的头部）。
+
+`check-state` 核对三件事：`release.json` 在 `SHA256SUMS` 里的一行与文件一致（说明文件没有损坏）；给了 `--tag` 时与说明文件里的标签相同（取的是要取的那一期）；说明文件里有 `state` 一项时 `state.tar.gz` 在目录里，字节数与 SHA-256 与这一项相同（状态附件没有损坏）。状态包里面的文件与它自带的说明是否一致，由 `ohpcd-artifacts state restore` 取回时再核对一遍。
 
 `release-decide` 只比主数据的附件：拉取次数与每一行的同步时间每次采集都会变，拿它们比会得出「每一期都有变化」；这些易变数据的附件每一期照常带在数据包里，但不参与比较。
 
-退出码：`check-set`、`check-baseline`、`readers`、`check-release` 通过是 0、有问题是 1；`compare` 只增（或没有变化、只多了新文件）是 0、有不兼容的改动是 1、没有不兼容的改动但有「数据不同」或「取值有改动」的文件是 3；`release-decide` 要建 Release 是 0、不建是 3；用法不对是 2。
+退出码：`check-set`、`check-baseline`、`readers`、`check-release` 通过是 0、有问题是 1；`check-state` 通过是 0、有问题是 1、这一期不带状态附件是 3；`compare` 只增（或没有变化、只多了新文件）是 0、有不兼容的改动是 1、没有不兼容的改动但有「数据不同」或「取值有改动」的文件是 3；`release-decide` 要建 Release 是 0、不建是 3；用法不对是 2。
 
 `check-set` 的指纹来源：目录里有 `discovery.json` 时用它的 `catalog_fingerprints`，否则用导出过程写出的 `fingerprints.json`，两者都没有时只核对文件格式。
 
@@ -345,17 +354,18 @@ ohpcd-artifacts serve
 
 | 作业 | 做什么 |
 |---|---|
-| `package`（生成数据包） | 取源码、编程序；采集（还没有写）；`package` 生成数据包，`check-release` 核对；取上一期的说明文件；`release-decide` 判断这一期要不要建 Release；要建时把这一期的数据包交给下一个作业 |
+| `package`（生成数据包） | 取源码、编程序；取缓存里的状态与上一期 Release 里的说明文件、校验文件、状态附件，恢复状态；采集（还没有写）；存状态；`package` 生成数据包，`check-release` 核对；`release-decide` 判断这一期要不要建 Release；要建时把这一期的数据包交给下一个作业；把这一次存的状态存进缓存 |
 | `release`（建 Release） | 取源码、编核对程序；取回这一期的数据包；运行 `.github/publish/release.sh` |
 
 - 标签是 `catalog-<世界时的日期与时分>`，与 `package` 的 `--tag` 不给时的写法相同。
 - 仓库里还没有 Release，或者这一期的主数据与上一期不同，才建 Release；主数据没有变化时，距上一期满 6 小时才再建一期。不建时「建 Release」的作业不运行，运行记录的摘要里写明原因。
-- `release.sh` 依次做：再核对一遍数据包；列出 Release，删掉上一次留下的草稿；仓库里已经有同一标签的 Release 时停下（标签只写到分钟，同一分钟里不发布两期）；建草稿并上传 `release.json`、`SHA256SUMS` 与 `platform/` 下的全部附件；把草稿里的附件下载回来，`release-restore` 放回目录，`check-release` 逐个核对；核对通过才发布，并标成最新的一期；删除保留期（14 天）以前的 Release。
+- 状态（组件自己的库与数据目录最上一层的那几个文件）有两个来处：Actions 的缓存（每一次成功的运行结束时都存，建没建 Release 都一样；键是 `artifacts-state-linux-<表结构的版本号>-<运行编号>`，只按表结构的版本号匹配、取最近存的一份）与上一期 Release 里的状态附件 `state.tar.gz`（保底）。先试缓存，缓存里没有或核对不过，再试上一期 Release；两个都没有时按冷启动处理（`package` 带 `--cold-start`）。缓存里的状态核对不过时丢开它；上一期 Release 里的状态附件核对不过时这一次运行停下、不按冷启动处理（已发布的 Release 里有损坏的东西）。恢复状态与存状态的做法在 `.github/publish/state.sh` 里，实际的活在组件程序的 `state restore`、`state save` 里。
+- `release.sh` 依次做：再核对一遍数据包；列出 Release，删掉上一次留下的草稿；仓库里已经有同一标签的 Release 时停下（标签只写到分钟，同一分钟里不发布两期）；建草稿并上传 `release.json`、`SHA256SUMS` 与 `platform/` 下的全部附件（数据包里带有状态附件 `state.tar.gz` 时也上传它）；把草稿里的附件下载回来，`release-restore` 放回目录，`check-release` 逐个核对；核对通过才发布，并标成最新的一期；删除保留期（14 天）以前的 Release。
 - Release 里的附件名不带目录：`platform/` 下的附件在 Release 里叫它自己的文件名（`gh` 上传时取文件的基本名字）。下载以后按说明文件里记的名字放回目录。
 - 同一个 Release 里全部附件不带目录的名字互不相同：生成数据包以后 `check-release` 核对；发布以前把附件下载回来、放回目录时再核对（两个附件的名字相同时 `release-restore` 拒绝放回，`check-release` 也不通过）。
 - 删除旧的 Release 只在发布以后做：不删最新的一期与上一期，只删标签以 `catalog-` 开头的（连同标签），别的标签不碰。删失败不影响这一次发布，在日志里写明，下一次发布以后再删。
 - 核对不过时不发布：这一次运行记为失败，草稿留给下一次运行删除。
-- 权限：工作流的默认权限是只读，只有「建 Release」的作业有 `contents: write`，用在建 Release、上传附件、删除 Release 上；用的是流水线自带的 `GITHUB_TOKEN`。取源码时不把令牌留在检出的目录里。用到的三个动作（取源码、上传、取回数据包）都固定到完整的提交号。
+- 权限：工作流的默认权限是只读，只有「建 Release」的作业有 `contents: write`，用在建 Release、上传附件、删除 Release 上；用的是流水线自带的 `GITHUB_TOKEN`。取源码时不把令牌留在检出的目录里。用到的动作（取源码、缓存的取与存、上传与取回数据包）都固定到完整的提交号。
 - 同一时间只运行一个：后来的排队，不取消正在运行的那个。
 
 ## 测试

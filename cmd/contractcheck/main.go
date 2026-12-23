@@ -15,6 +15,8 @@
 //	                                             不带选择项时是发布了新的一期以后要删除的旧 Release，
 //	                                             --previous 是上一期的标签，--drafts 是流水线留下的草稿
 //	release-restore --dir <目录>                 把从 Release 下载下来的一批文件按说明文件放回数据包的目录结构
+//	check-state     --dir <目录> [--tag <标签>]   核对从 Release 取回的状态附件（目录里是 release.json、SHA256SUMS、state.tar.gz），
+//	                                             见 internal/release 的 CheckState；说明文件里没有 state 一项时退出码是 3
 //
 // 核对全部通过时退出码是 0，有问题时是 1，用法不对时是 2。
 // compare 另有一个退出码 3：没有不兼容的改动，但有数据不同或取值有改动的文件，需要人看过。
@@ -58,6 +60,8 @@ func main() {
 		code = releaseSelect(os.Args[2:])
 	case "release-restore":
 		code = releaseRestore(os.Args[2:])
+	case "check-state":
+		code = checkState(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -81,7 +85,7 @@ func exitCode(ok bool) int {
 const notNeeded = 3
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "用法：contractcheck <check-set|check-baseline|compare|readers|check-release|release-decide|release-select|release-restore> [参数]")
+	fmt.Fprintln(os.Stderr, "用法：contractcheck <check-set|check-baseline|compare|readers|check-release|release-decide|release-select|release-restore|check-state> [参数]")
 	fmt.Fprintln(os.Stderr, "  check-set       --dir <目录>")
 	fmt.Fprintln(os.Stderr, "  check-baseline  --dir <目录> --baseline <基线文件>")
 	fmt.Fprintln(os.Stderr, "  compare         --baseline <目录> --candidate <目录> [--json]")
@@ -90,7 +94,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  release-decide  --current <release.json> [--previous <上一期的 release.json>] [--min-age 6h] [--now <时间>]")
 	fmt.Fprintln(os.Stderr, "  release-select  --list <文件> [--previous|--drafts] [--max-age 336h] [--now <时间>]")
 	fmt.Fprintln(os.Stderr, "  release-restore --dir <目录>")
-	fmt.Fprintln(os.Stderr, "退出码：通过 0，有问题 1，用法不对 2；compare 另有 3（需要人看过）；release-decide 另有 3（这一期不建 Release）")
+	fmt.Fprintln(os.Stderr, "  check-state     --dir <目录> [--tag <标签>]   核对从 Release 取回的状态附件（目录里是 release.json、SHA256SUMS、state.tar.gz）")
+	fmt.Fprintln(os.Stderr, "退出码：通过 0，有问题 1，用法不对 2；compare 另有 3（需要人看过）；release-decide 另有 3（这一期不建 Release）；")
+	fmt.Fprintln(os.Stderr, "      check-state 另有 3（这个 Release 不带状态附件）")
 }
 
 // checkRelease 核对一个数据包，每个文件一行，再列出发现的问题。
@@ -257,6 +263,40 @@ func parseNow(now string) (time.Time, int) {
 		return time.Time{}, 1
 	}
 	return at, 0
+}
+
+// noState 是 check-state 的第三个退出码：这个 Release 不带状态附件（较早的 Release）。
+const noState = 3
+
+// checkState 核对从 Release 取回的状态附件：目录里是从同一个 Release 下载下来的 release.json、SHA256SUMS、state.tar.gz
+// （见 internal/release 的 CheckState）。通过是 0，有问题是 1；说明文件里没有 state 一项时是 3，这时流水线按冷启动处理。
+func checkState(args []string) int {
+	fs := flag.NewFlagSet("check-state", flag.ContinueOnError)
+	dir := fs.String("dir", "", "从 Release 下载下来的 release.json、SHA256SUMS、state.tar.gz 所在的目录")
+	tag := fs.String("tag", "", "正在取的 Release 的标签；给了就与说明文件里的相同才算通过")
+	if fs.Parse(args) != nil || *dir == "" {
+		usage()
+		return 2
+	}
+	r := release.CheckState(*dir, release.CheckOptions{Tag: strings.TrimSpace(*tag)})
+	if !r.HasState && r.Passed() {
+		fmt.Println("结论：这个 Release 不带状态附件")
+		return noState
+	}
+	if r.HasState {
+		state := "通过"
+		if !r.Passed() {
+			state = "不通过"
+		}
+		fmt.Printf("%s：%d 字节，%s\n", release.StateName, r.Bytes, state)
+	}
+	printList("问题：", r.Problems)
+	if r.Passed() {
+		fmt.Println("结论：通过")
+		return 0
+	}
+	fmt.Println("结论：不通过")
+	return 1
 }
 
 func checkSet(args []string) bool {
