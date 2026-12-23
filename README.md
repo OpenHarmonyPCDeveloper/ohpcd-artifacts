@@ -435,3 +435,7 @@ go run ./tools/mksamples  # 重新生成 testdata/samples
 - **读方模型**是读方源码的转写，函数注释里写着来源文件与行号、对应的源码版本（见 `internal/readers/common.go` 的包注释）。读方的解析代码有改动时同步修改模型。
 - **「逐字节不变」**指固定下来的一批：`baseline.json` 记着每个文件的字节数、git blob 编号与 SHA-256，`check-baseline` 逐个核对。压缩文件 `.json.gz` 的头部带着生成时间与原文件名，同样的内容每次压缩得到的字节并不相同；组件生成的清单用固定的方式压缩（头部不写时间与原文件名），比较时比的是解开压缩之后的 JSON 内容。
 - 仓库里不放线上取来的发现文档（里面有门户的地址）；样例里的门户地址一律写成 `https://portal.example`。凭据、真实的地址与用户名不写进仓库。
+
+## 许可证
+
+本仓库的代码按 MIT 许可，全文见 `LICENSE`（版权归 OpenHarmonyPCDeveloper）。用到的第三方组件与它们的许可列在 `NOTICE` 里；采集的数据来自哪些来源、各按什么条款，见 `docs/数据来源与使用条款.md`。
