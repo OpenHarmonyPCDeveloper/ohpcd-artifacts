@@ -94,6 +94,15 @@ func TestRunDue(t *testing.T) {
 		t.Errorf("手动指定的几件都应运行：%+v", report)
 	}
 
+	// 手动运行没有指定要运行哪几件：流水线把 DueJobs 里的全部放进 Jobs，都没有到周期时也都运行。
+	report, err = RunDue(paths, DueOptions{Now: now, Jobs: DueJobs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(report.Jobs, DueJobs) || reasons(report)["brew"] != "手动指定" {
+		t.Errorf("手动运行没有指定时应全部运行：%+v", report)
+	}
+
 	// 都没有到周期时：要运行的几件事是空的，--write 写出的每一行都是 skip。
 	fresh := Paths{DataDir: t.TempDir(), RunDir: t.TempDir()}
 	st, err = OpenStore(fresh)

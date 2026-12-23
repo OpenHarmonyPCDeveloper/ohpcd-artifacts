@@ -1,6 +1,7 @@
 # 正式的采集与发布：恢复状态，采集各个来源，存状态，生成数据包，发布到本仓库的 Release
 # （《制品采集-流水线运行与发布 设计》第 4.2 节、第 5 节、第 6 节）。
-# 只用手动触发；定时的运行等手动运行成功以后再开（第 4.1 节）。手动运行可以指定只运行哪几件事，不指定时按周期判断。
+# 只用手动触发；定时的运行等手动运行成功以后再开（第 4.1 节）。手动运行可以指定只运行哪几件事，不指定时全部运行；
+# 按周期判断留给定时的运行。
 # 仓库的默认权限是只读。只有「建 Release」的那一个作业另外要写权限，用来建 Release、上传附件、删除旧的 Release。
 # 同一时间只运行一个：后来的排队，不取消正在运行的那个。用到的动作都固定到完整的提交号。
 name: 采集并发布
@@ -8,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       jobs:
-        description: 只运行这几件事（逗号分隔：registry、conan、support、brew）。不填时按周期判断，每一件事到了周期才运行
+        description: 只运行这几件事（逗号分隔：registry、conan、support、brew）。不填时全部运行
         type: string
         required: false
         default: ""
@@ -115,7 +116,8 @@ jobs:
           bash .github/publish/env.sh conan-remote "$RUNNER_TEMP/conan" "$RUNNER_TEMP/conan-home" ohpcd "$CONAN_REMOTE_URL" | tee -a "$GITHUB_STEP_SUMMARY"
           bash .github/publish/env.sh config "$RUNNER_TEMP/config.yaml" "$RUNNER_TEMP" "$RUNNER_TEMP/conan" | tee -a "$GITHUB_STEP_SUMMARY"
       # 采集的第三步：依次运行组件的各个子命令（《设计》第 4.2 节第 4 步、第 10.1 节）。做法在 .github/publish/collect.sh 里：
-      # 按周期决定这一次运行哪几件（手动指定了几件时只运行这几件）；registry 的输出存成 $RUNNER_TEMP/out/registry.json。
+      # 它先判断这一次运行哪几件：手动运行指定了几件时只运行这几件，没有指定时全部运行（按周期判断留给定时的运行，第 10.1 节）；
+      # 再依次运行，registry 的输出存成 $RUNNER_TEMP/out/registry.json。
       # 运行组件时带着 CONAN_HOME（组件列包以前先检查这个变量）。制品仓的令牌只交给这一步，并且只交给用它的两件事。
       # 制品仓的认证失败时（令牌没有配置、已过期或不正确）这一步不算失败，输出 token_failed=true：后面的步骤照常保存状态，
       # 但不生成数据包、这一期不建 Release（《设计》第 6 节）。别的事失败时这一步以出错结束，这一次运行记为失败。

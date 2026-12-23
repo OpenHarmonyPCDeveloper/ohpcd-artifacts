@@ -7,8 +7,9 @@
 # <临时目录> 下用到三个目录：data（数据目录）、run（运行目录）、out（每件事的输出）。每件事写到标准输出的 JSON 存成
 #   out/<事名>.json，写到标准错误的日志存成 out/<事名>.log；registry 的输出 out/registry.json 留给生成数据包那一步用。
 # <输出文件> 是 GitHub 的输出文件，写出 jobs（这一次运行了哪几件，逗号分隔）与 token_failed（true 或 false）。
-# 最后一个参数是手动运行时指定的几件（逗号分隔）；不给或者写成「-」时按周期判断（ohpcd-artifacts due）：每一件事上一次
-#   成功的时间加它的周期到了才运行，组件的库里还没有成功的记录时全部运行。
+# 最后一个参数是手动运行时指定的几件事（逗号分隔）。不给时全部运行：手动运行没有指定要运行哪几件（《设计》第 10.1 节）。
+#   写成「-」时按周期判断（定时的运行用它；ohpcd-artifacts due）：每一件事上一次成功的时间加它的周期到了才运行，
+#   组件的库里还没有成功的记录时全部运行。
 # 依次运行 registry、conan、support、brew。运行组件时带上 CONAN_HOME（组件列包以前先检查它，由调用的一方设好）、
 #   --config、--data-dir、--run-dir。制品仓的令牌（环境变量 CNB_REGISTRY_TOKEN、CNB_REGISTRY_USER）只交给 registry 与 support，
 #   conan 与 brew 运行时不带。日志里组件自己遮盖凭据，这里不另外打印任何机密。
@@ -47,9 +48,11 @@ rm -f "$out"/registry.json "$out/jobs.txt"
 
 # 1. 这一次要运行哪几件事。组件程序把每一件事写成一行：「事名 run」或「事名 skip」。
 due_args=(due --config "$config" --data-dir "$data" --run-dir "$run" --write "$out/jobs.txt")
-if [ -n "$chosen" ] && [ "$chosen" != "-" ]; then
-	due_args+=(--jobs "$chosen")
-fi
+case $chosen in
+"") due_args+=(--all) ;; # 手动运行没有指定：全部运行
+-) ;; # 按周期判断
+*) due_args+=(--jobs "$chosen") ;;
+esac
 if ! "$bin" "${due_args[@]}" >"$out/due.json" 2>"$out/due.log"; then
 	echo "判断这一次要运行哪几件事时出错：" >&2
 	tail -n 1 "$out/due.log" >&2

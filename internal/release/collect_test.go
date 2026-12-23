@@ -9,7 +9,7 @@ import (
 )
 
 // fakeArtifacts 是假的组件程序（collect.sh 调用的那一个）：认 due 与四件事。每一次调用在 $FAKE_LOG 里记一行，
-// 写明是哪一件事、带没带制品仓的令牌与 CONAN_HOME、各个目录与设置文件是什么。
+// 写明是哪一件事、带没带制品仓的令牌与 CONAN_HOME、各个目录与设置文件是什么、due 带的是 --jobs 还是 --all。
 // $FAKE_DUE 是假的 due 写出的文件（每一件事一行「事名 run」或「事名 skip」）。其余几个 FAKE_* 让某一件事按需要出错：
 //
 //	FAKE_REGISTRY_EXIT  registry 以这个退出码结束；FAKE_FAIL_JOB 是以 1 结束的那件事；
@@ -18,7 +18,7 @@ const fakeArtifacts = `#!/usr/bin/env bash
 set -euo pipefail
 job=$1
 shift
-write="" data="" run="" config="" jobs=""
+write="" data="" run="" config="" jobs="" all=""
 while [ $# -gt 0 ]; do
 	case $1 in
 		--write) write=$2; shift 2 ;;
@@ -26,10 +26,11 @@ while [ $# -gt 0 ]; do
 		--run-dir) run=$2; shift 2 ;;
 		--config) config=$2; shift 2 ;;
 		--jobs) jobs=$2; shift 2 ;;
+		--all) all=1; shift ;;
 		*) echo "假的组件程序不认识参数：$1" >&2; exit 2 ;;
 	esac
 done
-echo "$job|token=${CNB_REGISTRY_TOKEN:-无}|user=${CNB_REGISTRY_USER:-无}|home=${CONAN_HOME:-无}|data=$data|run=$run|config=$config|jobs=$jobs" >> "$FAKE_LOG"
+echo "$job|token=${CNB_REGISTRY_TOKEN:-无}|user=${CNB_REGISTRY_USER:-无}|home=${CONAN_HOME:-无}|data=$data|run=$run|config=$config|jobs=$jobs|all=$all" >> "$FAKE_LOG"
 case $job in
 	due)
 		cp "$FAKE_DUE" "$write"
@@ -57,7 +58,7 @@ esac
 `
 
 // 流水线「采集」那一步调用的 collect.sh（《设计》第 4.2 节第 4 步、第 6 节）：用假的组件程序核对它的次序与取舍——
-// 运行哪几件、令牌只交给哪两件、每件事带着哪些目录、制品仓的认证失败时怎样、别的失败时怎样。
+// 运行哪几件、令牌只交给哪两件、每件事带着哪些目录、手动运行没有指定时怎样、制品仓的认证失败时怎样、别的失败时怎样。
 // 判断周期与采集本身的测试在 internal/jobs（due 与各件事），这里不联网。
 func TestCollectScript(t *testing.T) {
 	bash, usrBin := gitShell(t)
@@ -84,7 +85,7 @@ func TestCollectScript(t *testing.T) {
 	due, log := slash(filepath.Join(work, "due.txt")), slash(filepath.Join(work, "calls.log"))
 	outputsFile := slash(filepath.Join(work, "outputs"))
 
-	type call struct{ job, token, user, home, data, run, config, jobs string }
+	type call struct{ job, token, user, home, data, run, config, jobs, all string }
 	field := func(parts []string, key string) string {
 		for _, p := range parts[1:] {
 			if strings.HasPrefix(p, key+"=") {
@@ -106,7 +107,7 @@ func TestCollectScript(t *testing.T) {
 			}
 			parts := strings.Split(line, "|")
 			out = append(out, call{parts[0], field(parts, "token"), field(parts, "user"), field(parts, "home"),
-				field(parts, "data"), field(parts, "run"), field(parts, "config"), field(parts, "jobs")})
+				field(parts, "data"), field(parts, "run"), field(parts, "config"), field(parts, "jobs"), field(parts, "all")})
 		}
 		return out
 	}
@@ -117,7 +118,8 @@ func TestCollectScript(t *testing.T) {
 		}
 		return strings.Join(out, ",")
 	}
-	// run 让 due 给出 dueLines，运行 collect.sh 一次；extra 是这一回另外带上的环境变量，chosen 是手动指定的几件。
+	// run 让 due 给出 dueLines，运行 collect.sh 一次；extra 是这一回另外带上的环境变量，chosen 是最后一个参数：
+	// 手动指定的几件、「-」（按周期判断）或者空（手动运行没有指定）。
 	run := func(dueLines string, extra map[string]string, chosen string) (code int, out string, written string) {
 		t.Helper()
 		if err := os.WriteFile(due, []byte(dueLines), 0o644); err != nil {
@@ -161,8 +163,9 @@ func TestCollectScript(t *testing.T) {
 	}
 	all := "registry run\nconan run\nsupport run\nbrew run\n"
 
-	// 1. conan 没有到周期：不运行它；其余按 registry、support、brew 的次序运行。令牌只交给 registry 与 support。
-	code, out, outputs := run("registry run\nconan skip\nsupport run\nbrew run\n", nil, "")
+	// 1. 按周期判断（最后一个参数是「-」）：conan 没有到周期，不运行它；其余按 registry、support、brew 的次序运行。
+	// 令牌只交给 registry 与 support。
+	code, out, outputs := run("registry run\nconan skip\nsupport run\nbrew run\n", nil, "-")
 	if code != 0 {
 		t.Fatalf("退出码应是 0，得到 %d：\n%s", code, out)
 	}
@@ -182,8 +185,8 @@ func TestCollectScript(t *testing.T) {
 			t.Errorf("%s 运行时令牌应当是 %s，得到 %s / %s", c.job, wantToken, c.token, c.user)
 		}
 	}
-	if cs[0].jobs != "" || !strings.HasSuffix(cs[0].data, "/data") {
-		t.Errorf("没有手动指定时 due 不带 --jobs：%+v", cs[0])
+	if cs[0].jobs != "" || cs[0].all != "" || !strings.HasSuffix(cs[0].data, "/data") {
+		t.Errorf("按周期判断时 due 不带 --jobs，也不带 --all：%+v", cs[0])
 	}
 	if outputs != "jobs=registry,support,brew\ntoken_failed=false\n" {
 		t.Errorf("输出文件的内容不对：%q", outputs)
@@ -200,11 +203,16 @@ func TestCollectScript(t *testing.T) {
 		t.Error("conan 没有运行，不该有它的输出")
 	}
 
-	// 2. 手动指定的几件交给 due 的 --jobs。
+	// 2. 手动指定的几件交给 due 的 --jobs；手动运行没有指定时（最后一个参数是空的）due 带 --all，不看周期。
 	if code, out, _ = run(all, nil, "brew,support"); code != 0 {
 		t.Fatalf("退出码应是 0，得到 %d：\n%s", code, out)
-	} else if jobs := calls()[0].jobs; jobs != "brew,support" {
-		t.Errorf("手动指定的几件应原样交给 due，得到 %q", jobs)
+	} else if c := calls()[0]; c.jobs != "brew,support" || c.all != "" {
+		t.Errorf("手动指定的几件应原样交给 due 的 --jobs，得到 %+v", c)
+	}
+	if code, out, _ = run(all, nil, ""); code != 0 {
+		t.Fatalf("手动运行没有指定时退出码应是 0，得到 %d：\n%s", code, out)
+	} else if c := calls()[0]; c.all != "1" || c.jobs != "" {
+		t.Errorf("手动运行没有指定时 due 应带 --all、不带 --jobs，得到 %+v", c)
 	}
 
 	// 3. 制品仓的认证失败（registry 以 4 退出）：不算失败，其余的几件照常运行，token_failed 是 true。
@@ -242,8 +250,8 @@ func TestCollectScript(t *testing.T) {
 		t.Errorf("说明里应写明热门制品统计没有写：\n%s", out)
 	}
 
-	// 7. 都没有到周期：只判断一次，什么都不运行。
-	if code, out, outputs = run("registry skip\nconan skip\nsupport skip\nbrew skip\n", nil, ""); code != 0 {
+	// 7. 按周期判断、都没有到周期：只判断一次，什么都不运行。
+	if code, out, outputs = run("registry skip\nconan skip\nsupport skip\nbrew skip\n", nil, "-"); code != 0 {
 		t.Errorf("退出码应是 0，得到 %d", code)
 	} else if got := names(calls()); got != "due" {
 		t.Errorf("都不运行时只应调用 due，得到 %s", got)
