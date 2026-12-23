@@ -1,6 +1,8 @@
 # ohpcd-artifacts
 
-制品采集组件的仓库：采集「语言运行时制品与三方库」的数据，生成发布集。可以单独运行、单独发布。
+制品采集组件的仓库：采集「语言运行时制品与三方库」的信息（包、版本、文件、支持列表），存进组件自己的库，生成数据包，发布在本仓库的 Release 上。组件也可以在本机单独运行：采集、生成发布集、核对发布集与数据包。
+
+**English summary.** `ohpcd-artifacts` collects information about language runtimes and third-party packages (packages, versions, files, support lists) from public artifact sources into its own database, and publishes the result as a data package on this repository's GitHub Releases. It also builds and verifies the published catalogs (`contractcheck`). The documentation, including the design notes and the format contract in `docs/`, is written in Chinese.
 
 仓库里有两个程序：
 
@@ -34,6 +36,23 @@
 | `.github/workflows/publish.yml`、`.github/publish/release.sh`、`.github/publish/state.sh`、`.github/publish/env.sh`、`.github/publish/requirements-conan.txt` | 发布数据包用的工作流（见「发布数据包的工作流」一节），现在只用手动触发。恢复状态、准备环境、存状态、生成数据包、发布几段已经写好；依次运行组件各个子命令的那一步还没有写，现在运行起来会在那一步停下，不生成数据包、不发布 |
 | `.github/workflows/ci.yml` | 检查用的工作流：每次推送到 `main` 与每个合并请求上运行格式、静态检查、测试（见「测试」一节） |
 | `.github/dependabot.yml` | 依赖的自动更新：Go 模块与工作流里用到的动作，每周检查一次，有新版本时开合并请求 |
+
+## 快速开始
+
+编译两个程序，再用核对程序核对仓库里带着的一批发布文件。这一段不需要凭据，也不联网：
+
+```sh
+go build -o ohpcd-artifacts ./cmd/ohpcd-artifacts
+go build -o contractcheck ./cmd/contractcheck
+
+# 每个文件的格式，以及指纹与文件是否一致
+./contractcheck check-set --dir testdata/published/data-b6cfe75
+
+# 这一批文件与基线逐字节相同
+./contractcheck check-baseline --dir testdata/published/data-b6cfe75 --baseline testdata/published/data-b6cfe75/baseline.json
+```
+
+两条命令的最后一行都是「结论：通过」，退出码是 0。采集各个来源、生成数据包并发布由工作流完成（见「发布数据包的工作流」）；在本机手动运行各个子命令的做法见「用法」与「设置与凭据」。
 
 ## 用法
 
@@ -402,6 +421,7 @@ go run ./tools/mksamples  # 重新生成 testdata/samples
 - 数据包（`internal/release`）：13 个附件里每一行的键与约定第 3.6 节的表相同、顺序相同，行按唯一键排序，值的类型合乎列的类型与规定（约定第 8 节的用例 9、10、11；`TestAttachmentsMatchAgreedFormat`）；列的类型与能不能为空与平台表的建表语句相同（`TestColumnKindsMatchPlatformSchema`）；同一批行两次写出的附件字节相同（用例 12；`TestAttachmentsAreByteIdentical`）；说明文件与校验文件的写法（`TestManifestAndSumsShape`）；核对能查出改一个字节、少一个附件、多一个文件、说明文件少列或多列、校验文件少一行、行数不对、键的顺序不对（用例 13、24；`TestCheckPassesAndDetectsEveryChange`），以及附件内容不合约定的各种情形（`TestValidateAttachmentRejectsBadContent`）；校验文件能用 `sha256sum -c` 核对（`TestSumsMatchesSha256sum`）；`delete_allowed` 的各种情形（`TestDeleteDecision`）。`internal/jobs` 的 `TestRunPackageProducesCheckableRelease` 从命令这一层生成数据包并核对。
 - 发布数据包（`internal/release`）：这一期要不要建 Release——还没有 Release、主数据有变化（含上一期没有的附件）、只改了易变数据、距上一期满与不满 6 小时、说明文件读不了（`TestDecidePublishFirstRelease`、`TestDecidePublishComparesMainDataOnly`、`TestDecidePublishChangedMainData`、`TestDecidePublishReadErrors`）；用 `package` 真的生成几期数据包来比较（`TestDecidePublishWithBuiltPackages`）；发布了以后删哪些旧的 Release（`TestDecidePrune`）、草稿与上一期（`TestStaleDraftsAndPreviousRelease`）、读 `gh release list` 的输出（`TestParseReleaseList`、`TestGHTimeFormat`）、结论里时长的写法（`TestRoundDuration`）；13 个附件在 Release 里的名字各不相同（`TestAttachmentAssetNamesAreUnique`）；说明文件里列出的附件与两个小文件在 Release 里的名字互不相同，多列一个去掉目录以后同名的附件时核对报错（约定第 8 节的用例 28；`TestCheckRejectsDuplicateAssetNames`）；下载后放回目录，目录里多出或少掉文件时拒绝（`TestRestoreLayout`、`TestRestoreLayoutRefusesUnexpectedFiles`）；`release.sh` 配一个假的 `gh` 跑一遍各种情形——第一期、有草稿与旧的 Release、传上去的附件与原来的不同、删旧的失败、标签已经用过、没有令牌（`TestReleaseScript`）；把 `publish.yml` 里各个 `run` 步骤的脚本按次序跑三轮——第一期、没有变化不建、主数据变化建第二期——程序是真的编出来的，`gh` 与 `date` 是假的（`TestPublishWorkflowSteps`）。后两个测试要跑 bash 脚本，没有 bash 时跳过；Windows 上用 Git 自带的 bash。
 - 准备环境（`internal/release`）：`env.sh` 配一个假的 `python3`（建虚拟环境时放假的 pip 与 conan）跑一遍——只按带摘要的清单装、装上的版本与清单不同时停下、pip 装不上时停下并写出它的输出、登记制品仓时新登记、地址相同不改、地址不同改掉、写出的设置文件组件读得懂（`TestEnvScript`）；带摘要的清单里每个包的版本写明、至少一条 SHA-256、包就是那 15 个（`TestConanRequirementsFile`）。
+- 工作流文件（`internal/release`）：`.github/workflows` 里每一个工作流文件用到的动作都固定到完整的提交号、默认权限是只读、没有回车符（`TestWorkflowFilesArePinnedAndReadOnly`）。
 
 ## 文档
 
