@@ -1,0 +1,22 @@
+# 依赖的自动更新，每周检查一次：Go 模块（go.mod、go.sum）与工作流里用到的动作（动作固定到提交号，更新时连同提交号和注释一起改）。
+# 有新版本时各开一个合并请求，合并以前要过检查用的工作流（.github/workflows/ci.yml）。时刻是世界时。
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: sunday
+      time: "04:17"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build(deps)
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: sunday
+      time: "04:17"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build(deps)

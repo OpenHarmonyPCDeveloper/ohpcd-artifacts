@@ -33,6 +33,7 @@
 | `.github/workflows/probe-sources.yml`、`.github/probe/probe_sources.py` | 探测用的工作流，只用手动触发：从 GitHub 的运行环境对采集的各个来源各发一次只读请求（不重试、不带凭据），另装固定版本的 Conan 2、取 Go 模块各一次。不采集、不推送、不发布、不读取任何机密；仓库的默认权限是只读。每个来源的状态码、用时、限流的应答头写在这一步的摘要和日志里 |
 | `.github/workflows/publish.yml`、`.github/publish/release.sh`、`.github/publish/state.sh`、`.github/publish/env.sh`、`.github/publish/requirements-conan.txt` | 发布数据包用的工作流（见「发布数据包的工作流」一节），现在只用手动触发。恢复状态、准备环境、存状态、生成数据包、发布几段已经写好；依次运行组件各个子命令的那一步还没有写，现在运行起来会在那一步停下，不生成数据包、不发布 |
 | `.github/workflows/ci.yml` | 检查用的工作流：每次推送到 `main` 与每个合并请求上运行格式、静态检查、测试（见「测试」一节） |
+| `.github/dependabot.yml` | 依赖的自动更新：Go 模块与工作流里用到的动作，每周检查一次，有新版本时开合并请求 |
 
 ## 用法
 
@@ -382,6 +383,8 @@ go run ./tools/mksamples  # 重新生成 testdata/samples
 ```
 
 每次推送到 `main` 与每个合并请求上，工作流 `.github/workflows/ci.yml` 自动运行同样的检查：格式（`gofmt -l .` 不列出任何文件）、`go vet ./...`、`go test ./... -count=1`。连数据库的测试在那里不带数据库，被跳过。
+
+依赖有新版本时（`go.mod` 里的模块、工作流里用到的动作），Dependabot 每周检查一次并开合并请求（`.github/dependabot.yml`）；合并以前同样要过上面的检查。
 
 写平台的表那一段的测试要连一个 PostgreSQL（`internal/platform/write_pg_test.go`）：设置了 `OHPCD_TEST_PG_HOST` 才运行，否则跳过。`OHPCD_TEST_PG_PORT`、`OHPCD_TEST_PG_USER`、`OHPCD_TEST_PG_NAME` 默认是 `5432`、`ohpcd_test`、`ohpcd_artifacts_test`；这个库要事先建好、是空的，测试自己按 `internal/platform/testdata/platform/schema.sql` 建表，跑完把表清掉。库要求口令时把口令放进环境变量 `OHPCD_TEST_PG_PASSWORD`（运行测试以前由运行的人从凭据文件载入进程的环境，不进命令的参数、不显示）；没有这个变量时连接不带口令。平台与测试机上的数据库是 PostgreSQL 16，本机只有 14 时在 14 上先跑一遍，切换前再到 16 上跑一遍。用 psql 把装载、核对、撤回三个脚本真的跑一遍的测试（`internal/jobs/pythonload_test.go` 的 `TestPythonLoadScriptsRoundTrip`）还要求在 `PATH` 里找得到 `psql`，找不到时跳过。
 
