@@ -53,15 +53,22 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 触发的方式、权限、动作的固定方式与设计一致（《设计》第 4.1 节、第 4.3 节）。
+	// 触发的方式、权限、动作的固定方式与设计一致（《设计》第 4.1 节、第 4.3 节）：手动触发，另有每小时一次的定时触发。
 	trigger := regexp.MustCompile(`(?ms)^on:\n(.*?^\S)`).FindStringSubmatch(string(raw))
 	if len(trigger) != 2 || !strings.Contains(trigger[1], "workflow_dispatch:") {
 		t.Fatalf("工作流应能手动触发：\n%s", string(raw))
 	}
-	for _, not := range []string{"schedule:", "push:", "pull_request:"} {
+	for _, not := range []string{"push:", "pull_request:"} {
 		if strings.Contains(trigger[1], not) {
-			t.Errorf("工作流现在只用手动触发，不应有 %s", not)
+			t.Errorf("工作流不应有 %s", not)
 		}
+	}
+	cron := regexp.MustCompile(`(?m)^\s*-?\s*cron:\s*'(\d{1,2}) \* \* \* \*'\s*$`).FindStringSubmatch(trigger[1])
+	if len(cron) != 2 {
+		t.Fatalf("工作流应每小时定时触发一次（cron 的其余四项都是 *）：\n%s", trigger[1])
+	}
+	if cron[1] == "0" {
+		t.Errorf("定时的时刻不应写在整点（整点前后负载高），现在是 %s 分", cron[1])
 	}
 	if wf.Permissions["contents"] != "read" {
 		t.Errorf("工作流的默认权限应是只读：%v", wf.Permissions)
@@ -93,6 +100,10 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		}
 		t.Fatalf("publish.yml 的 %s 作业里没有以「%s」开头的一步", jobName, prefix)
 		return step{}
+	}
+	// 采集那一步的最后一个参数：定时的运行写成「-」（按周期判断），手动运行是输入 jobs。
+	if run := byName("package", "采集").Run; !strings.Contains(run, `"${{ github.event_name == 'schedule' && '-' || inputs.jobs }}"`) {
+		t.Errorf("采集那一步在定时的运行里应把「-」交给 collect.sh（按周期判断）：\n%s", run)
 	}
 	// 步骤的次序：恢复状态在准备环境以前，准备环境在采集以前，存状态在采集以后、生成数据包以前，存缓存在最后。
 	var order []string
@@ -154,7 +165,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "date"), []byte(fakeDate), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	nowEpoch, runID, jobsInput := "", "", ""
+	nowEpoch, runID, jobsInput, eventName := "", "", "", "workflow_dispatch"
 	log := slash(filepath.Join(work, "gh.log"))
 	outputsFile := filepath.Join(work, "outputs")
 	summary := filepath.Join(work, "summary.md")
@@ -183,6 +194,13 @@ func TestPublishWorkflowSteps(t *testing.T) {
 			return outputs[parts[1]+"."+parts[3]]
 		})
 		s = strings.ReplaceAll(s, "${{ github.run_id }}", runID)
+		s = strings.ReplaceAll(s, "${{ github.event_name }}", eventName)
+		// 采集那一步的最后一个参数：定时的运行是「-」，手动运行是输入 jobs。
+		jobsArg := jobsInput
+		if eventName == "schedule" {
+			jobsArg = "-"
+		}
+		s = strings.ReplaceAll(s, "${{ github.event_name == 'schedule' && '-' || inputs.jobs }}", jobsArg)
 		s = strings.ReplaceAll(s, "${{ inputs.jobs }}", jobsInput)
 		return strings.ReplaceAll(s, "${{ runner.temp }}", temp)
 	}

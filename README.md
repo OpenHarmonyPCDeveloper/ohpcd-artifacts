@@ -33,7 +33,7 @@
 | `tools/mksamples` | 从固定下来的那一批生成样例的程序 |
 | `tools/conan_requirements.py` | 按「包名==版本」的清单，从 PyPI 的接口取出每个版本全部 wheel 的 SHA-256，写出带摘要的 pip 清单（`.github/publish/requirements-conan.txt` 就是它生成的）。更新 Conan 的版本时改参数重新生成 |
 | `.github/workflows/probe-sources.yml`、`.github/probe/probe_sources.py` | 探测用的工作流，只用手动触发：从 GitHub 的运行环境对采集的各个来源各发一次只读请求（不重试、不带凭据），另装固定版本的 Conan 2、取 Go 模块各一次。不采集、不推送、不发布、不读取任何机密；仓库的默认权限是只读。每个来源的状态码、用时、限流的应答头写在这一步的摘要和日志里 |
-| `.github/workflows/publish.yml`、`.github/publish/release.sh`、`.github/publish/state.sh`、`.github/publish/env.sh`、`.github/publish/collect.sh`、`.github/publish/requirements-conan.txt` | 发布数据包用的工作流（见「发布数据包的工作流」一节），现在只用手动触发：恢复状态、准备环境、采集、存状态、生成数据包、发布 |
+| `.github/workflows/publish.yml`、`.github/publish/release.sh`、`.github/publish/state.sh`、`.github/publish/env.sh`、`.github/publish/collect.sh`、`.github/publish/requirements-conan.txt` | 发布数据包用的工作流（见「发布数据包的工作流」一节），手动触发或每小时定时触发：恢复状态、准备环境、采集、存状态、生成数据包、发布 |
 | `.github/workflows/ci.yml` | 检查用的工作流：每次推送到 `main` 与每个合并请求上运行格式、静态检查、测试（见「测试」一节） |
 | `.github/dependabot.yml` | 依赖的自动更新：Go 模块与工作流里用到的动作，每周检查一次，有新版本时开合并请求 |
 
@@ -374,7 +374,7 @@ ohpcd-artifacts serve
 
 ## 发布数据包的工作流
 
-`.github/workflows/publish.yml`（名字是「采集并发布」）把数据包发布到本仓库的 Release。现在只用手动触发；定时的运行等手动运行成功一次以后再开。手动运行可以指定只运行哪几件事（输入 `jobs`，逗号分隔），不指定时全部运行；按周期判断留给定时的运行。
+`.github/workflows/publish.yml`（名字是「采集并发布」）把数据包发布到本仓库的 Release。它可以手动触发，也可以定时触发（每小时一次，定在每小时 17 分；定时的时刻不写在整点，因为整点前后 GitHub 的负载高，定时的运行可能被推迟）。手动运行可以指定只运行哪几件事（输入 `jobs`，逗号分隔），不指定时全部运行；定时的运行按周期判断：`registry`、`conan` 各 6 小时，`support` 24 小时，`brew` 1 小时。定时的运行只在默认分支的最新提交上运行。
 
 | 作业 | 做什么 |
 |---|---|
