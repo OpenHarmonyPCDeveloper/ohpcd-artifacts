@@ -18,7 +18,8 @@ import (
 )
 
 // 把 publish.yml 里各个 run 步骤的脚本按次序跑几轮：库里的数据是固定的一批，程序是真的编出来的，gh 是假的（fakeGH）。
-// 取源码、上传与取回数据包用的是动作，这里不跑——数据包直接交给「建 Release」那一步。采集那一步还没有写，
+// 取源码、上传与取回数据包用的是动作，这里不跑——数据包直接交给「建 Release」那一步。准备环境那一步要联网装 Conan，
+// 这里也不跑（env.sh 由 TestEnvScript 用假的 python3 与 conan 单独核对）；依次运行各个子命令那一步还没有写，
 // 这里也不跑（库由这里直接写好）。
 func TestPublishWorkflowSteps(t *testing.T) {
 	bash, usrBin := gitShell(t)
@@ -85,7 +86,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		t.Fatalf("publish.yml 的 %s 作业里没有以「%s」开头的一步", jobName, prefix)
 		return step{}
 	}
-	// 步骤的次序：恢复状态在采集以前，存状态在采集以后、生成数据包以前，存缓存在最后。
+	// 步骤的次序：恢复状态在准备环境以前，准备环境在采集以前，存状态在采集以后、生成数据包以前，存缓存在最后。
 	var order []string
 	for _, s := range wf.Jobs["package"].Steps {
 		order = append(order, s.Name)
@@ -99,8 +100,9 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		t.Fatalf("没有以「%s」开头的一步：%v", prefix, order)
 		return -1
 	}
-	if !(at("取缓存里的状态") < at("恢复状态") && at("恢复状态") < at("采集") && at("采集") < at("存状态") &&
-		at("存状态") < at("生成数据包") && at("生成数据包") < at("判断") && at("把状态存进缓存") == len(order)-1) {
+	if !(at("取缓存里的状态") < at("恢复状态") && at("恢复状态") < at("准备环境") && at("准备环境") < at("采集") &&
+		at("采集") < at("存状态") && at("存状态") < at("生成数据包") && at("生成数据包") < at("判断") &&
+		at("把状态存进缓存") == len(order)-1) {
 		t.Errorf("步骤的次序不对：%v", order)
 	}
 
@@ -248,8 +250,10 @@ func TestPublishWorkflowSteps(t *testing.T) {
 						}
 					}
 				}
+			case strings.HasPrefix(s.Name, "准备环境"):
+				// 这一步要联网装 Conan：这里不跑，脚本由 TestEnvScript 核对。以后的步骤现在还不依赖它写出的东西。
 			case strings.HasPrefix(s.Name, "采集"):
-				// 采集那一步还没有写：这里直接放进带固定数据的库，当作采集已经做过。
+				// 依次运行各个子命令的那一步还没有写：这里直接放进带固定数据的库，当作采集已经做过。
 				b, err := os.ReadFile(seedDB)
 				if err != nil {
 					t.Fatal(err)
