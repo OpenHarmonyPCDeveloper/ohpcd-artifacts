@@ -384,6 +384,10 @@ go run ./tools/mksamples  # 重新生成 testdata/samples
 - 数据包（`internal/release`）：13 个附件里每一行的键与约定第 3.6 节的表相同、顺序相同，行按唯一键排序，值的类型合乎列的类型与规定（约定第 8 节的用例 9、10、11；`TestAttachmentsMatchAgreedFormat`）；列的类型与能不能为空与平台表的建表语句相同（`TestColumnKindsMatchPlatformSchema`）；同一批行两次写出的附件字节相同（用例 12；`TestAttachmentsAreByteIdentical`）；说明文件与校验文件的写法（`TestManifestAndSumsShape`）；核对能查出改一个字节、少一个附件、多一个文件、说明文件少列或多列、校验文件少一行、行数不对、键的顺序不对（用例 13、24；`TestCheckPassesAndDetectsEveryChange`），以及附件内容不合约定的各种情形（`TestValidateAttachmentRejectsBadContent`）；校验文件能用 `sha256sum -c` 核对（`TestSumsMatchesSha256sum`）；`delete_allowed` 的各种情形（`TestDeleteDecision`）。`internal/jobs` 的 `TestRunPackageProducesCheckableRelease` 从命令这一层生成数据包并核对。
 - 发布数据包（`internal/release`）：这一期要不要建 Release——还没有 Release、主数据有变化（含上一期没有的附件）、只改了易变数据、距上一期满与不满 6 小时、说明文件读不了（`TestDecidePublishFirstRelease`、`TestDecidePublishComparesMainDataOnly`、`TestDecidePublishChangedMainData`、`TestDecidePublishReadErrors`）；用 `package` 真的生成几期数据包来比较（`TestDecidePublishWithBuiltPackages`）；发布了以后删哪些旧的 Release（`TestDecidePrune`）、草稿与上一期（`TestStaleDraftsAndPreviousRelease`）、读 `gh release list` 的输出（`TestParseReleaseList`、`TestGHTimeFormat`）、结论里时长的写法（`TestRoundDuration`）；13 个附件在 Release 里的名字各不相同（`TestAttachmentAssetNamesAreUnique`）；说明文件里列出的附件与两个小文件在 Release 里的名字互不相同，多列一个去掉目录以后同名的附件时核对报错（约定第 8 节的用例 28；`TestCheckRejectsDuplicateAssetNames`）；下载后放回目录，目录里多出或少掉文件时拒绝（`TestRestoreLayout`、`TestRestoreLayoutRefusesUnexpectedFiles`）；`release.sh` 配一个假的 `gh` 跑一遍各种情形——第一期、有草稿与旧的 Release、传上去的附件与原来的不同、删旧的失败、标签已经用过、没有令牌（`TestReleaseScript`）；把 `publish.yml` 里各个 `run` 步骤的脚本按次序跑三轮——第一期、没有变化不建、主数据变化建第二期——程序是真的编出来的，`gh` 与 `date` 是假的（`TestPublishWorkflowSteps`）。后两个测试要跑 bash 脚本，没有 bash 时跳过；Windows 上用 Git 自带的 bash。
 
+## 文档
+
+设计稿、约定与底稿在 `docs/` 里，各份文档的内容见 `docs/README.md`。其中《制品数据发布格式 约定》是读方与这个组件共同遵守的格式约定。文档里尖括号括起来的词是服务器上某个位置的占位，不是实际的路径。
+
 ## 约定
 
 - **发布的制品数据要与 distro、发现服务、DevBox、PolarisTerm 兼容。** 不兼容的改动（改已有字段的意思、改下载域名、改文件名或已有的键名等）不做；只增不改的改动（加字段、加新的文件）要先在约定文档里写明。推送 `data` 分支之前，组件核对这一批的每个文件都合乎《制品数据发布格式 约定》，不合就停下来，不推送。
