@@ -30,8 +30,8 @@ type fixture struct {
 	pypiList   []map[string]any
 	pages      map[string]string // 包名 → 文件列表页
 	missing    map[string]bool   // 详情接口对它回答 404 的包名
-	authSeen   bool
-	listStatus int // 不是 0 时列包接口用这个状态码应答
+	authSeen   atomic.Bool       // 有请求带着认证信息来过（请求可能同时到达）
+	listStatus int               // 不是 0 时列包接口用这个状态码应答
 
 	versionDetailCalls  atomic.Int64     // 版本详情接口被调用的次数（取文件大小时有几个请求同时进行）
 	sizes               map[string]int64 // 文件名 → 版本详情接口应答里的大小；没有给时用 sizeOf 算
@@ -63,7 +63,9 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{pages: map[string]string{}, missing: map[string]bool{}, sizes: map[string]int64{}, noSize: map[string]bool{},
 		versionDetailStatus: map[string]int{}, versionDetailBare: map[string]bool{}, log: slog.New(slog.NewTextHandler(&strings.Builder{}, nil))}
 	f.cnb = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _, f.authSeen = r.BasicAuth()
+		if _, _, ok := r.BasicAuth(); ok {
+			f.authSeen.Store(true)
+		}
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		name := parts[len(parts)-1]
 		// 版本详情：/<组>/pypi/-/packages/pypi/<包名>/-/tag/<版本>。
@@ -199,7 +201,7 @@ func TestRunRegistryEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("第一次运行出错：%v", err)
 	}
-	if !f.authSeen {
+	if !f.authSeen.Load() {
 		t.Error("取制品仓的接口时应当带认证信息")
 	}
 	// 结果的形状与平台后端现在的相同：六个键，每个仓库的条目也是固定的六个键。
