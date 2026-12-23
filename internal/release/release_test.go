@@ -599,6 +599,57 @@ func TestCheckPassesAndDetectsEveryChange(t *testing.T) {
 	}
 }
 
+// 用例 28：同一个 Release 里全部附件不带目录的名字互不相同（约定第 3.7 节）。
+// 说明文件里多列一项、去掉目录以后与另一个文件同名的，核对时要报出来，并写出是哪几个文件。
+func TestCheckRejectsDuplicateAssetNames(t *testing.T) {
+	pk := builtPackage(t)
+	opts := CheckOptions{Tag: testOptions().Tag, Repository: testOptions().Repository}
+	for _, tc := range []struct{ name, extra, want string }{
+		{"与 platform/ 下的一个附件去掉目录以后同名", "other/python_support.jsonl.gz",
+			"other/python_support.jsonl.gz 与 platform/python_support.jsonl.gz 在 Release 里的名字相同（都是 python_support.jsonl.gz）"},
+		{"与说明文件同名", "release.json",
+			"release.json 与 release.json 在 Release 里的名字相同（都是 release.json）"},
+	} {
+		dir := filepath.Join(t.TempDir(), "release")
+		writeAgain(t, pk, dir)
+		doc, _ := jsonorder.Parse(pk.Manifest)
+		items := doc.Values["files"].([]any)
+		entry := &jsonorder.Object{Keys: []string{"name", "bytes", "sha256"},
+			Values: map[string]any{"name": tc.extra, "bytes": json.Number("1"), "sha256": shaA}}
+		// files 按 name 排序：多出来的一项放在它该在的位置。
+		nameOf := func(i int) string {
+			s, _ := field[string](items[i].(*jsonorder.Object), "name")
+			return s
+		}
+		at := len(items)
+		for i := range items {
+			if nameOf(i) > tc.extra {
+				at = i
+				break
+			}
+		}
+		items = append(items, nil)
+		copy(items[at+1:], items[at:])
+		items[at] = entry
+		doc.Values["files"] = items
+		newManifest := append(jsonorder.EncodeIndent(doc), '\n')
+		if err := os.WriteFile(filepath.Join(dir, ManifestName), newManifest, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rewriteSums(t, dir, sha256Hex(newManifest), "")
+		got := Check(dir, opts)
+		if got.Passed() || !contains(got.Problems, tc.want) {
+			t.Errorf("%s：应报 %q，得到 %v", tc.name, tc.want, got.Problems)
+		}
+	}
+	// 现在的数据包：13 个附件与两个小文件不带目录的名字互不相同，核对通过。
+	dir := filepath.Join(t.TempDir(), "release")
+	writeAgain(t, pk, dir)
+	if got := Check(dir, opts); !got.Passed() {
+		t.Fatalf("现在的数据包核对应通过：%v", got.Problems)
+	}
+}
+
 func writeAgain(t *testing.T, pk *Package, dir string) {
 	t.Helper()
 	if err := pk.Write(dir); err != nil {

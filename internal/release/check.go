@@ -68,8 +68,9 @@ var manifestKeys = []string{"schema_version", "tag", "repository", "generated_at
 //     并且这一行与 release.json 的字节数、SHA-256 都对得上；
 //  3. 说明文件里的 tag、repository 与给出的一样（给出了才比）；
 //  4. 目录里的文件恰好是说明文件列出的附件加上 release.json 与 SHA256SUMS，不多不少；platform/ 下的附件恰好是约定的 13 个；
-//  5. 其余每个附件的字节数、SHA-256（platform/ 下的另有行数）与说明文件、校验文件都对得上；
-//  6. platform/ 下的每个附件合乎约定第 3.6.2 节：每行的键与顺序、值的写法、按唯一键排序且不重复、紧凑的写法、压缩包的头部。
+//  5. 说明文件列出的附件加上 release.json 与 SHA256SUMS，各文件在 Release 里的名字（不带目录的那一段，AssetName）互不相同；
+//  6. 其余每个附件的字节数、SHA-256（platform/ 下的另有行数）与说明文件、校验文件都对得上；
+//  7. platform/ 下的每个附件合乎约定第 3.6.2 节：每行的键与顺序、值的写法、按唯一键排序且不重复、紧凑的写法、压缩包的头部。
 //
 // 任何一个不对都记进 Problems；全部通过时 Problems 为空。
 func Check(dir string, opts CheckOptions) CheckResult {
@@ -118,6 +119,7 @@ func Check(dir string, opts CheckOptions) CheckResult {
 			r.Problems = append(r.Problems, fmt.Sprintf("多出文件 %s（说明文件里没有列出）", name))
 		}
 	}
+	r.Problems = append(r.Problems, checkAssetNames(files)...)
 	if sum, ok := sumsByName[ManifestName]; ok {
 		r.Files = append(r.Files, CheckedFile{Name: ManifestName, Bytes: len(manifest), Rows: -1,
 			OK: sum == sha256Hex(manifest)})
@@ -270,6 +272,31 @@ func checkManifest(data []byte) (*jsonorder.Object, []manifestFile, []string) {
 		}
 	}
 	return doc, files, problems
+}
+
+// checkAssetNames 核对同一个 Release 里全部附件在 Release 里的名字互不相同（约定第 3.7 节）：
+// 说明文件列出的附件加上 release.json 与 SHA256SUMS，不带目录的那一段（AssetName）两两不同。
+// Release 里附件的名字没有目录，两个文件不带目录的名字相同时，上传以后分不出是哪一个。
+// 返回发现的问题，按 Release 里的名字排序。
+func checkAssetNames(files []manifestFile) []string {
+	owners := map[string][]string{ManifestName: {ManifestName}, SumsName: {SumsName}}
+	for _, f := range files {
+		a := AssetName(f.name)
+		owners[a] = append(owners[a], f.name)
+	}
+	var assets []string
+	for a := range owners {
+		assets = append(assets, a)
+	}
+	sort.Strings(assets)
+	var problems []string
+	for _, a := range assets {
+		names := owners[a]
+		if len(names) > 1 {
+			problems = append(problems, fmt.Sprintf("%s 与 %s 在 Release 里的名字相同（都是 %s）", strings.Join(names[:len(names)-1], "、"), names[len(names)-1], a))
+		}
+	}
+	return problems
 }
 
 // checkManifestFile 核对 files 里的一项：键的顺序、类型与取值。
