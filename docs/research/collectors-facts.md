@@ -1,5 +1,7 @@
 # 语言运行时制品与三方库采集代码：事实文件
 
+[English](../en/research/collectors-facts.md) | 简体中文
+
 - 调研时间：2026-12-20 22:52 至 23:23（`date` 输出 `2026-12-20 22:52:45`、`2026-12-20 23:23:32 +0800`）。
 - 代码基线：平台仓库 `ECS/` 是嵌套在工作区里的独立 git 仓库，HEAD 为 `0a31476`；本文件引用的 `ECS/backend/` 下各文件，`git status --short` 对这些路径输出为空。Go 仓库 HEAD 为 `ebc1eaa`。
 - 路径约定：未注明时，路径相对工作区根目录（仓库 `<私有工作区仓库>`）；「Go 仓库」指与工作区并列的 `ohpcd-system` 目录里的 `ohpcd-platform-go` 仓库。出处写成「路径:行号」。只写「:行号」而不带文件时，指同一行里它前面最近出现的那个文件（可以只有文件名，例如 `084_support_sync.sql`）；同一行里它前面没有出现文件时，指所在小节标题里的文件（第 2 节各表指 `ECS/backend/shared/schema_pg.sql`；迁移脚本的文件名在 `ECS/backend/migrations/` 下；4.4 节的单元文件在 `ECS/_archive/ops-history/systemd/` 下）。

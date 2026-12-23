@@ -1,3 +1,7 @@
 * text=auto eol=lf
 *.gz binary
 *.exe binary
+
+# 架构图是 tools/diagram 生成的：不按文本比较，也不计入语言统计。
+docs/images/*.svg -diff linguist-generated
+docs/images/*.png -diff linguist-generated

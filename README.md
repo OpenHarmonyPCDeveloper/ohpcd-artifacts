@@ -1,8 +1,22 @@
 # ohpcd-artifacts
 
+[English](README.en.md) | 简体中文
+
+[![检查](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/actions/workflows/ci.yml/badge.svg)](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/actions/workflows/ci.yml) [![许可：MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 制品采集组件的仓库：采集「语言运行时制品与三方库」的信息（包、版本、文件、支持列表），存进组件自己的库，生成数据包，发布在本仓库的 Release 上。组件也可以在本机单独运行：采集、生成发布集、核对发布集与数据包。
 
-**English summary.** `ohpcd-artifacts` collects information about language runtimes and third-party packages (packages, versions, files, support lists) from public artifact sources into its own database, and publishes the result as a data package on this repository's GitHub Releases. It also builds and verifies the published catalogs (`contractcheck`). The documentation, including the design notes and the format contract in `docs/`, is written in Chinese.
+代码仓库在两个平台上，内容相同：[GitHub](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts)（主仓库，问题与合并请求请提在这里）与 [AtomGit](https://atomgit.com/OpenHarmonyPCDeveloper/ohpcd-artifacts)（从 GitHub 同步过去的同一份代码）。英文文档见 [README.en.md](README.en.md) 与 [`docs/en/`](docs/en/)。
+
+怎样提交改动见 [CONTRIBUTING.md](CONTRIBUTING.md)，报告安全问题见 [SECURITY.md](SECURITY.md)，使用上的问题见 [SUPPORT.md](SUPPORT.md)；在仓库里工作的编程助手要看 [AGENTS.md](AGENTS.md)。这几份文件都是中英文写在同一个文件里。
+
+## 架构图
+
+一张图说明数据从哪里来（外部来源与制品仓库）、组件怎样采集、流水线怎样发布、数据供给谁，以及每张表的数据关系：
+
+![制品采集的架构与数据关系](docs/images/architecture.zh-CN.png)
+
+[矢量图（SVG，可以任意放大）](docs/images/architecture.zh-CN.svg) · [English version](docs/images/architecture.en.png) · [图的生成脚本](tools/diagram/README.md)
 
 仓库里有两个程序：
 
@@ -34,7 +48,7 @@
 | `tools/conan_requirements.py` | 按「包名==版本」的清单，从 PyPI 的接口取出每个版本全部 wheel 的 SHA-256，写出带摘要的 pip 清单（`.github/publish/requirements-conan.txt` 就是它生成的）。更新 Conan 的版本时改参数重新生成 |
 | `.github/workflows/probe-sources.yml`、`.github/probe/probe_sources.py` | 探测用的工作流，只用手动触发：从 GitHub 的运行环境对采集的各个来源各发一次只读请求（不重试、不带凭据），另装固定版本的 Conan 2、取 Go 模块各一次。不采集、不推送、不发布、不读取任何机密；仓库的默认权限是只读。每个来源的状态码、用时、限流的应答头写在这一步的摘要和日志里 |
 | `.github/workflows/publish.yml`、`.github/publish/release.sh`、`.github/publish/state.sh`、`.github/publish/env.sh`、`.github/publish/collect.sh`、`.github/publish/requirements-conan.txt` | 发布数据包用的工作流（见「发布数据包的工作流」一节），手动触发或每小时定时触发：恢复状态、准备环境、采集、存状态、生成数据包、发布 |
-| `.github/workflows/ci.yml` | 检查用的工作流：每次推送到 `main` 与每个合并请求上运行格式、静态检查、测试（见「测试」一节） |
+| `.github/workflows/ci.yml` | 门禁用的工作流：每次推送到 `main` 与每个合并请求上运行整套门禁——格式、静态检查、带竞态检测的测试、连数据库的测试、模块文件检查、脚本与工作流检查、凭据扫描、文档检查（见「测试」一节）；全部通过，合并请求才能合并 |
 | `.github/dependabot.yml` | 依赖的自动更新：Go 模块与工作流里用到的动作，每周检查一次，有新版本时开合并请求 |
 
 ## 快速开始
@@ -407,7 +421,16 @@ GOOS=linux go vet ./...   # 文件锁的一段在 Windows 上不编译，改到�
 go run ./tools/mksamples  # 重新生成 testdata/samples
 ```
 
-每次推送到 `main` 与每个合并请求上，工作流 `.github/workflows/ci.yml` 自动运行同样的检查：格式（`gofmt -l .` 不列出任何文件）、`go vet ./...`、`go test ./... -count=1`。连数据库的测试在那里不带数据库，被跳过。
+每次推送到 `main` 与每个合并请求上，工作流 `.github/workflows/ci.yml` 自动运行整套门禁，全部通过合并请求才能合并（`main` 受分支规则保护，见 `CONTRIBUTING.md`）：
+
+- 格式（`gofmt -l .` 不列出任何文件）、`go vet ./...`、带竞态检测的 `go test -race ./... -count=1`；
+- 连数据库的测试：工作流临时起一个 PostgreSQL 16，把 `OHPCD_TEST_PG_HOST` 等变量交给测试；
+- 模块文件：`go mod tidy` 以后没有改动，`go mod verify` 通过；
+- 脚本与工作流：`.github/publish/*.sh` 过 shellcheck，`.github/workflows/*.yml` 过 actionlint；
+- 凭据扫描：gitleaks 扫描工作区的全部文件与全部提交历史，已知的测试用假值列在 `.gitleaks.toml` 里；
+- 文档：每一份中文文档都有英文版（标题与表格行数相同），文档里的相对链接都指向存在的文件，提到代码仓库时 GitHub 与 AtomGit 两个地址一起写。
+
+每一步用的工具都从官方发布处下载，并核对 SHA-256。
 
 依赖有新版本时（`go.mod` 里的模块、工作流里用到的动作），Dependabot 每周检查一次并开合并请求（`.github/dependabot.yml`）；合并以前同样要过上面的检查。
 
@@ -427,13 +450,14 @@ go run ./tools/mksamples  # 重新生成 testdata/samples
 - 数据包（`internal/release`）：13 个附件里每一行的键与约定第 3.6 节的表相同、顺序相同，行按唯一键排序，值的类型合乎列的类型与规定（约定第 8 节的用例 9、10、11；`TestAttachmentsMatchAgreedFormat`）；列的类型与能不能为空与平台表的建表语句相同（`TestColumnKindsMatchPlatformSchema`）；同一批行两次写出的附件字节相同（用例 12；`TestAttachmentsAreByteIdentical`）；说明文件与校验文件的写法（`TestManifestAndSumsShape`）；核对能查出改一个字节、少一个附件、多一个文件、说明文件少列或多列、校验文件少一行、行数不对、键的顺序不对（用例 13、24；`TestCheckPassesAndDetectsEveryChange`），以及附件内容不合约定的各种情形（`TestValidateAttachmentRejectsBadContent`）；校验文件能用 `sha256sum -c` 核对（`TestSumsMatchesSha256sum`）；`delete_allowed` 的各种情形（`TestDeleteDecision`）。`internal/jobs` 的 `TestRunPackageProducesCheckableRelease` 从命令这一层生成数据包并核对。
 - 发布数据包（`internal/release`）：这一期要不要建 Release——还没有 Release、主数据有变化（含上一期没有的附件）、只改了易变数据、距上一期满与不满 6 小时、说明文件读不了（`TestDecidePublishFirstRelease`、`TestDecidePublishComparesMainDataOnly`、`TestDecidePublishChangedMainData`、`TestDecidePublishReadErrors`）；用 `package` 真的生成几期数据包来比较（`TestDecidePublishWithBuiltPackages`）；发布了以后删哪些旧的 Release（`TestDecidePrune`）、草稿与上一期（`TestStaleDraftsAndPreviousRelease`）、读 `gh release list` 的输出（`TestParseReleaseList`、`TestGHTimeFormat`）、结论里时长的写法（`TestRoundDuration`）；13 个附件在 Release 里的名字各不相同（`TestAttachmentAssetNamesAreUnique`）；说明文件里列出的附件与两个小文件在 Release 里的名字互不相同，多列一个去掉目录以后同名的附件时核对报错（约定第 8 节的用例 28；`TestCheckRejectsDuplicateAssetNames`）；下载后放回目录，目录里多出或少掉文件时拒绝（`TestRestoreLayout`、`TestRestoreLayoutRefusesUnexpectedFiles`）；`release.sh` 配一个假的 `gh` 跑一遍各种情形——第一期、有草稿与旧的 Release、传上去的附件与原来的不同、删旧的失败、标签已经用过、没有令牌（`TestReleaseScript`）；把 `publish.yml` 里各个 `run` 步骤的脚本按次序跑三轮——第一期、没有变化不建、主数据变化建第二期——程序是真的编出来的，`gh` 与 `date` 是假的（`TestPublishWorkflowSteps`）。后两个测试要跑 bash 脚本，没有 bash 时跳过；Windows 上用 Git 自带的 bash。
 - 准备环境（`internal/release`）：`env.sh` 配一个假的 `python3`（建虚拟环境时放假的 pip 与 conan）跑一遍——只按带摘要的清单装、装上的版本与清单不同时停下、pip 装不上时停下并写出它的输出、登记制品仓时新登记、地址相同不改、地址不同改掉、写出的设置文件组件读得懂（`TestEnvScript`）；带摘要的清单里每个包的版本写明、至少一条 SHA-256、包就是那 15 个（`TestConanRequirementsFile`）。
+- 文档（`internal/repocheck`）：每一份中文文档都有对应的英文文档，标题数与表格行数相同（`TestDocsBilingual`）；文档里提到代码仓库时 GitHub 与 AtomGit 两个地址一起写（`TestDocsRepositoryLinks`）；文档里的相对链接都指向存在的文件（`TestDocsLinks`）。
 - 工作流文件（`internal/release`）：`.github/workflows` 里每一个工作流文件用到的动作都固定到完整的提交号、默认权限是只读、没有回车符（`TestWorkflowFilesArePinnedAndReadOnly`）。
 - 采集那一步（`internal/release`）：`collect.sh` 配一个假的组件程序跑一遍——先按周期判断再依次运行、手动运行没有指定时全部运行、令牌只交给 `registry` 与 `support`、每件事带着哪些目录、手动指定的几件交给 `due`、制品仓的认证失败时不算失败并写出 `token_failed=true`、别的失败时立刻停下、热门制品统计没有写不算失败、都没有到周期时什么都不运行、没有 `CONAN_HOME` 或设置文件时停下（`TestCollectScript`）。`TestPublishWorkflowSteps` 里另有「令牌不可用」的一轮：不生成数据包、不建 Release，状态照常保存并存进缓存。
 - 按周期判断与列包失败（`internal/jobs`、`internal/cnb`）：`due` 在没有库、有运行记录、手动指定、都没有到周期、给出了不认识的事各种情形下的判断（`TestRunDue`）；列包接口回答 401 时 `registry` 以 4 退出、写明连续第几次、映像保持上一轮的样子，成功一轮以后重新从 1 数（`TestRunRegistryListingUnauthorized`）；因为别的原因列不到包时同样失败（`TestRunRegistryListingFailed`）；`SyncRegistry` 在列包失败时不带有任何包（`TestSyncRegistryListingUnauthorized`），翻页中途某一页取不到时严格的取法返回错误、不交出残缺的清单（`TestListAllPackagesStrictStopsAtFailedPage`）。
 
 ## 文档
 
-设计稿、约定与底稿在 `docs/` 里，各份文档的内容见 `docs/README.md`。其中《制品数据发布格式 约定》是读方与这个组件共同遵守的格式约定。采集的各个数据来源与它们的使用条款见 `docs/数据来源与使用条款.md`。文档里尖括号括起来的词是服务器上某个位置的占位，不是实际的路径。
+设计稿、约定与底稿在 `docs/` 里，各份文档的内容见 `docs/README.md`；英文版在 `docs/en/` 里，文件一一对应。每一份中文文档都要有英文版，文档里的相对链接都要指向存在的文件，提到代码仓库时 GitHub 与 AtomGit 两个地址要一起写——这三条由测试核对（`TestDocsBilingual`、`TestDocsRepositoryLinks`、`TestDocsLinks`）。其中《制品数据发布格式 约定》是读方与这个组件共同遵守的格式约定。采集的各个数据来源与它们的使用条款见 `docs/数据来源与使用条款.md`。文档里尖括号括起来的词是服务器上某个位置的占位，不是实际的路径。
 
 ## 约定
 

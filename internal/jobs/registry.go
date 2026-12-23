@@ -840,6 +840,15 @@ func fetchFileSizes(ctx context.Context, st *store.Store, client *cnb.Client, na
 	go func() {
 		defer close(queue)
 		for _, t := range todo {
+			// 停下以后不再交出新的版本。select 在几个分支都能走时是随机选的，所以每交出一个以前先单独看一次有没有停下；
+			// 这样停下的那一刻已经在进行的请求（至多 workers 个）做完为止，不会再多。
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			default:
+			}
 			select {
 			case <-ctx.Done():
 				return
