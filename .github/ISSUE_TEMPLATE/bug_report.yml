@@ -1,0 +1,35 @@
+name: 报告问题 | Bug report
+description: 程序、工作流或文档有错误 | Something in the program, a workflow or the documentation is wrong
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        安全问题请不要在这里报告：见仓库里的 SECURITY.md。
+        Please do not report security problems here; see SECURITY.md in the repository.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么 | What happened
+      description: 你看到的，和你以为应当怎样的。 | What you saw, and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 怎样重现 | Steps to reproduce
+      description: 运行的命令或工作流，用的设置。 | The command or workflow you ran, and the settings you used.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境 | Environment
+      description: 哪个程序与哪个版本（`ohpcd-artifacts version` 的输出或提交号），哪个子命令，哪个工作流与哪一次运行，操作系统。 | Which program and version (the output of `ohpcd-artifacts version` or the commit), which subcommand, which workflow and run, and the operating system.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: 输出与日志 | Output and logs
+      description: 与问题有关的输出或日志。凭据、内网地址与个人信息请先遮盖掉。 | The output or logs related to the problem. Redact credentials, internal addresses and personal information first.

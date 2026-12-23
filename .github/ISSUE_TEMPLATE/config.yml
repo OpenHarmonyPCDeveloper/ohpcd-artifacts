@@ -1,0 +1,10 @@
+# 新建问题时不留空白表单：按问题选一个表单。安全问题走私密漏洞报告。
+# When opening an issue there is no blank form: choose one of the forms. Security problems go through private vulnerability reporting.
+blank_issues_enabled: false
+contact_links:
+  - name: 安全问题 | Security report
+    url: https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/security/advisories/new
+    about: 漏洞与凭据泄露请走私密漏洞报告，不要写在公开的问题里。 | Report vulnerabilities and leaked credentials through private vulnerability reporting, not in a public issue.
+  - name: 使用上的问题 | Questions
+    url: https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/blob/main/SUPPORT.md
+    about: 从哪里查文档、怎样描述遇到的问题。 | Where to find the documentation and how to describe a problem.

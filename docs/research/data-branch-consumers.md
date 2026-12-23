@@ -1,5 +1,7 @@
 # distro 仓库 data 分支的输出有哪些使用方（只读核对，2026-12-21）
 
+[English](../en/research/data-branch-consumers.md) | 简体中文
+
 范围：只读。没有登录任何服务器，没有运行项目程序。路径前缀：`distro/` = `本机的 distro 检出`；`CI/` = `工作区`；`DevBox/` = `本机的 DevBox 源码`；`artifacts/` = `采集组件仓库`；`platform-go/` = `本机的 ohpcd-system/ohpcd-platform-go/backend-go`（平台后端的 Go 改写）。门户网关与门户网站的地址一律写作「门户网关的地址」。
 
 ## 0. 结论

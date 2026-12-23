@@ -1,0 +1,32 @@
+name: 提出建议 | Feature request
+description: 建议改进，或增加一个新的数据来源 | Suggest an improvement, or a new data source
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        使用上的问题也请写在这里。安全问题请走 SECURITY.md。
+        Questions about using the component are welcome here too. For security problems, follow SECURITY.md.
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决什么 | The problem to solve
+      description: 现在有什么不方便或者做不到的。 | What is inconvenient or impossible today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议的做法 | What you propose
+      description: 你希望它怎样工作；有别的做法也写上。 | How you would like it to work; other ways you considered are welcome too.
+    validations:
+      required: true
+  - type: textarea
+    id: data-source
+    attributes:
+      label: 如果是新的数据来源 | If this is a new data source
+      description: 它的地址、取什么数据、它的许可或使用条款。 | Its address, what data would be taken from it, and its license or terms of use.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 现在怎样绕过 | How you work around it today
