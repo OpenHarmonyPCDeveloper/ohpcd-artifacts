@@ -1,0 +1,21 @@
+# 编辑器与工具按这个文件设置写法；仓库里现有的文件已经符合（.gitattributes 另外规定行尾一律 LF）。
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+# Markdown 里行尾两个空格表示换行，不去掉。
+[*.md]
+trim_trailing_whitespace = false
+
+[*.{yml,yaml}]
+indent_size = 2
+
+[*.go]
+indent_style = tab
+
+[*.sh]
+indent_size = 4

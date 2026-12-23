@@ -1,0 +1,32 @@
+# 本地运行时产生的东西，不放进仓库。
+
+# 编出来的程序
+/ohpcd-artifacts
+/contractcheck
+
+# 组件自己的库（artifacts.db 与它的日志文件）、流水线存下的状态包
+*.db
+*.db-wal
+*.db-shm
+state.tar.gz
+
+# 在仓库目录里试跑时用的数据目录与运行目录
+/data/
+/run/
+
+# 运行记录、日志、测试与覆盖率的输出
+*.log
+*.out
+*.test
+*.coverprofile
+coverage.out
+
+# Python 的缓存与虚拟环境
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 编辑器的本地设置
+.idea/
+.vscode/
