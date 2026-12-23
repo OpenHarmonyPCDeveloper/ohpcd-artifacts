@@ -1,0 +1,41 @@
+# 每次推送到 main 与每个合并请求上运行整套检查：格式、静态检查、测试（README「测试」一节）。
+# 仓库的默认权限是只读，这个工作流不需要写权限；用到的动作固定到完整的提交号。
+# Go 的版本按 go.mod（运行机上自带的比它旧时，go 命令自己取那一个版本）。连数据库的测试要另外给数据库，
+# 这里不带，它们被跳过。
+name: 检查
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  check:
+    name: 格式、静态检查、测试
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: 取组件的源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # gofmt -l 列出任何文件都是排版有问题：把列出的文件写出来再停下。
+      - name: 格式（gofmt -l 不列出任何文件）
+        run: |
+          files="$(gofmt -l .)"
+          if [ -n "$files" ]; then
+            echo "下面这些文件没有按 gofmt 的写法排版："
+            echo "$files"
+            exit 1
+          fi
+      - name: 静态检查
+        run: go vet ./...
+      - name: 测试
+        run: go test ./... -count=1
