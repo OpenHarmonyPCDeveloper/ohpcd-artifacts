@@ -540,8 +540,8 @@ func runPsql(t *testing.T, dir, script string, args ...string) (string, error) {
 	return runPsqlWith(t, dir, "", script, args...)
 }
 
-// runPsqlWith 与 runPsql 相同；onlyPath 不为空时 PATH 里去掉系统的几个目录，只留 psql 所在的目录与它
-// （runPsqlNoGzip 用：这台机器上找不到 gzip）。
+// runPsqlWith 与 runPsql 相同；onlyPath 不为空时 PATH 里只留这个目录：psql 用符号链接放进去（runPsqlNoGzip 用：
+// 这台机器上找不到 gzip）。不放 psql 所在的整个目录，因为有的机器上 gzip 与 psql 在同一个目录里。
 func runPsqlWith(t *testing.T, dir, onlyPath, script string, args ...string) (string, error) {
 	t.Helper()
 	envOr := func(k, def string) string {
@@ -557,7 +557,10 @@ func runPsqlWith(t *testing.T, dir, onlyPath, script string, args ...string) (st
 	}
 	path := filepath.Dir(psqlPath) + ":/usr/local/bin:/usr/bin:/bin"
 	if onlyPath != "" {
-		path = filepath.Dir(psqlPath) + ":" + onlyPath
+		if err := os.Symlink(psqlPath, filepath.Join(onlyPath, "psql")); err != nil {
+			t.Fatalf("在 %s 里放 psql 的链接失败：%v", onlyPath, err)
+		}
+		path = onlyPath
 	}
 	var env []string
 	for _, kv := range os.Environ() {
