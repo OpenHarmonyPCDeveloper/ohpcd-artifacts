@@ -304,10 +304,10 @@ func TestRunRegistryEndToEnd(t *testing.T) {
 
 func TestRunRegistryFailures(t *testing.T) {
 	f := newFixture(t)
-	// 没有令牌：与现在相同，每个仓库记一条错误，这次运行算失败。
+	// 没有令牌：与现在相同，每个仓库记一条错误，这次运行算失败。流水线按退出码 4 认出是认证的问题。
 	_, _, err := RunRegistry(context.Background(), f.config(), config.Secrets{}, f.paths, RegistryOptions{}, f.log)
-	if err == nil || !strings.Contains(err.Error(), "令牌") {
-		t.Errorf("没有令牌时应当报错，得到 %v", err)
+	if !errors.Is(err, ErrRegistryAuth) || ExitCode(err) != 4 || !strings.Contains(err.Error(), "连续第 1 次") {
+		t.Errorf("没有令牌时应当报认证失败、退出码 4、写明是连续第 1 次，得到 %v（退出码 %d）", err, ExitCode(err))
 	}
 	st, _ := OpenStore(f.paths)
 	defer st.Close()
@@ -331,6 +331,82 @@ func TestRunRegistryFailures(t *testing.T) {
 	release()
 	if ExitCode(nil) != 0 || ExitCode(errors.New("x")) != 1 {
 		t.Error("退出码：成功 0，出错 1")
+	}
+}
+
+// 列包接口回答 401（令牌过期或不正确）时这件事失败：退出码是 4，错误里写明是认证的问题、连这是第几次；映像保持上一轮的样子。
+// 以前列包失败被当成「仓库里没有包」：这一步以成功结束，报告里写取到 0 个包，读的人会以为制品仓真的是空的。
+func TestRunRegistryListingUnauthorized(t *testing.T) {
+	f := newFixture(t)
+	f.pypiList = []map[string]any{pkg("numpy", "1.0")}
+	sec := config.Secrets{RegistryToken: "t"}
+	ctx := context.Background()
+	run := func() (map[string]any, error) {
+		report, _, err := RunRegistry(ctx, f.config(), sec, f.paths, RegistryOptions{SkipFiles: true}, f.log)
+		return report, err
+	}
+	count := func() int {
+		t.Helper()
+		st, err := OpenStore(f.paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		var n int
+		if err := st.DB().QueryRow(`SELECT count(*) FROM py_packages`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// 先成功一轮，映像里有 numpy。
+	if _, err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 1 {
+		t.Fatalf("成功一轮以后映像里应有 1 行，得到 %d 行", count())
+	}
+
+	// 令牌过期：列包回答 401，连着三次。
+	f.listStatus = http.StatusUnauthorized
+	for i := 1; i <= 3; i++ {
+		report, err := run()
+		if !errors.Is(err, ErrRegistryAuth) || ExitCode(err) != 4 {
+			t.Fatalf("第 %d 次：应当报认证失败、退出码 4，得到 %v（退出码 %d）", i, err, ExitCode(err))
+		}
+		if want := fmt.Sprintf("连续第 %d 次", i); !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "HTTP 401") {
+			t.Errorf("第 %d 次：错误里应写明「%s」与 HTTP 401，得到 %v", i, want, err)
+		}
+		if report["ok"] != false {
+			t.Errorf("第 %d 次：报告里应写明没有成功：%v", i, report)
+		}
+	}
+	if n := count(); n != 1 {
+		t.Errorf("列不到包时映像应保持上一轮的样子（1 行），得到 %d 行", n)
+	}
+
+	// 令牌换好以后成功一轮，连续的次数重新从 1 数。
+	f.listStatus = 0
+	if _, err := run(); err != nil {
+		t.Fatal(err)
+	}
+	f.listStatus = http.StatusUnauthorized
+	if _, err := run(); err == nil || !strings.Contains(err.Error(), "连续第 1 次") {
+		t.Errorf("成功一轮以后再失败应写成连续第 1 次，得到 %v", err)
+	}
+}
+
+// 列包因为别的原因失败（这里回答 404）时这件事同样失败，但不算认证的问题：退出码是 1，每个仓库各记一条原因。
+func TestRunRegistryListingFailed(t *testing.T) {
+	f := newFixture(t)
+	f.listStatus = http.StatusNotFound
+	_, _, err := RunRegistry(context.Background(), f.config(), config.Secrets{RegistryToken: "t"}, f.paths, RegistryOptions{}, f.log)
+	if err == nil || errors.Is(err, ErrRegistryAuth) || ExitCode(err) != 1 {
+		t.Fatalf("列包失败时应当出错、退出码 1，得到 %v（退出码 %d）", err, ExitCode(err))
+	}
+	for _, want := range []string{"制品仓 conan 的包清单没有取到：HTTP 404", "制品仓 pypi 的包清单没有取到：HTTP 404"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("错误里应有「%s」，得到 %v", want, err)
+		}
 	}
 }
 

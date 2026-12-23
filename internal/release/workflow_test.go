@@ -1,6 +1,7 @@
 package release
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,8 +20,9 @@ import (
 
 // 把 publish.yml 里各个 run 步骤的脚本按次序跑几轮：库里的数据是固定的一批，程序是真的编出来的，gh 是假的（fakeGH）。
 // 取源码、上传与取回数据包用的是动作，这里不跑——数据包直接交给「建 Release」那一步。准备环境那一步要联网装 Conan，
-// 这里也不跑（env.sh 由 TestEnvScript 用假的 python3 与 conan 单独核对）；依次运行各个子命令那一步还没有写，
-// 这里也不跑（库由这里直接写好）。
+// 这里也不跑（env.sh 由 TestEnvScript 用假的 python3 与 conan 单独核对）；采集那一步要联网采集，这里也不跑
+// （collect.sh 由 TestCollectScript 用假的组件程序单独核对）：走到它时把带固定数据的库放进数据目录，并照它写出输出结果的
+// 方式写出 token_failed。
 func TestPublishWorkflowSteps(t *testing.T) {
 	bash, usrBin := gitShell(t)
 	root := repoRoot(t)
@@ -71,6 +73,12 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	for _, m := range regexp.MustCompile(`uses: (\S+)@(\S+)`).FindAllStringSubmatch(string(raw), -1) {
 		if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(m[2]) {
 			t.Errorf("动作 %s 没有固定到完整的提交号：%s", m[1], m[2])
+		}
+	}
+	// 制品仓的令牌只交给采集那一步。
+	for _, s := range wf.Jobs["package"].Steps {
+		if s.ID != "collect" && strings.Contains(s.Run+" "+fmt.Sprint(s.Env), "secrets.") {
+			t.Errorf("「%s」这一步不该带机密：%s", s.Name, s.If)
 		}
 	}
 	if wf.Jobs["release"].Steps[0].Uses == "" {
@@ -146,7 +154,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "date"), []byte(fakeDate), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	nowEpoch, runID := "", ""
+	nowEpoch, runID, jobsInput := "", "", ""
 	log := slash(filepath.Join(work, "gh.log"))
 	outputsFile := filepath.Join(work, "outputs")
 	summary := filepath.Join(work, "summary.md")
@@ -175,6 +183,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 			return outputs[parts[1]+"."+parts[3]]
 		})
 		s = strings.ReplaceAll(s, "${{ github.run_id }}", runID)
+		s = strings.ReplaceAll(s, "${{ inputs.jobs }}", jobsInput)
 		return strings.ReplaceAll(s, "${{ runner.temp }}", temp)
 	}
 
@@ -188,6 +197,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 			"GH_TOKEN=x", "GH_FAKE_LOG="+log, "GH_FAKE_STATE="+state, "FAKE_NOW="+nowEpoch, "TZ=UTC")
 		for k, v := range s.Env {
 			v = strings.ReplaceAll(v, "${{ github.token }}", "x")
+			v = strings.ReplaceAll(v, "${{ secrets.CNB_REGISTRY_TOKEN }}", "x")
 			v = strings.ReplaceAll(v, "${{ needs.package.outputs.tag }}", tag)
 			env = append(env, k+"="+resolve(v))
 		}
@@ -206,8 +216,9 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	}
 	cached := filepath.Join(cacheStore, "state.tar.gz")
 	// round 跑一轮（相当于一次新的运行，运行机临时的目录是新的）。cacheHit：这一轮取缓存里的状态时取到了没有
-	// （Actions 的缓存可能已经被清掉）。采集那一步不跑：走到它时把带固定数据的库放进数据目录。
-	round := func(name string, at time.Time, cacheHit bool) (tag string, publish bool) {
+	// （Actions 的缓存可能已经被清掉）。采集那一步不跑：走到它时把带固定数据的库放进数据目录，并照 collect.sh 的做法写出
+	// 它的输出结果；tokenFailed 为真时写成制品仓的认证失败（collect.sh 那时输出 token_failed=true）。
+	round := func(name string, at time.Time, cacheHit, tokenFailed bool) (tag string, publish bool) {
 		t.Helper()
 		nowEpoch = strconv.FormatInt(at.Unix(), 10)
 		runID = "run-" + strconv.FormatInt(at.Unix(), 10)
@@ -218,9 +229,6 @@ func TestPublishWorkflowSteps(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(work, "runner-temp", d), 0o755); err != nil {
 				t.Fatal(err)
 			}
-		}
-		if err := os.WriteFile(filepath.Join(work, "runner-temp", "out", "registry.json"), []byte(`{"registries":[]}`), 0o644); err != nil {
-			t.Fatal(err)
 		}
 		if err := os.WriteFile(outputsFile, nil, 0o644); err != nil {
 			t.Fatal(err)
@@ -253,7 +261,8 @@ func TestPublishWorkflowSteps(t *testing.T) {
 			case strings.HasPrefix(s.Name, "准备环境"):
 				// 这一步要联网装 Conan：这里不跑，脚本由 TestEnvScript 核对。以后的步骤现在还不依赖它写出的东西。
 			case strings.HasPrefix(s.Name, "采集"):
-				// 依次运行各个子命令的那一步还没有写：这里直接放进带固定数据的库，当作采集已经做过。
+				// 采集那一步不跑（它要联网）：这里直接放进带固定数据的库与 registry 的输出，当作采集已经做过，
+				// 再照 collect.sh 的做法写出这一步的输出结果。
 				b, err := os.ReadFile(seedDB)
 				if err != nil {
 					t.Fatal(err)
@@ -264,6 +273,17 @@ func TestPublishWorkflowSteps(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(work, "runner-temp", "data", "brew-manifest.json"), []byte("{\"count\":12}\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
+				if err := os.WriteFile(filepath.Join(work, "runner-temp", "out", "registry.json"), []byte(`{"registries":[]}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				token := "false"
+				if tokenFailed {
+					token = "true"
+				}
+				if err := os.WriteFile(outputsFile, []byte("jobs=registry,conan,support,brew\ntoken_failed="+token+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				readOutputs("collect")
 			case strings.HasPrefix(s.Name, "把状态存进缓存"):
 				// 动作不跑：前面的步骤都成功时才走到这里，把这一轮存的状态包当作缓存里的那一份。
 				b, err := os.ReadFile(filepath.Join(work, "runner-temp", "out", "state.tar.gz"))
@@ -275,13 +295,18 @@ func TestPublishWorkflowSteps(t *testing.T) {
 				}
 			case s.Run == "":
 			default:
+				// 步骤上写着「制品仓的认证失败时不运行」的那一步，在 tokenFailed 的那一轮跳过。
+				if tokenFailed && s.If == "steps.collect.outputs.token_failed != 'true'" {
+					continue
+				}
 				if code, out := runStep(s, tag); code != 0 {
 					t.Fatalf("%s：「%s」这一步以 %d 退出：\n%s", name, s.Name, code, out)
 				}
 			}
 		}
 		tag, publish = outputs["package.tag"], outputs["decide.publish"] == "true"
-		if !regexp.MustCompile(`^catalog-\d{8}-\d{4}$`).MatchString(tag) {
+		// 制品仓的认证失败时生成数据包的那一步不运行，也就没有定这一期的标签。
+		if !tokenFailed && !regexp.MustCompile(`^catalog-\d{8}-\d{4}$`).MatchString(tag) {
 			t.Fatalf("%s：这一期的标签不对：%q", name, tag)
 		}
 		if !publish {
@@ -327,7 +352,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 
 	// 第一轮：仓库里还没有 Release，缓存里也没有状态——按冷启动处理；建第一期，Release 里带着状态附件。
 	start := time.Date(2026, 12, 23, 10, 1, 0, 0, time.UTC)
-	tag1, publish := round("第一轮", start, false)
+	tag1, publish := round("第一轮", start, false, false)
 	if !publish || tags() != tag1 {
 		t.Fatalf("第一轮应建第一期（%s）；仓库里的 Release：%s", tag1, tags())
 	}
@@ -352,7 +377,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	}
 
 	// 第二轮：数据没有变、距上一期不满 6 小时，不建；状态取自缓存，不是冷启动。
-	if tag, publish := round("第二轮", start.Add(10*time.Minute), true); publish || tags() != tag1 {
+	if tag, publish := round("第二轮", start.Add(10*time.Minute), true, false); publish || tags() != tag1 {
 		t.Fatalf("第二轮数据没有变化，不应建 Release（%s）；仓库里的 Release：%s", tag, tags())
 	}
 	if s := summaryText(); !strings.Contains(s, "这一期不建 Release——主数据没有变化") || !strings.Contains(s, "取回了缓存里的状态") {
@@ -368,7 +393,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	if err := os.WriteFile(cached, badBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, publish := round("第二轮之二", start.Add(15*time.Minute), true); publish || tags() != tag1 {
+	if _, publish := round("第二轮之二", start.Add(15*time.Minute), true, false); publish || tags() != tag1 {
 		t.Fatalf("缓存里的状态坏了时改取 Release 里的状态，数据没有变化，不应建 Release；仓库里的 Release：%s", tags())
 	}
 	if s := summaryText(); !strings.Contains(s, "缓存里的状态核对不过") || !strings.Contains(s, "取回了上一期 Release（"+tag1+"）里的状态附件") ||
@@ -386,7 +411,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	if err := os.Remove(cached); err != nil {
 		t.Fatal(err)
 	}
-	tag3, publish := round("第三轮", start.Add(20*time.Minute), false)
+	tag3, publish := round("第三轮", start.Add(20*time.Minute), false, false)
 	if !publish || tags() != fmt.Sprintf("%s %s", tag1, tag3) {
 		t.Fatalf("第三轮主数据变了，应建第二期（%s）；仓库里的 Release：%s", tag3, tags())
 	}
@@ -395,6 +420,22 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	}
 	if m := manifestOf(); !strings.Contains(m, `"cold_start": false`) {
 		t.Errorf("第三轮取回了状态，说明文件里应不是冷启动：%s", m)
+	}
+
+	// 令牌不可用的一轮：制品仓的认证失败（令牌没有配置、已过期或不正确）。采集那一步输出 token_failed=true：不生成数据包、
+	// 不建 Release；状态照常保存、存进缓存，仓库里的 Release 不变（《设计》第 6 节）。
+	before, _ := os.ReadFile(cached)
+	if _, publish := round("令牌不可用的一轮", start.Add(22*time.Minute), true, true); publish || tags() != fmt.Sprintf("%s %s", tag1, tag3) {
+		t.Fatalf("制品仓的认证失败时不应建 Release；仓库里的 Release：%s", tags())
+	}
+	if s := summaryText(); !strings.Contains(s, "这一期不建 Release：制品仓的包清单没有取到") || strings.Contains(s, "数据包（") {
+		t.Errorf("运行记录的摘要里应写明因为制品仓的认证失败不建 Release，并且没有生成数据包：\n%s", s)
+	}
+	if _, err := os.Stat(filepath.Join(work, "runner-temp", "out", "package")); err == nil {
+		t.Error("制品仓的认证失败时不应生成数据包")
+	}
+	if after, _ := os.ReadFile(cached); bytes.Equal(before, after) {
+		t.Error("制品仓的认证失败时状态仍应保存并存进缓存")
 	}
 
 	// 第三轮之二：上一期 Release 里的状态附件坏了（已发布的 Release 里有损坏的东西）：取上一期那一步停下，不按冷启动处理。

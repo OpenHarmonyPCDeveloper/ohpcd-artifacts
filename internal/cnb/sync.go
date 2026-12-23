@@ -270,13 +270,21 @@ func FetchPackage(ctx context.Context, c *Client, slug, name string) (Package, e
 
 // SyncRegistry 同步一个仓库：先翻页取全部包名，再同时取每个包的详情；pypi 的包在详情给的标签不全时再取全量标签。
 // 列包接口返回空时不取详情。
-func SyncRegistry(ctx context.Context, c *Client, cfg Config, slug string, threads int) Outcome {
+//
+// 列包没有取到时（接口回答 401、403 或别的状态码，重试后仍连不上）返回错误，结果里不带任何包：这时分不出仓库里是真的没有包，
+// 还是这一轮没有取到。调用方按出错处理，不拿这一轮的结果去写库——残缺的清单不能用来判断哪些行已经不在仓库里。
+// 列包成功而个别包的详情、标签取不到时不算错，那几个包记成跳过（见 Result.Skipped）。
+func SyncRegistry(ctx context.Context, c *Client, cfg Config, slug string, threads int) (Outcome, error) {
 	typ := TypeOfSlug(slug)
 	res := Result{Slug: slug, Type: typ}
-	items := c.ListAllPackages(ctx, slug, typ, 400)
+	items, err := c.ListAllPackagesStrict(ctx, slug, typ, 400)
+	if err != nil {
+		res.Error = "list failed: " + err.Error()
+		return Outcome{Result: res}, err
+	}
 	res.Pulled = len(items)
 	if len(items) == 0 {
-		return Outcome{Result: res}
+		return Outcome{Result: res}, nil
 	}
 
 	names := make([]string, 0, len(items))
@@ -307,7 +315,7 @@ func SyncRegistry(ctx context.Context, c *Client, cfg Config, slug string, threa
 	if TableOfType(typ) == "python_packages" {
 		fetchFullTags(ctx, c, slug, typ, pkgs, threads)
 	}
-	return Outcome{Result: res, Packages: pkgs}
+	return Outcome{Result: res, Packages: pkgs}, nil
 }
 
 // fetchDetails 同时取每个包的详情，同时进行的个数不超过 limit。取失败的包不在结果里。

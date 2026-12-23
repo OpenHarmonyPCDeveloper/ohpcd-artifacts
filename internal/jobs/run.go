@@ -165,13 +165,16 @@ func Acquire(p Paths, job string) (release func(), err error) { return acquire(p
 // OpenStore 打开自己的库。
 func OpenStore(p Paths) (*store.Store, error) { return store.Open(p.DBPath()) }
 
-// ExitCode 把运行里出的错误换成进程的退出码：成功 0，出错 1，已有运行在进行 3。
+// ExitCode 把运行里出的错误换成进程的退出码：成功 0，出错 1，已有运行在进行 3，制品仓的认证失败 4。
+// 流水线看到 4 时知道制品仓的清单这一步是因为令牌停下的，其余的步骤照常运行，这一期不建 Release。
 func ExitCode(err error) int {
 	switch {
 	case err == nil:
 		return 0
 	case errors.Is(err, ErrAlreadyRunning):
 		return 3
+	case errors.Is(err, ErrRegistryAuth):
+		return 4
 	default:
 		return 1
 	}

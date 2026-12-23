@@ -30,6 +30,10 @@ import (
 // ErrAlreadyRunning 表示这件事已有一个运行在进行，这次没有做。
 var ErrAlreadyRunning = errors.New("这件事已有运行在进行")
 
+// ErrRegistryAuth 表示制品仓的认证失败：令牌没有配置，或者已经过期、不正确（接口回答 401、403）。
+// 流水线按它判断制品仓的清单这一步停下了、这一期不建 Release；进程的退出码是 4（见 ExitCode）。
+var ErrRegistryAuth = errors.New("制品仓的认证失败")
+
 // RegistryOptions 是 registry 这件事可调的项。
 type RegistryOptions struct {
 	Only         []string // 只处理这些项：仓库名（如 pypi）按定时运行的方式同步整个仓库；「仓库名/包名」（如 pypi/numpy）只采集这一个包。空表示设置文件里的全部仓库
@@ -167,14 +171,27 @@ func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *st
 		for _, it := range target.packages {
 			results = append(results, cnb.Result{Slug: it.slug + "/" + it.name, Type: cnb.TypeOfSlug(it.slug), Error: "no token configured"})
 		}
-		return reportOf(results), results, errors.New("制品仓的令牌没有配置，同步跳过")
+		return reportOf(results), results, fmt.Errorf("%w（连续第 %d 次）：令牌没有配置，同步跳过", ErrRegistryAuth, authFailuresInRow(st))
 	}
 
 	now := store.UTC(time.Now())
 	var results []cnb.Result
 	pypiSynced := false
+	var listErrs []error // 列包因为别的原因（不是认证）没有取到的仓库
 	for _, slug := range targets {
-		out := cnb.SyncRegistry(ctx, client, ccfg, slug, cfg.Registry.DetailThreads)
+		out, listErr := cnb.SyncRegistry(ctx, client, ccfg, slug, cfg.Registry.DetailThreads)
+		if listErr != nil {
+			// 列包没有取到：这一个仓库这一轮什么都不写，不拿残缺的清单去删除旧行。
+			// 认证的问题（接口回答 401、403：令牌过期或不正确）当场停下，同一个令牌接下去的请求也会被拒绝；
+			// 别的原因记下来，其余的仓库照常同步，最后一起报错。
+			results = append(results, out.Result)
+			if isAuthStatus(listErr) {
+				return reportOf(results), results, fmt.Errorf("%w（连续第 %d 次）：制品仓 %s 的包清单没有取到：%v",
+					ErrRegistryAuth, authFailuresInRow(st), slug, listErr)
+			}
+			listErrs = append(listErrs, fmt.Errorf("制品仓 %s 的包清单没有取到：%w", slug, listErr))
+			continue
+		}
 		written, unnamed := 0, 0
 		if len(out.Packages) > 0 {
 			var err error
@@ -205,6 +222,9 @@ func registry(ctx context.Context, cfg config.Config, sec config.Secrets, st *st
 		results = append(results, out.Result)
 		log.Info("制品仓同步", "registry", slug, "type", out.Result.Type, "pulled", out.Result.Pulled,
 			"written", out.Result.Written, "skipped", out.Result.Skipped, "ok", out.Result.OK())
+	}
+	if len(listErrs) > 0 {
+		return reportOf(results), results, errors.Join(listErrs...)
 	}
 
 	// 只采集给出的几个包：不扫整个仓库，不删除任何行。
@@ -325,6 +345,23 @@ func reportOf(results []cnb.Result) map[string]any {
 		"ok": ok, "total_pulled": totalPulled, "total_written": totalWritten,
 		"total_skipped": totalSkipped, "total_purged": totalPurged, "registries": regs,
 	}
+}
+
+// isAuthStatus 报告列包出的错误是不是接口回答了 401、403：令牌过期或者不正确。
+func isAuthStatus(err error) bool {
+	var se cnb.StatusError
+	return errors.As(err, &se) && (se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden)
+}
+
+// authFailuresInRow 数出连这一次在内，registry 连续有几次运行是因为制品仓的认证失败而停下的。
+// 前几次记在库里的运行记录里；这一次还没有记进去，所以加一。数不出来时按这一次是第一次处理。
+// 流水线的运行摘要里要写出同一个原因连续出现了几期（《制品采集-流水线运行与发布 设计》第 6 节）。
+func authFailuresInRow(st *store.Store) int {
+	n, err := st.ConsecutiveFailures("registry", ErrRegistryAuth.Error())
+	if err != nil {
+		return 1
+	}
+	return n + 1
 }
 
 // storeRegistry 把一个仓库同步到的内容写进自己的库。

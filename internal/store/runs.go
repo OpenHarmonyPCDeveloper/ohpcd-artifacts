@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -228,4 +229,46 @@ func (s *Store) LastRun(job string) (*RunRecord, error) {
 		return nil, err
 	}
 	return s.GetRun(id)
+}
+
+// LastOKEndedAt 取某一件事最近一次成功的运行结束的时刻（世界时，写法与 runs 表里相同）；没有成功的运行时返回空串。
+func (s *Store) LastOKEndedAt(job string) (string, error) {
+	var ended sql.NullString
+	err := s.db.QueryRow(`SELECT ended_at FROM runs WHERE job = ? AND status = ? ORDER BY ended_at DESC, rowid DESC LIMIT 1`,
+		job, StatusOK).Scan(&ended)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("取最近一次成功运行的时刻: %w", err)
+	}
+	return ended.String, nil
+}
+
+// ConsecutiveFailures 数某一件事最近连续有几次运行是以同一种错误失败的：从最近的一次运行往前数，
+// 失败而且错误以 errorPrefix 开头的算一次，遇到别的运行（成功的、因为别的原因失败的、中断的）就停。
+// 还没有结束的运行（正在进行的这一次）跳过不计。流水线用它写出「同一个原因连续出现了几次」。
+func (s *Store) ConsecutiveFailures(job, errorPrefix string) (int, error) {
+	rows, err := s.db.Query(`SELECT status, error FROM runs WHERE job = ? ORDER BY started_at DESC, rowid DESC LIMIT 1000`, job)
+	if err != nil {
+		return 0, fmt.Errorf("数连续失败的运行: %w", err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var status string
+		var errText sql.NullString
+		if err := rows.Scan(&status, &errText); err != nil {
+			return 0, fmt.Errorf("数连续失败的运行: %w", err)
+		}
+		if status == StatusRunning {
+			continue
+		}
+		if status == StatusFailed && strings.HasPrefix(errText.String, errorPrefix) {
+			n++
+			continue
+		}
+		break
+	}
+	return n, rows.Err()
 }

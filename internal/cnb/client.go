@@ -1,8 +1,9 @@
 // Package cnb 是 CNB 制品仓接口的客户端与同步逻辑，照平台后端现行代码的做法移植：
 // ECS/backend/gateway/services/cnb_registry_client.py 与 cnb_sync_service.py。
 //
-// 与现行代码相同：接口失败不中断整个同步，记一条日志并按空结果处理。
-// 与现行代码不同：遇到 429、5xx 或连不上时先重试几次（见 get），一次失败不再直接丢掉这一项。
+// 与现行代码相同：取包详情、取版本标签失败不中断整个同步，记一条日志并按空结果处理。
+// 与现行代码不同：遇到 429、5xx 或连不上时先重试几次（见 get），一次失败不再直接丢掉这一项；
+// 列包失败时这一个仓库这一轮不同步（见 ListAllPackagesStrict），不把「没有取到」当成「没有包」。
 package cnb
 
 import (
@@ -183,14 +184,19 @@ func decodeJSON(body []byte) (any, error) {
 func (c *Client) ListPackages(ctx context.Context, slug, typ string, page, pageSize int) (count int, results []map[string]any) {
 	count, results, err := c.listPackages(ctx, slug, typ, page, pageSize)
 	if err != nil {
-		if errors.Is(err, errUnsupportedType) {
-			c.log.Warn("制品仓：不支持的类型", "type", typ)
-		} else {
-			c.log.Warn("制品仓：列包失败", "registry", slug, "page", page, "err", err)
-		}
+		c.warnList(slug, typ, page, err)
 		return 0, nil
 	}
 	return count, results
+}
+
+// warnList 记一条列包失败的告警。
+func (c *Client) warnList(slug, typ string, page int, err error) {
+	if errors.Is(err, errUnsupportedType) {
+		c.log.Warn("制品仓：不支持的类型", "type", typ)
+		return
+	}
+	c.log.Warn("制品仓：列包失败", "registry", slug, "page", page, "err", err)
 }
 
 // ListPackagesStrict 与 ListPackages 取同一页，但失败时把错误返回给调用的地方。
@@ -234,16 +240,44 @@ func (c *Client) listPackages(ctx context.Context, slug, typ string, page, pageS
 	return 0, nil, nil
 }
 
-// ListAllPackages 翻页取一个仓库里的全部包。
+// ListAllPackages 翻页取一个仓库里的全部包。任何一页取不到时，这一页按空的处理：调用方拿到的是残缺的清单，
+// 或者什么也没有，分不出仓库里是真的没有包。要把取到的包写成数据的地方用 ListAllPackagesStrict。
 //
 // 与现行代码相同的几道保护：页数不超过 maxPages；第一页之后遇到空页，等 1 秒再取，最多重试 2 次；
 // 某页不足一页时，等 0.5 秒再取一次同一页，结果更长就用新结果继续翻页。
 func (c *Client) ListAllPackages(ctx context.Context, slug, typ string, maxPages int) []map[string]any {
+	all, _ := c.listAllPackages(ctx, slug, typ, maxPages, false)
+	return all
+}
+
+// ListAllPackagesStrict 与 ListAllPackages 取同样的几页，只是任何一页取不到时返回错误，不把「没有取到」当成「没有包」。
+// 第一页取不到、或者第一页以后的某一页重试后仍取不到，都算错：这时手里的清单是残缺的，调用方不能把它当成仓库里全部的包
+// （例如不能拿它去判断哪些行已经不在仓库里）。
+func (c *Client) ListAllPackagesStrict(ctx context.Context, slug, typ string, maxPages int) ([]map[string]any, error) {
+	return c.listAllPackages(ctx, slug, typ, maxPages, true)
+}
+
+func (c *Client) listAllPackages(ctx context.Context, slug, typ string, maxPages int, strict bool) ([]map[string]any, error) {
 	var all []map[string]any
 	seenPages := 0
 	ps := c.cfg.PageSize
+	// fetchPage 取第 n 页。strict 时取不到就返回错误；不然与 ListPackages 相同：记一条告警，按空的一页处理。
+	fetchPage := func(n int) ([]map[string]any, error) {
+		_, results, err := c.listPackages(ctx, slug, typ, n, ps)
+		if err != nil {
+			if strict {
+				return nil, err
+			}
+			c.warnList(slug, typ, n, err)
+			return nil, nil
+		}
+		return results, nil
+	}
 	for page := 1; page <= maxPages; page++ {
-		_, results := c.ListPackages(ctx, slug, typ, page, ps)
+		results, err := fetchPage(page)
+		if err != nil {
+			return nil, err
+		}
 		if len(results) == 0 {
 			if seenPages == 0 {
 				break
@@ -251,7 +285,10 @@ func (c *Client) ListAllPackages(ctx context.Context, slug, typ string, maxPages
 			ok := false
 			for range 2 {
 				c.cfg.Sleep(time.Second)
-				if _, results = c.ListPackages(ctx, slug, typ, page, ps); len(results) > 0 {
+				if results, err = fetchPage(page); err != nil {
+					return nil, err
+				}
+				if len(results) > 0 {
 					ok = true
 					break
 				}
@@ -262,7 +299,11 @@ func (c *Client) ListAllPackages(ctx context.Context, slug, typ string, maxPages
 		}
 		if len(results) < ps {
 			c.cfg.Sleep(500 * time.Millisecond)
-			if _, recheck := c.ListPackages(ctx, slug, typ, page, ps); len(recheck) > len(results) {
+			recheck, err := fetchPage(page)
+			if err != nil {
+				return nil, err
+			}
+			if len(recheck) > len(results) {
 				results = recheck
 			} else {
 				all = append(all, results...)
@@ -272,7 +313,7 @@ func (c *Client) ListAllPackages(ctx context.Context, slug, typ string, maxPages
 		all = append(all, results...)
 		seenPages++
 	}
-	return all
+	return all, nil
 }
 
 // GetPackageDetail 取一个包的详情。详情接口在应答外面套了一层 {<类型>: {...}}，这里去掉外层。失败时返回空。

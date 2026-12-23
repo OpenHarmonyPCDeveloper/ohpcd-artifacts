@@ -1,13 +1,17 @@
 # 正式的采集与发布：恢复状态，采集各个来源，存状态，生成数据包，发布到本仓库的 Release
 # （《制品采集-流水线运行与发布 设计》第 4.2 节、第 5 节、第 6 节）。
-# 现在写了「恢复状态」「准备环境」「存状态」「生成数据包」与「发布」几段；依次运行组件各个子命令的那一步还没有写
-# （下面标着「还没有写」的那一步），所以这个工作流现在运行起来会在那一步停下：不存状态，不生成数据包，也不发布。
-# 只用手动触发；定时的运行等采集那一段写好、手动运行成功一次以后再开（架构会话第 72 条）。
+# 只用手动触发；定时的运行等手动运行成功以后再开（第 4.1 节）。手动运行可以指定只运行哪几件事，不指定时按周期判断。
 # 仓库的默认权限是只读。只有「建 Release」的那一个作业另外要写权限，用来建 Release、上传附件、删除旧的 Release。
 # 同一时间只运行一个：后来的排队，不取消正在运行的那个。用到的动作都固定到完整的提交号。
 name: 采集并发布
 on:
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: 只运行这几件事（逗号分隔：registry、conan、support、brew）。不填时按周期判断，每一件事到了周期才运行
+        type: string
+        required: false
+        default: ""
 permissions:
   contents: read
 concurrency:
@@ -20,7 +24,8 @@ jobs:
   package:
     name: 生成数据包
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 采集可能很长：support 取 npm 的下载量时被限流，可能运行几个小时；冷启动的那一次还要重新取全部文件列表页。
+    timeout-minutes: 360
     outputs:
       tag: ${{ steps.package.outputs.tag }}
       publish: ${{ steps.decide.outputs.publish }}
@@ -109,12 +114,19 @@ jobs:
           bash .github/publish/env.sh conan-install "$RUNNER_TEMP/conan" .github/publish/requirements-conan.txt | tee -a "$GITHUB_STEP_SUMMARY"
           bash .github/publish/env.sh conan-remote "$RUNNER_TEMP/conan" "$RUNNER_TEMP/conan-home" ohpcd "$CONAN_REMOTE_URL" | tee -a "$GITHUB_STEP_SUMMARY"
           bash .github/publish/env.sh config "$RUNNER_TEMP/config.yaml" "$RUNNER_TEMP" "$RUNNER_TEMP/conan" | tee -a "$GITHUB_STEP_SUMMARY"
-      # 采集的第三步：依次运行组件的各个子命令，registry 的输出存成 $RUNNER_TEMP/out/registry.json。写好以后替换这一步。
-      # 运行组件时带上 CONAN_HOME=$RUNNER_TEMP/conan-home（组件列包以前先检查这个变量）。
-      - name: 采集（还没有写）
+      # 采集的第三步：依次运行组件的各个子命令（《设计》第 4.2 节第 4 步、第 10.1 节）。做法在 .github/publish/collect.sh 里：
+      # 按周期决定这一次运行哪几件（手动指定了几件时只运行这几件）；registry 的输出存成 $RUNNER_TEMP/out/registry.json。
+      # 运行组件时带着 CONAN_HOME（组件列包以前先检查这个变量）。制品仓的令牌只交给这一步，并且只交给用它的两件事。
+      # 制品仓的认证失败时（令牌没有配置、已过期或不正确）这一步不算失败，输出 token_failed=true：后面的步骤照常保存状态，
+      # 但不生成数据包、这一期不建 Release（《设计》第 6 节）。别的事失败时这一步以出错结束，这一次运行记为失败。
+      - name: 采集（依次运行组件的各个子命令）
+        id: collect
+        env:
+          CNB_REGISTRY_USER: cnb
+          CNB_REGISTRY_TOKEN: ${{ secrets.CNB_REGISTRY_TOKEN }}
+          CONAN_HOME: ${{ runner.temp }}/conan-home
         run: |
-          echo "采集那一段还没有写进这个工作流文件。这一次运行到这里停下：不存状态，不生成数据包，也不发布。"
-          exit 1
+          bash .github/publish/collect.sh run "$RUNNER_TEMP/bin/ohpcd-artifacts" "$RUNNER_TEMP" "$RUNNER_TEMP/config.yaml" "$GITHUB_OUTPUT" "${{ inputs.jobs }}" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: 定这一期的标签
         id: tag
         run: |
@@ -126,20 +138,21 @@ jobs:
         run: |
           bash .github/publish/state.sh save "$RUNNER_TEMP/data" "$RUNNER_TEMP/bin/ohpcd-artifacts" \
             "$RUNNER_TEMP/out/state.tar.gz" "${{ steps.tag.outputs.tag }}" "$GITHUB_RUN_ID" | tee -a "$GITHUB_STEP_SUMMARY"
+      # 制品仓的认证失败时不生成数据包：制品仓的数据还是上一期的，这样的数据包发出去会让人当成新的（《设计》第 6 节）。
       - name: 生成数据包并核对
         id: package
+        if: steps.collect.outputs.token_failed != 'true'
         env:
           TAG: ${{ steps.tag.outputs.tag }}
           COLD_START: ${{ steps.state.outputs.cold_start }}
         run: |
-          if [ ! -f "$RUNNER_TEMP/out/registry.json" ]; then
-            echo "采集那一段没有写出 registry 的输出，不生成数据包。"
-            exit 1
-          fi
           mkdir "$RUNNER_TEMP/out/package"
           args=(package --data-dir "$RUNNER_TEMP/data" --run-dir "$RUNNER_TEMP/run" \
-            --out-dir "$RUNNER_TEMP/out/package" --repository "$GITHUB_REPOSITORY" --tag "$TAG" \
-            --registry-report "$RUNNER_TEMP/out/registry.json" --state "$RUNNER_TEMP/out/state.tar.gz")
+            --out-dir "$RUNNER_TEMP/out/package" --repository "$GITHUB_REPOSITORY" --tag "$TAG" --state "$RUNNER_TEMP/out/state.tar.gz")
+          # registry 这一次运行了才带它的输出；没有运行时不带，说明文件里两张表都不允许删除。
+          if [ -f "$RUNNER_TEMP/out/registry.json" ]; then
+            args+=(--registry-report "$RUNNER_TEMP/out/registry.json")
+          fi
           if [ "$COLD_START" = "true" ]; then
             args+=(--cold-start)
           fi
@@ -153,9 +166,18 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      # 制品仓的认证失败时这一期不建 Release（《设计》第 6 节）：状态已经在前面存好、存进缓存，下一次运行照常。
       - name: 判断这一期要不要建 Release
         id: decide
         run: |
+          if [ "${{ steps.collect.outputs.token_failed }}" = "true" ]; then
+            {
+              echo "### 这一期要不要建 Release"
+              echo "这一期不建 Release：制品仓的包清单没有取到（令牌没有配置、已过期或不正确），制品仓的数据还是上一期的。更换令牌以后的下一次运行照常。"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           args=(release-decide --current "$RUNNER_TEMP/out/package/release.json")
           if [ -f "$RUNNER_TEMP/out/previous/release.json" ]; then
             args+=(--previous "$RUNNER_TEMP/out/previous/release.json")

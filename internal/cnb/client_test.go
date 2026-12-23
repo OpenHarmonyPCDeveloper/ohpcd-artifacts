@@ -3,6 +3,7 @@ package cnb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -15,19 +16,20 @@ import (
 
 // fakeCNB 是制品仓接口的替身：列包、包详情、版本标签三个接口。
 type fakeCNB struct {
-	pages   map[string][][]map[string]any // 仓库名 → 各页
-	recheck map[string][][]map[string]any // 仓库名 → 同一页第二次起取到的各页；没有就用 pages
-	details map[string]map[string]any     // 包名 → 详情里层的对象
-	tags    map[string][]map[string]any   // 包名 → 标签接口的全量标签
-	fail    map[string]bool               // 包名 → 详情返回 500
-	pageHit map[string]int                // 仓库名加页码 → 列包被调用的次数
+	pages    map[string][][]map[string]any // 仓库名 → 各页
+	recheck  map[string][][]map[string]any // 仓库名 → 同一页第二次起取到的各页；没有就用 pages
+	details  map[string]map[string]any     // 包名 → 详情里层的对象
+	tags     map[string][]map[string]any   // 包名 → 标签接口的全量标签
+	fail     map[string]bool               // 包名 → 详情返回 500
+	failPage map[string]int                // 仓库名 → 列包时每次都回答 500 的页码
+	pageHit  map[string]int                // 仓库名加页码 → 列包被调用的次数
 }
 
 func newFakeCNB() *fakeCNB {
 	return &fakeCNB{
 		pages: map[string][][]map[string]any{}, recheck: map[string][][]map[string]any{},
 		details: map[string]map[string]any{}, tags: map[string][]map[string]any{},
-		fail: map[string]bool{}, pageHit: map[string]int{},
+		fail: map[string]bool{}, failPage: map[string]int{}, pageHit: map[string]int{},
 	}
 }
 
@@ -56,6 +58,10 @@ func (f *fakeCNB) handler(w http.ResponseWriter, r *http.Request) {
 			fmt.Sscan(q.Get("page"), &page)
 			key := fmt.Sprintf("%s %d", slug, page)
 			f.pageHit[key]++
+			if f.failPage[slug] == page {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			pages := f.pages[slug]
 			if _, ok := f.recheck[slug]; ok && f.pageHit[key] >= 2 {
 				pages = f.recheck[slug]
@@ -176,7 +182,10 @@ func TestDetailAndTags(t *testing.T) {
 	cfg := testConfig(srv)
 	client := New(cfg, slog.New(slog.NewTextHandler(&strings.Builder{}, nil)))
 
-	out := SyncRegistry(context.Background(), client, cfg, "pypi", 2)
+	out, err := SyncRegistry(context.Background(), client, cfg, "pypi", 2)
+	if err != nil {
+		t.Fatalf("列包不该出错：%v", err)
+	}
 	if out.Result.Pulled != 3 || out.Result.Skipped != 1 {
 		t.Fatalf("结果 %+v：拉取要是 3、跳过要是 1", out.Result)
 	}
@@ -228,7 +237,10 @@ func TestSyncConan(t *testing.T) {
 	defer srv.Close()
 	cfg := testConfig(srv)
 	client := New(cfg, slog.New(slog.NewTextHandler(&strings.Builder{}, nil)))
-	out := SyncRegistry(context.Background(), client, cfg, "conan", 2)
+	out, err := SyncRegistry(context.Background(), client, cfg, "conan", 2)
+	if err != nil {
+		t.Fatalf("列包不该出错：%v", err)
+	}
 	if out.Result.Pulled != 2 || out.Result.Skipped != 1 {
 		t.Fatalf("结果 %+v", out.Result)
 	}
@@ -290,5 +302,65 @@ func TestListPackagesStrict(t *testing.T) {
 	}
 	if _, err := c.ListPackagesStrict(context.Background(), "pypi", "nope", 1, 100); err == nil {
 		t.Error("不支持的类型也是错误")
+	}
+}
+
+// 列包失败不能当成「仓库里没有包」。接口回答 401（令牌过期或不正确）时：严格的取法返回带状态码的错误，
+// SyncRegistry 的结果里不带有任何包、写明列包失败；ListAllPackages 照旧返回空（它只给不把结果写成数据的地方用）。
+func TestSyncRegistryListingUnauthorized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	cfg := testConfig(srv)
+	c := New(cfg, slog.New(slog.NewTextHandler(&strings.Builder{}, nil)))
+	out, err := SyncRegistry(context.Background(), c, cfg, "pypi", 2)
+	var se StatusError
+	if err == nil || !errors.As(err, &se) || se.Code != http.StatusUnauthorized {
+		t.Fatalf("列包回答 401 时应当返回带状态码的错误，得到 %v", err)
+	}
+	if out.Result.Pulled != 0 || len(out.Packages) != 0 || !strings.HasPrefix(out.Result.Error, "list failed: ") {
+		t.Errorf("结果里不该带有包，并且要写明列包失败：%+v，带了 %d 个包", out.Result, len(out.Packages))
+	}
+	if got := c.ListAllPackages(context.Background(), "pypi", "pypi", 400); got != nil {
+		t.Errorf("ListAllPackages 照旧返回空，得到 %v", got)
+	}
+}
+
+// 翻页到一半某一页取不到：严格的取法在重试用完以后返回错误，不交出手里残缺的清单；
+// 不严格的取法照旧把这一页当成空的，交出前面的页。
+func TestListAllPackagesStrictStopsAtFailedPage(t *testing.T) {
+	f := newFakeCNB()
+	f.pages["pypi"] = [][]map[string]any{items("a", "b"), items("c", "d"), items("e")}
+	srv := httptest.NewServer(http.HandlerFunc(f.handler))
+	defer srv.Close()
+	cfg := testConfig(srv)
+	cfg.PageSize = 2
+	client := New(cfg, slog.New(slog.NewTextHandler(&strings.Builder{}, nil)))
+
+	// 都取得到时，两种取法的结果相同。
+	strict, err := client.ListAllPackagesStrict(context.Background(), "pypi", "pypi", 400)
+	if err != nil || len(strict) != 5 {
+		t.Fatalf("都取得到时严格的取法应给出 5 个包：%v，%d 个", err, len(strict))
+	}
+	if loose := client.ListAllPackages(context.Background(), "pypi", "pypi", 400); len(loose) != 5 {
+		t.Fatalf("不严格的取法应给出 5 个包，得到 %d 个", len(loose))
+	}
+
+	// 第 2 页每次都回答 500。
+	f.failPage["pypi"] = 2
+	before := f.pageHit["pypi 2"]
+	got, err := client.ListAllPackagesStrict(context.Background(), "pypi", "pypi", 400)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("某一页重试后仍取不到时应当返回错误，得到 %v", err)
+	}
+	if got != nil {
+		t.Errorf("出错时不该交出残缺的清单，得到 %v", got)
+	}
+	if tries := f.pageHit["pypi 2"] - before; tries != maxAttempts {
+		t.Errorf("第 2 页应试满 %d 次才放弃，试了 %d 次", maxAttempts, tries)
+	}
+	if loose := client.ListAllPackages(context.Background(), "pypi", "pypi", 400); len(loose) != 2 {
+		t.Errorf("不严格的取法照旧把取不到的一页当成空的，应给出前面的 2 个包，得到 %d 个", len(loose))
 	}
 }

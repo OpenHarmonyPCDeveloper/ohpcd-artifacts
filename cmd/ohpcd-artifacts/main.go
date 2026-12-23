@@ -40,6 +40,10 @@
 //	    读一个状态包的说明文件：表结构版本号、存状态的时刻、标签、运行编号、各个文件的名字与摘要。
 //	ohpcd-artifacts state schema-version
 //	    打印这个程序认识的表结构版本号（流水线用它组成状态缓存的键）。
+//	ohpcd-artifacts due [--jobs registry,conan,support,brew] [--write <文件>]
+//	    按周期判断这一次运行要运行哪几件事（给流水线用）：每一件事上一次成功的时间加它的周期到了才再运行；
+//	    手动给出了 --jobs 时只运行这几件事、不看周期；组件的库里还没有成功的记录时全部运行。
+//	    --write 把要运行的几件事写进文件，一行一个。只读组件自己的库，不加锁、不记运行。
 //	ohpcd-artifacts python-load --out-dir <目录>
 //	    从组件自己的库生成把 Python 两张表装进一个平台数据库用的文件：装载、核对、撤回三个脚本，清单，
 //	    wheel 文件的清单。只读组件自己的库，不连数据库。装载与撤回脚本用 psql 执行时要带 -v target=production（或演练用的
@@ -106,6 +110,7 @@ func main() {
 	var outDir, tag, repository, registryReport string
 	var coldStart bool
 	var stateOut, stateIn, stateRunID, expectTag string
+	var dueWrite string
 	switch job {
 	case "package":
 		fs.StringVar(&outDir, "out-dir", "", "数据包写到的目录（还不存在，或者是空目录）")
@@ -132,6 +137,9 @@ func main() {
 			usage()
 			os.Exit(2)
 		}
+	case "due":
+		fs.StringVar(&only, "jobs", "", "只运行这几件事，逗号分隔（registry、conan、support、brew）；不给时按周期判断")
+		fs.StringVar(&dueWrite, "write", "", "把这一次要运行的几件事写进这个文件，一行一个")
 	case "registry":
 		fs.StringVar(&only, "only", "", "只处理这些项，逗号分隔：仓库名（如 pypi）或「仓库名/包名」（如 pypi/numpy）")
 		fs.BoolVar(&skipFiles, "skip-files", false, "不取文件列表页")
@@ -197,6 +205,20 @@ func main() {
 			printErr("registry", err)
 		}
 		os.Exit(jobs.ExitCode(err))
+	case "due":
+		var chosen []string
+		for _, s := range strings.Split(only, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				chosen = append(chosen, s)
+			}
+		}
+		started := time.Now()
+		report, err := jobs.RunDue(paths, jobs.DueOptions{Jobs: chosen, Write: dueWrite})
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			printErr("due", err)
+			os.Exit(1)
+		}
 	case "support":
 		only = strings.TrimSpace(strings.ToLower(only))
 		if only != "" && only != "python" && only != "npm" {
@@ -348,6 +370,7 @@ func usage() {
              （--out-dir <目录> --repository <组织/仓库>；不连平台的数据库；--state <文件> 时另带状态附件）
   state      save --out <文件>：把数据目录里的状态存成状态包；restore --in <文件>：把状态包取回空的数据目录；
              info --in <文件>：读状态包的说明文件；schema-version：打印这个程序认识的表结构版本号
+  due        按周期判断这一次运行要运行哪几件事（--jobs 只看这几件事；--write <文件> 把结果写进文件，一行一个）
   python-load 从自己的库生成把 Python 两张表装进平台数据库用的文件：装载、核对、撤回三个脚本与清单
              （--out-dir <目录>；不连平台的数据库）
   python-reload 平台的表里已经有数据时用：生成同名的五个文件，装载脚本只插入平台里没有的行，并更新已有的行的
@@ -358,6 +381,6 @@ func usage() {
   --data-dir <目录>   数据目录（默认 /var/lib/ohpcd-artifacts）
   --run-dir <目录>    运行时文件的目录（默认 /run/ohpcd-artifacts）
 
-退出码：0 成功；1 出错；2 用法不对；3 这件事已有运行在进行。
+退出码：0 成功；1 出错；2 用法不对；3 这件事已有运行在进行；4 制品仓的认证失败（registry：令牌没有配置，或者已过期、不正确）。
 `)
 }
