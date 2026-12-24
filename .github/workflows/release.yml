@@ -47,20 +47,22 @@ jobs:
         run: |
           if [ "$EVENT" = push ]; then
             version="$TAG"
-            if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            if ! grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<<"$version"; then
               echo "标签 $version 的写法不对：应是 v 加三段数字，如 v0.1.0（后面可以带 -beta.1 这样的预发布名）。" >&2
               exit 1
             fi
           else
             version="${VERSION_INPUT:-dev}"
-            if ! printf '%s' "$version" | grep -Eq '^[0-9A-Za-z.+-]+$'; then
+            if ! grep -Eq '^[0-9A-Za-z.+-]+$' <<<"$version"; then
               echo "版本里只能有数字、字母、点、加号与连字符：$version" >&2
               exit 1
             fi
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          echo "epoch=$(git log -1 --format=%ct "$COMMIT")" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "commit=$COMMIT"
+            echo "epoch=$(git log -1 --format=%ct "$COMMIT")"
+          } >> "$GITHUB_OUTPUT"
       - name: 编译四个平台的程序包并写校验文件
         env:
           SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.epoch }}
@@ -117,14 +119,11 @@ jobs:
           TAG: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
         run: |
+          # 正文的说明部分在 .github/release/notes.md（中英文），前后各加上版本与对应的提交。
           {
             echo "ohpcd-artifacts $TAG"
             echo
-            echo '四个平台的程序包（每个包里是程序 `ohpcd-artifacts`、`LICENSE` 与 `NOTICE`）与校验文件 `SHA256SUMS`。'
-            echo '下载以后先核对：`sha256sum -c SHA256SUMS`。下载、设置与运行的做法见 README 的「下载现成的程序」一节。'
-            echo
-            echo 'Program packages for four platforms (each holds the program `ohpcd-artifacts`, `LICENSE` and `NOTICE`) and the checksum file `SHA256SUMS`.'
-            echo 'Verify after downloading: `sha256sum -c SHA256SUMS`. For downloading, setting up and running, see the section on downloading the prebuilt program in the README.'
+            cat .github/release/notes.md
             echo
             echo "对应的提交（commit）：$COMMIT"
           } > "$RUNNER_TEMP/notes.md"
