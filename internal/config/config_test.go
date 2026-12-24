@@ -8,6 +8,30 @@ import (
 	"testing"
 )
 
+// 凭据都从环境变量读，GITHUB_API_TOKEN 也在里面：组件启动时把它登记进 redact，存状态时也按它检查状态文件里有没有出现令牌。
+func TestSecretsFromEnvIncludesGitHubToken(t *testing.T) {
+	t.Setenv("GITHUB_API_TOKEN", "test-gh-0123456789")
+	t.Setenv("CNB_REGISTRY_TOKEN", "t-cnb")
+	sec := SecretsFromEnv()
+	if sec.GitHubToken != "test-gh-0123456789" || sec.RegistryToken != "t-cnb" {
+		t.Error("没有从环境变量读到 GITHUB_API_TOKEN 与 CNB_REGISTRY_TOKEN")
+	}
+	listed := map[string]bool{}
+	for _, kv := range sec.Credentials() {
+		listed[kv[0]] = true
+	}
+	for _, name := range []string{"GITHUB_API_TOKEN", "CNB_REGISTRY_TOKEN", "CNB_REGISTRY_USER"} {
+		if !listed[name] {
+			t.Errorf("凭据的清单里应有 %s：%v", name, listed)
+		}
+	}
+	for _, name := range []string{"CNB_PURGE_REGISTRIES", "DISCOVERY_FINGERPRINTS_PATH"} {
+		if listed[name] {
+			t.Errorf("不是凭据的 %s 不应在清单里：%v", name, listed)
+		}
+	}
+}
+
 // platform.tables：没有写时这件事涉及的表都写；写了时只写列出的表，表名不分大小写、去掉首尾空白、合并重复的、忽略空项。
 func TestPlatformTables(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")

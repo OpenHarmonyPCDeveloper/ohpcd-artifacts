@@ -40,6 +40,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		Uses string            `yaml:"uses"`
 		Run  string            `yaml:"run"`
 		Env  map[string]string `yaml:"env"`
+		With map[string]string `yaml:"with"`
 	}
 	type job struct {
 		Permissions map[string]string `yaml:"permissions"`
@@ -123,6 +124,24 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		at("采集") < at("存状态") && at("存状态") < at("生成数据包") && at("生成数据包") < at("判断") &&
 		at("把状态存进缓存") == len(order)-1) {
 		t.Errorf("步骤的次序不对：%v", order)
+	}
+	// 取缓存与存缓存写的是同一个路径：actions/cache 按存的时候的绝对路径把文件放回去，两边不同时取回来的文件
+	// 不在「恢复状态」那一步找的目录里，每一次运行都会按冷启动处理（2026-12-24 实际运行时遇到）。
+	restorePath, savePath := byName("package", "取缓存里的状态").With["path"], byName("package", "把状态存进缓存").With["path"]
+	if restorePath == "" || restorePath != savePath {
+		t.Errorf("取缓存与存缓存应写同一个路径：取 %q，存 %q", restorePath, savePath)
+	}
+	if rel := strings.TrimPrefix(savePath, "${{ runner.temp }}"); !strings.Contains(byName("package", "恢复状态").Run, "-s \"$RUNNER_TEMP"+rel+"\"") {
+		t.Errorf("「恢复状态」那一步应在取缓存的路径（%s）上找缓存里的状态", savePath)
+	}
+	// 制品仓的令牌只交给 registry 与 support（collect.sh 核对）；GITHUB_API_TOKEN 只交给采集那一步，权限仍是只读。
+	if collect := byName("package", "采集").Env; collect["GITHUB_API_TOKEN"] != "${{ github.token }}" || collect["CNB_REGISTRY_TOKEN"] != "${{ secrets.CNB_REGISTRY_TOKEN }}" {
+		t.Errorf("采集那一步应带 GITHUB_API_TOKEN 与制品仓的令牌：%v", collect)
+	}
+	for _, s := range wf.Jobs["package"].Steps {
+		if s.ID != "collect" && s.Env["GITHUB_API_TOKEN"] != "" {
+			t.Errorf("「%s」这一步不该带 GITHUB_API_TOKEN", s.Name)
+		}
 	}
 
 	work := t.TempDir()
@@ -265,13 +284,14 @@ func TestPublishWorkflowSteps(t *testing.T) {
 			switch {
 			case strings.HasPrefix(s.Name, "编程序"):
 			case strings.HasPrefix(s.Name, "取缓存里的状态"):
-				// 动作不跑：取到了缓存里的状态时，把它放到动作会放的文件上。
+				// 动作不跑：取到了缓存里的状态时，照动作的做法把它放回存的时候的路径（这一步写的路径与存的相同）。
 				if cacheHit {
+					target := filepath.Join(work, "runner-temp", filepath.FromSlash(strings.TrimPrefix(resolve(s.With["path"]), temp)))
 					if b, err := os.ReadFile(cached); err == nil {
-						if err := os.MkdirAll(filepath.Join(work, "runner-temp", "cache"), 0o755); err != nil {
+						if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 							t.Fatal(err)
 						}
-						if err := os.WriteFile(filepath.Join(work, "runner-temp", "cache", "state.tar.gz"), b, 0o644); err != nil {
+						if err := os.WriteFile(target, b, 0o644); err != nil {
 							t.Fatal(err)
 						}
 					}

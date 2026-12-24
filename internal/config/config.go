@@ -271,6 +271,7 @@ type Secrets struct {
 	BrewJWSPrivateKey string // BREW_JWS_PRIVATE_KEY
 	FingerprintsPath  string // DISCOVERY_FINGERPRINTS_PATH：不是凭据，但只在环境里给
 	ControlToken      string // OHPCD_ARTIFACTS_CONTROL_TOKEN
+	GitHubToken       string // GITHUB_API_TOKEN：流水线里由 Actions 提供。support 列「无需适配清单」的目录时访问 GitHub 的接口用它，只发给设置里的那一个主机
 }
 
 // SecretsFromEnv 从环境变量读凭据。
@@ -284,6 +285,7 @@ func SecretsFromEnv() Secrets {
 		BrewJWSPrivateKey: os.Getenv("BREW_JWS_PRIVATE_KEY"),
 		FingerprintsPath:  os.Getenv("DISCOVERY_FINGERPRINTS_PATH"),
 		ControlToken:      os.Getenv("OHPCD_ARTIFACTS_CONTROL_TOKEN"),
+		GitHubToken:       os.Getenv("GITHUB_API_TOKEN"),
 	}
 }
 
@@ -297,6 +299,7 @@ func (s Secrets) Credentials() [][2]string {
 		{"OHPCD_ARTIFACTS_CONTROL_TOKEN", s.ControlToken},
 		{"BREW_JWS_PRIVATE_KEY", s.BrewJWSPrivateKey},
 		{"CNB_REGISTRY_USER", s.RegistryUser},
+		{"GITHUB_API_TOKEN", s.GitHubToken},
 	}
 }
 

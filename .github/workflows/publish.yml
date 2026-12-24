@@ -54,11 +54,13 @@ jobs:
             echo "prefix=artifacts-state-linux-${version}-"
             echo "key=artifacts-state-linux-${version}-${GITHUB_RUN_ID}"
           } >> "$GITHUB_OUTPUT"
+      # 取与存用同一个路径（out/state.tar.gz）：actions/cache 按存的时候的绝对路径把文件放回去，
+      # 两边写的路径不同时文件落在存的时候的目录里，脚本在另一个目录里找不到它（2026-12-24 实际运行时遇到）。
       - name: 取缓存里的状态
         id: state-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/cache/state.tar.gz
+          path: ${{ runner.temp }}/out/state.tar.gz
           key: ${{ steps.state-key.outputs.key }}
           restore-keys: ${{ steps.state-key.outputs.prefix }}
       # 上一期的三个文件：说明文件、校验文件与状态附件（较早的 Release 没有状态附件）。
@@ -107,7 +109,8 @@ jobs:
         id: state
         run: |
           cache="-"
-          if [ -s "$RUNNER_TEMP/cache/state.tar.gz" ]; then cache="$RUNNER_TEMP/cache/state.tar.gz"; fi
+          # 缓存里的状态与存状态时用同一个文件；这一次走到「存状态」时它被换成这一次的状态。
+          if [ -s "$RUNNER_TEMP/out/state.tar.gz" ]; then cache="$RUNNER_TEMP/out/state.tar.gz"; fi
           previous="-"
           if [ -d "$RUNNER_TEMP/out/previous" ]; then previous="$RUNNER_TEMP/out/previous"; fi
           tag="${{ steps.previous.outputs.tag }}"
@@ -129,6 +132,8 @@ jobs:
       # 它先判断这一次运行哪几件：手动运行指定了几件时只运行这几件，没有指定时全部运行；定时的运行按周期判断（第 10.1 节）；
       # 再依次运行，registry 的输出存成 $RUNNER_TEMP/out/registry.json。
       # 运行组件时带着 CONAN_HOME（组件列包以前先检查这个变量）。制品仓的令牌只交给这一步，并且只交给用它的两件事。
+      # GitHub 自动提供的令牌（这里叫 GITHUB_API_TOKEN，组件认这个名字）也交给这一步，只交给 support：它列「无需适配清单」的目录
+      # 要访问 GitHub 的接口，不带令牌时按运行机的出口地址计限额（每小时 60 次，出口地址多人共用），带令牌时按仓库计（每小时 1,000 次）。
       # 制品仓的认证失败时（令牌没有配置、已过期或不正确）这一步不算失败，输出 token_failed=true：后面的步骤照常保存状态，
       # 但不生成数据包、这一期不建 Release（《设计》第 6 节）。别的事失败时这一步以出错结束，这一次运行记为失败。
       - name: 采集（依次运行组件的各个子命令）
@@ -136,6 +141,7 @@ jobs:
         env:
           CNB_REGISTRY_USER: cnb
           CNB_REGISTRY_TOKEN: ${{ secrets.CNB_REGISTRY_TOKEN }}
+          GITHUB_API_TOKEN: ${{ github.token }}
           CONAN_HOME: ${{ runner.temp }}/conan-home
         run: |
           # 最后一个参数：手动运行时是输入 jobs（不填时全部运行）；定时的运行写成「-」，按周期判断。

@@ -55,6 +55,7 @@ PUBLIC_SOURCES = [
     ]),
     ("无需适配清单 — ohos-ports/ohos-compatible-packages（GitHub，MIT）", [
         "不需要适配的 npm 包名与版本（jsonl）",
+        "目录列表经 GitHub 的接口取（带 GITHUB_API_TOKEN）",
     ]),
     ("npm 公开登记簿 — registry.npmjs.org、api.npmjs.org", [
         "搜索 @ohos-ports 下的适配包（名字、版本、发布时间）；每个包的月下载量",
@@ -123,6 +124,7 @@ CONF_LINES = [
     "凭据只从环境变量读，不写进任何文件。CNB_REGISTRY_TOKEN（用户名固定是 cnb）：registry 与 support 的热门制品统计读制品仓时用。",
     "OHPCD_DB_URL：写平台的表、比对时用；OHPCD_GIT_PUSH_TOKEN、BREW_JWS_PRIVATE_KEY：export 推送与签名时用。",
     "OHPCD_ARTIFACTS_CONTROL_TOKEN：控制接口；流水线另用 GitHub 自动提供的 GITHUB_TOKEN 建 Release。",
+    "GITHUB_API_TOKEN（流水线里由 Actions 提供）：support 列无需适配清单的目录时读 GitHub 的接口用。",
 ]
 
 # 三、流水线
@@ -132,7 +134,7 @@ STEPS = [
     ("1  取源码、编程序", ["编出 ohpcd-artifacts 与 contractcheck。"]),
     ("2  恢复状态", ["先试 Actions 缓存，再试上一期 Release 里的状态附件；都没有就按冷启动处理。"]),
     ("3  准备环境", ["按带摘要的清单装固定版本的 Conan 2；登记制品仓（不登录）；写流水线用的设置文件。"]),
-    ("4  采集", ["collect.sh 先用 due 判断要运行哪几件事，再依次运行左边的四件事；制品仓令牌只交给 registry 与 support。"]),
+    ("4  采集", ["collect.sh 先用 due 判断要运行哪几件事，再依次运行左边的四件事；制品仓令牌只交给 registry 与 support，GITHUB_API_TOKEN 只交给 support。"]),
     ("5  存状态", ["把组件的库与数据目录顶层的文件存成这一期的状态附件 state.tar.gz。"]),
     ("6  生成数据包并核对", ["package 生成 13 个附件、release.json、SHA256SUMS；contractcheck check-release 逐个核对。"]),
     ("7  判断这一期要不要建 Release", ["平台各表的主数据与上一期不同才建；没有变化时，距上一期满 6 小时也建一期。"]),
