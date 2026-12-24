@@ -167,6 +167,7 @@ ohpcd-artifacts serve
 | 环境变量 | 哪些子命令用 | 内容 |
 |---|---|---|
 | `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN` | `registry`、`support`、`serve` | 制品仓的认证。令牌没有配置，或者接口回答 401、403（令牌已过期或不正确）时，`registry` 这件事以 4 退出，出错信息里写明连这是第几次 |
+| `GITHUB_API_TOKEN` | `support` | 访问 GitHub 的接口（列「无需适配清单」的目录）时带的令牌，只发给设置里 `support.gh_contents_url` 的那一个主机。流水线里由 Actions 自动提供（值取 GitHub 自动给的令牌）；不设置时匿名访问，按出口地址计限额（每小时 60 次，运行机的出口地址多人共用） |
 | `CNB_PURGE_REGISTRIES` | `registry`、`serve` | 逗号分隔的仓库名；写了就覆盖设置里的 `registry.purge_registries` |
 | `OHPCD_DB_URL` | `compare`、`seed-adapted`；设置里 `platform.write` 为真时的 `registry`、`support`、`conan` | 平台数据库的连接串。`compare`、`seed-adapted` 只读；`platform.write` 为真时组件用它写平台的表。没有设置时 `compare`、`seed-adapted` 出错，`platform.write` 为真时这三件事出错并说明原因。`python-load`、`python-reload` 不连数据库，不用它 |
 | `OHPCD_GIT_PUSH_TOKEN` | `export` | 推送 `data` 分支的令牌；git 的凭据助手从这里取。仓库地址是 `http…` 而令牌没有配置时，这一次不推送并报错 |
@@ -397,10 +398,10 @@ ohpcd-artifacts serve
 
 - 标签是 `catalog-<世界时的日期与时分>`，与 `package` 的 `--tag` 不给时的写法相同。
 - 仓库里还没有 Release，或者这一期的主数据与上一期不同，才建 Release；主数据没有变化时，距上一期满 6 小时才再建一期。不建时「建 Release」的作业不运行，运行记录的摘要里写明原因。
-- 状态（组件自己的库与数据目录最上一层的那几个文件）有两个来处：Actions 的缓存（每一次成功的运行结束时都存，建没建 Release 都一样；键是 `artifacts-state-linux-<表结构的版本号>-<运行编号>`，只按表结构的版本号匹配、取最近存的一份）与上一期 Release 里的状态附件 `state.tar.gz`（保底）。先试缓存，缓存里没有或核对不过，再试上一期 Release；两个都没有时按冷启动处理（`package` 带 `--cold-start`）。缓存里的状态核对不过时丢开它；上一期 Release 里的状态附件核对不过时这一次运行停下、不按冷启动处理（已发布的 Release 里有损坏的东西）。恢复状态与存状态的做法在 `.github/publish/state.sh` 里，实际的活在组件程序的 `state restore`、`state save` 里。
+- 状态（组件自己的库与数据目录最上一层的那几个文件）有两个来处：Actions 的缓存（每一次成功的运行结束时都存，建没建 Release 都一样；键是 `artifacts-state-linux-<表结构的版本号>-<运行编号>`，只按表结构的版本号匹配、取最近存的一份；取缓存与存缓存写同一个路径，因为 `actions/cache` 按存的时候的绝对路径把文件放回去）与上一期 Release 里的状态附件 `state.tar.gz`（保底）。先试缓存，缓存里没有或核对不过，再试上一期 Release；两个都没有时按冷启动处理（`package` 带 `--cold-start`）。缓存里的状态核对不过时丢开它；上一期 Release 里的状态附件核对不过时这一次运行停下、不按冷启动处理（已发布的 Release 里有损坏的东西）。恢复状态与存状态的做法在 `.github/publish/state.sh` 里，实际的活在组件程序的 `state restore`、`state save` 里。
 - 上一期 Release 里的状态附件核对不过时，这一次运行在「取上一期」那一步停下：运行记录里写明是哪一期的标签、哪一道核对没有过（只有文件名与字节数，不写出文件里的内容），这一次不发布任何东西，也不更新缓存。以后每一次运行都在同一步停下，直到人把这一期损坏的 Release 删掉（连同它的标签）。删掉以后的下一次运行取它以前的那一期；缓存里有可用的状态时先用缓存里的；以前的 Release 也没有时按冷启动处理。
 - 准备环境的做法在 `.github/publish/env.sh` 里，分三段。`conan-install` 在运行机的临时目录里建一个虚拟环境，只按 `.github/publish/requirements-conan.txt` 装 Conan 2：清单里每个包（Conan 与它依赖的 14 个包）的版本和这一个版本全部 wheel 的 SHA-256 都写明，pip 带上 `--require-hashes` 逐个核对，对不上就不装；只装 wheel、只从 PyPI 取；装完核对 `conan --version` 报的版本与清单里写的相同，不同时停下。`conan-remote` 在 Conan 的配置目录（`CONAN_HOME`）里登记制品仓，不登录（`conan list` 用的搜索接口匿名可用）；已有同名、同地址的条目时不改。`config` 写出流水线用的设置文件：不写平台的数据库、不推送，Conan 的程序与 brew 配方仓库检出的位置指向运行机的临时目录，其余的项取组件的默认值。brew 配方仓库由组件的 `brew` 子命令运行时自己检出，工作流不另外克隆。
-- 采集的做法在 `.github/publish/collect.sh` 里。它先让组件判断这一次要运行哪几件事（`ohpcd-artifacts due`）：手动运行指定了几件时只运行这几件，没有指定时全部运行；定时的运行按周期判断——每一件事上一次成功的时间加它的周期到了才运行（`registry`、`conan` 各 6 小时，`support` 24 小时，`brew` 1 小时）。组件的库里还没有成功的记录时全部运行。然后依次运行 `registry`、`conan`、`support`、`brew`，每件事带着 `CONAN_HOME`、设置文件、数据目录与运行目录；制品仓的令牌只交给 `registry` 与 `support`。`registry` 的报告存起来，生成数据包时用它判断两张表允不允许删除；这一次没有运行 `registry` 时两张表都不允许删除。
+- 采集的做法在 `.github/publish/collect.sh` 里。它先让组件判断这一次要运行哪几件事（`ohpcd-artifacts due`）：手动运行指定了几件时只运行这几件，没有指定时全部运行；定时的运行按周期判断——每一件事上一次成功的时间加它的周期到了才运行（`registry`、`conan` 各 6 小时，`support` 24 小时，`brew` 1 小时）。组件的库里还没有成功的记录时全部运行。然后依次运行 `registry`、`conan`、`support`、`brew`，每件事带着 `CONAN_HOME`、设置文件、数据目录与运行目录；制品仓的令牌只交给 `registry` 与 `support`；GitHub 自动提供的令牌只交给 `support`（环境变量 `GITHUB_API_TOKEN`；它列「无需适配清单」的目录时访问 GitHub 的接口）。某一件事失败时，它日志的最后 30 行写进运行记录的摘要与运行日志，看得出是哪一步、什么错（组件写日志时已经遮盖凭据）。`registry` 的报告存起来，生成数据包时用它判断两张表允不允许删除；这一次没有运行 `registry` 时两张表都不允许删除。
 - 制品仓的认证失败时（令牌没有配置，或者已经过期、不正确：`registry` 以 4 退出），这一件事停下并写明连这是第几次，其余几件照常运行；这一次不生成数据包、不建 Release，状态照常保存。别的事失败时这一次运行记为失败。
 - 「生成数据包」作业的时限是 360 分钟：`support` 取 npm 的下载量时可能运行几个小时。
 - `release.sh` 依次做：再核对一遍数据包；列出 Release，删掉上一次留下的草稿；仓库里已经有同一标签的 Release 时停下（标签只写到分钟，同一分钟里不发布两期）；建草稿并上传 `release.json`、`SHA256SUMS` 与 `platform/` 下的全部附件（数据包里带有状态附件 `state.tar.gz` 时也上传它）；把草稿里的附件下载回来，`release-restore` 放回目录，`check-release` 逐个核对；核对通过才发布，并标成最新的一期；删除保留期（14 天）以前的 Release。
@@ -408,7 +409,7 @@ ohpcd-artifacts serve
 - 同一个 Release 里全部附件不带目录的名字互不相同：生成数据包以后 `check-release` 核对；发布以前把附件下载回来、放回目录时再核对（两个附件的名字相同时 `release-restore` 拒绝放回，`check-release` 也不通过）。
 - 删除旧的 Release 只在发布以后做：不删最新的一期与上一期，只删标签以 `catalog-` 开头的（连同标签），别的标签不碰。删失败不影响这一次发布，在日志里写明，下一次发布以后再删。
 - 核对不过时不发布：这一次运行记为失败，草稿留给下一次运行删除。
-- 权限：工作流的默认权限是只读，只有「建 Release」的作业有 `contents: write`，用在建 Release、上传附件、删除 Release 上；用的是流水线自带的 `GITHUB_TOKEN`。取源码时不把令牌留在检出的目录里。用到的动作（取源码、缓存的取与存、上传与取回数据包）都固定到完整的提交号。
+- 权限：工作流的默认权限是只读，只有「建 Release」的作业有 `contents: write`，用在建 Release、上传附件、删除 Release 上；用的是流水线自带的 `GITHUB_TOKEN`。采集那一步也带着它（环境变量 `GITHUB_API_TOKEN`），只交给 `support`，用来读 GitHub 的接口。取源码时不把令牌留在检出的目录里。用到的动作（取源码、缓存的取与存、上传与取回数据包）都固定到完整的提交号。
 - 同一时间只运行一个：后来的排队，不取消正在运行的那个。
 
 ## 测试
@@ -452,7 +453,7 @@ go run ./tools/mksamples  # 重新生成 testdata/samples
 - 准备环境（`internal/release`）：`env.sh` 配一个假的 `python3`（建虚拟环境时放假的 pip 与 conan）跑一遍——只按带摘要的清单装、装上的版本与清单不同时停下、pip 装不上时停下并写出它的输出、登记制品仓时新登记、地址相同不改、地址不同改掉、写出的设置文件组件读得懂（`TestEnvScript`）；带摘要的清单里每个包的版本写明、至少一条 SHA-256、包就是那 15 个（`TestConanRequirementsFile`）。
 - 文档（`internal/repocheck`）：每一份中文文档都有对应的英文文档，标题数与表格行数相同（`TestDocsBilingual`）；文档里提到代码仓库时 GitHub 与 AtomGit 两个地址一起写（`TestDocsRepositoryLinks`）；文档里的相对链接都指向存在的文件（`TestDocsLinks`）。
 - 工作流文件（`internal/release`）：`.github/workflows` 里每一个工作流文件用到的动作都固定到完整的提交号、默认权限是只读、没有回车符（`TestWorkflowFilesArePinnedAndReadOnly`）。
-- 采集那一步（`internal/release`）：`collect.sh` 配一个假的组件程序跑一遍——先按周期判断再依次运行、手动运行没有指定时全部运行、令牌只交给 `registry` 与 `support`、每件事带着哪些目录、手动指定的几件交给 `due`、制品仓的认证失败时不算失败并写出 `token_failed=true`、别的失败时立刻停下、热门制品统计没有写不算失败、都没有到周期时什么都不运行、没有 `CONAN_HOME` 或设置文件时停下（`TestCollectScript`）。`TestPublishWorkflowSteps` 里另有「令牌不可用」的一轮：不生成数据包、不建 Release，状态照常保存并存进缓存。
+- 采集那一步（`internal/release`）：`collect.sh` 配一个假的组件程序跑一遍——先按周期判断再依次运行、手动运行没有指定时全部运行、制品仓的令牌只交给 `registry` 与 `support`、`GITHUB_API_TOKEN` 只交给 `support`、每件事带着哪些目录、手动指定的几件交给 `due`、制品仓的认证失败时不算失败并写出 `token_failed=true`、别的失败时立刻停下并写出这件事日志的最后 30 行、热门制品统计没有写不算失败、都没有到周期时什么都不运行、没有 `CONAN_HOME` 或设置文件时停下（`TestCollectScript`）。`TestPublishWorkflowSteps` 里另有「令牌不可用」的一轮：不生成数据包、不建 Release，状态照常保存并存进缓存。
 - 按周期判断与列包失败（`internal/jobs`、`internal/cnb`）：`due` 在没有库、有运行记录、手动指定、都没有到周期、给出了不认识的事各种情形下的判断（`TestRunDue`）；列包接口回答 401 时 `registry` 以 4 退出、写明连续第几次、映像保持上一轮的样子，成功一轮以后重新从 1 数（`TestRunRegistryListingUnauthorized`）；因为别的原因列不到包时同样失败（`TestRunRegistryListingFailed`）；`SyncRegistry` 在列包失败时不带有任何包（`TestSyncRegistryListingUnauthorized`），翻页中途某一页取不到时严格的取法返回错误、不交出残缺的清单（`TestListAllPackagesStrictStopsAtFailedPage`）。
 
 ## 文档

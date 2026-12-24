@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,12 +31,17 @@ type webFake struct {
 	srv        *httptest.Server
 	list       string // 上游清单的内容，测试里可以改
 	searchHits int
+	mu         sync.Mutex
+	auth       map[string]string // 每个路径最近一次收到的 Authorization 头（没有就是空的）
 }
 
 func newWebFake(t *testing.T) *webFake {
-	w := &webFake{list: supportListMD}
+	w := &webFake{list: supportListMD, auth: map[string]string{}}
 	w.srv = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
+		w.mu.Lock()
+		w.auth[p] = r.Header.Get("Authorization")
+		w.mu.Unlock()
 		switch {
 		case p == "/support_list.md":
 			_, _ = rw.Write([]byte(w.list))
@@ -344,6 +350,61 @@ func TestRunSupportFailures(t *testing.T) {
 	last, _ := st.LastRun("support")
 	if last.Status != "failed" {
 		t.Errorf("运行记录应当是失败：%+v", last)
+	}
+}
+
+// 流水线把 GitHub 自动提供的令牌交给 support：列「无需适配清单」的目录（GitHub 的接口）时带上它，
+// 访问别的地址（上游清单、分类文件、npm 的接口、清单的数据文件）时不带；没有给令牌时哪里都不带。
+func TestRunSupportGitHubTokenOnlyToContentsHost(t *testing.T) {
+	f := newFixture(t)
+	w := newWebFake(t)
+	old := fetchSleep
+	fetchSleep = func(time.Duration) {}
+	t.Cleanup(func() { fetchSleep = old })
+	// 目录列表放在另一个主机上；清单的数据文件照旧从 w.srv 取。
+	var mu sync.Mutex
+	var apiAuth []string
+	api := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		apiAuth = append(apiAuth, r.URL.Path+"|"+r.Header.Get("Authorization"))
+		mu.Unlock()
+		_, _ = rw.Write([]byte(`[{"name":"0-9.jsonl","type":"file","download_url":"` + w.srv.URL + `/data/0-9.jsonl"}]`))
+	}))
+	defer api.Close()
+	cfg := f.config()
+	cfg.Support.ListURL = w.srv.URL + "/support_list.md"
+	cfg.Support.CategoryBase = w.srv.URL + "/categories"
+	cfg.Support.NpmSearchURL = w.srv.URL + "/search"
+	cfg.Support.GhContentsURL = api.URL + "/contents"
+	cfg.Support.GhRawBase = w.srv.URL + "/data"
+	cfg.Support.NpmDownloadsBase = w.srv.URL + "/downloads/point/last-month"
+	run := func(sec config.Secrets) {
+		t.Helper()
+		if report, err := RunSupport(context.Background(), cfg, sec, f.paths, SupportOptions{}, f.log); err != nil {
+			t.Fatalf("support 出错：%v %v", err, report)
+		}
+	}
+	run(config.Secrets{RegistryToken: "t", GitHubToken: "test-gh-0123456789"})
+	run(config.Secrets{RegistryToken: "t"})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"/contents|Bearer test-gh-0123456789", "/contents|"}; strings.Join(apiAuth, ";") != strings.Join(want, ";") {
+		t.Errorf("目录列表那一个主机收到的 Authorization 不对：%q", apiAuth)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var paths []string
+	for p, a := range w.auth {
+		paths = append(paths, p)
+		if a != "" {
+			t.Errorf("别的地址不该收到令牌：%s 收到 %q", p, a)
+		}
+	}
+	for _, p := range []string{"/support_list.md", "/search", "/data/0-9.jsonl"} {
+		if _, ok := w.auth[p]; !ok {
+			t.Errorf("应当访问过 %s；访问过的路径：%v", p, paths)
+		}
 	}
 }
 

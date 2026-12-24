@@ -24,7 +24,7 @@
 | S3 | conan 里配置的 remote `ohpcd`。主机是 `conan.cnb.cool`，地址不在程序里，在 conan 自己的配置里 | `conan list '*' -r ohpcd -f json`（`conan`） | 要。登录信息在 conan 的配置目录（`CONAN_HOME`），不是环境变量。流水线里要自己登记 remote 并登录 | 地址不对或没有登录时 conan 退出码仍是 0，组件按出错处理 |
 | S4 | `https://registry.npmjs.org/-/v1/search?text=…&size=250&from=…` | `@ohos-ports` 下的适配包（`support`） | 不要 | 每页 250 条，最多 100 页，页间等 0.8 秒 |
 | S5 | `https://api.npmjs.org/downloads/point/last-month/<包>` | npm 包的月下载量（`support`） | 不要 | 取不到只记日志，不算失败 |
-| S6 | `https://api.github.com/repos/ohos-ports/ohos-compatible-packages/contents/data` | 无需适配清单的目录列表（`support`） | 不要。代码不带认证头，所以按匿名请求计 | 1 个请求 |
+| S6 | `https://api.github.com/repos/ohos-ports/ohos-compatible-packages/contents/data` | 无需适配清单的目录列表（`support`） | 不要。流水线里代码带上 GitHub 自动提供的令牌（环境变量 `GITHUB_API_TOKEN`，2026-12-24 起）；没有设这个变量时按匿名请求计 | 1 个请求 |
 | S7 | `https://raw.githubusercontent.com/ohos-ports/ohos-compatible-packages/main/data/<文件>.jsonl` | 无需适配清单的文件（`support`） | 不要 | 文件个数本机取不到 |
 | S8 | `https://ohos-python.github.io/ohos-python-support-list/support_list.md` | 上游适配清单，约 3.5 MB（`support`） | 不要 | |
 | S9 | `https://raw.githubusercontent.com/ohos-python/ohos-python-support-list/main/data/categories/<分类>` | 8 个分类文件（`support`） | 不要 | |
@@ -81,7 +81,7 @@
 
 | 来源 | 类别 | 要不要凭据（变量名） | 地域与速率限制 | 依据（地址与原文） | 核实到什么程度 |
 |---|---|---|---|---|---|
-| S6 `api.github.com` | REST 接口 | 程序现在不带凭据 | 匿名：每个来源地址每小时 60 次；个人令牌：每小时 5,000 次；Actions 里的 `GITHUB_TOKEN`：每个仓库每小时 1,000 次 | GitHub 文档站（`github.com` 的 docs 子域）`/en/rest/using-the-rest-api/rate-limits-for-the-rest-api`：「The primary rate limit for unauthenticated requests is 60 requests per hour.」「Unauthenticated requests are associated with the originating IP address, not with the user or application that made the request.」「count towards your personal rate limit of 5,000 requests per hour.」「The rate limit for `GITHUB_TOKEN` is 1,000 requests per hour per repository.」 | 官方文档写明 |
+| S6 `api.github.com` | REST 接口 | 流水线里带 GitHub 自动提供的令牌（环境变量 `GITHUB_API_TOKEN`，只发给这一个主机，2026-12-24 起）；没有设这个变量时不带 | 匿名：每个来源地址每小时 60 次；个人令牌：每小时 5,000 次；Actions 里的 `GITHUB_TOKEN`：每个仓库每小时 1,000 次 | GitHub 文档站（`github.com` 的 docs 子域）`/en/rest/using-the-rest-api/rate-limits-for-the-rest-api`：「The primary rate limit for unauthenticated requests is 60 requests per hour.」「Unauthenticated requests are associated with the originating IP address, not with the user or application that made the request.」「count towards your personal rate limit of 5,000 requests per hour.」「The rate limit for `GITHUB_TOKEN` is 1,000 requests per hour per repository.」 | 官方文档写明 |
 | S6 超限以后 | 同上 | | 超限返回 403 或 429，等到 `x-ratelimit-reset` 指定的时刻再试；并发不超过 100 | 同上页：「If you exceed your primary rate limit, you will receive a `403` or `429` response」「No more than 100 concurrent requests are allowed.」 | 官方文档写明 |
 | S7、S9 `raw.githubusercontent.com` | 原始文件 | 不要 | 没有找到文档写限额 | 取到的文档页里没有专门说这个主机的限额 | 未能取到 |
 | S8 `ohos-python.github.io` | GitHub Pages 站点 | 不要 | 软限额：每月带宽 100 GB | GitHub 文档站 `/en/pages/getting-started-with-github-pages/github-pages-limits`：「GitHub Pages sites have a *soft* bandwidth limit of 100 GB per month.」「If your site exceeds these usage quotas, we may not be able to serve your site」 | 官方文档写明。每轮取一次 3.5 MB，远低于限额 |

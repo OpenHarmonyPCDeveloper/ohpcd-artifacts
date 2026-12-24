@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -25,6 +26,9 @@ type Client struct {
 	http  *http.Client
 	Sleep func(time.Duration)
 	log   *slog.Logger
+	// bearerHost、bearerToken：访问这一个主机时带的令牌，SetBearer 设了才有。
+	bearerHost  string
+	bearerToken string
 }
 
 // New 建一个客户端。timeout 是单个请求的超时。
@@ -35,15 +39,33 @@ func New(timeout time.Duration, log *slog.Logger) *Client {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Client{
+	c := &Client{
 		http:  &http.Client{Timeout: timeout},
 		Sleep: time.Sleep,
 		log:   log,
 	}
+	// 跟着跳转最多十次（与 Go 的默认做法相同）。跳转以后的请求只在还访问带令牌的那一个主机时才带令牌：
+	// Go 的默认做法是同一个域名（不看端口）或它的子域都带。
+	c.http.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects: %s", req.URL.Path)
+		}
+		if c.bearerToken != "" && !strings.EqualFold(req.URL.Host, c.bearerHost) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
+	return c
 }
 
 // CloseIdleConnections 释放空闲的连接。
 func (c *Client) CloseIdleConnections() { c.http.CloseIdleConnections() }
+
+// SetBearer 设访问 host 这一个主机时带的令牌（HTTP 的 Bearer）。host 取自地址里的主机名，带端口时要连端口一起写。
+// 别的主机不带；跳转到别的主机以后的请求也不带。
+func (c *Client) SetBearer(host, token string) {
+	c.bearerHost, c.bearerToken = strings.ToLower(host), token
+}
 
 // Get 取一个地址，返回应答体。查询参数放在 query 里。
 //
@@ -113,6 +135,9 @@ func (c *Client) once(ctx context.Context, u string) (int, []byte, http.Header, 
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "application/json")
+	if c.bearerToken != "" && strings.EqualFold(req.URL.Host, c.bearerHost) {
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return 0, nil, nil, err

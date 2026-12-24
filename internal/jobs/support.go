@@ -856,6 +856,14 @@ func support(ctx context.Context, cfg config.Config, sec config.Secrets, st *sto
 	c := fetch.New(time.Duration(cfg.Support.TimeoutSeconds)*time.Second, log)
 	c.Sleep = fetchSleep
 	defer c.CloseIdleConnections()
+	// 列「无需适配清单」的目录用的是 GitHub 的接口：带令牌时按仓库计限额（每小时 1,000 次），不带时按出口地址计
+	// （每小时 60 次，流水线运行机的出口地址多人共用，容易用完）。流水线把 GitHub 自动提供的令牌交给这一件事；
+	// 令牌只发给设置里写的这一个主机。
+	if sec.GitHubToken != "" {
+		if u, err := url.Parse(cfg.Support.GhContentsURL); err == nil {
+			c.SetBearer(u.Host, sec.GitHubToken)
+		}
+	}
 	report := map[string]any{"ok": true}
 	ok := true
 	if opts.Only != "npm" {

@@ -55,6 +55,7 @@ PUBLIC_SOURCES = [
     ]),
     ("No-adaptation-needed list — ohos-ports/ohos-compatible-packages (GitHub, MIT)", [
         "Names and versions of the npm packages that need no adaptation (jsonl)",
+        "Directory listing fetched through the GitHub API (with GITHUB_API_TOKEN)",
     ]),
     ("npm public registry — registry.npmjs.org, api.npmjs.org", [
         "Search for the adapted packages under @ohos-ports (name, version, publish time); monthly download count of each package",
@@ -123,6 +124,7 @@ CONF_LINES = [
     "Credentials are read only from environment variables and never written to any file. CNB_REGISTRY_TOKEN (the user name is fixed as cnb): used when the registry job and the popular-artifact statistics of the support job read the artifact registries.",
     "OHPCD_DB_URL: used for writing the platform tables and for comparing; OHPCD_GIT_PUSH_TOKEN and BREW_JWS_PRIVATE_KEY: used by export for pushing and signing.",
     "OHPCD_ARTIFACTS_CONTROL_TOKEN: the control endpoint; the pipeline also uses the GITHUB_TOKEN that GitHub provides automatically to create the Release.",
+    "GITHUB_API_TOKEN (provided by Actions in the pipeline): used by support when it reads the GitHub API to list the no-adaptation-needed list.",
 ]
 
 # 3. The pipeline
@@ -132,7 +134,7 @@ STEPS = [
     ("1  Check out and build", ["Builds ohpcd-artifacts and contractcheck."]),
     ("2  Restore state", ["First tries the Actions cache, then the state attachment of the previous Release; with neither, it is a cold start."]),
     ("3  Prepare the environment", ["Installs a pinned Conan 2 from a list with checksums; registers the artifact registry (no login); writes the pipeline's settings file."]),
-    ("4  Collect", ["collect.sh first uses due to decide which jobs to run, then runs the four jobs on the left one after another; the artifact-registry token is given only to registry and support."]),
+    ("4  Collect", ["collect.sh first uses due to decide which jobs to run, then runs the four jobs on the left one after another; the artifact-registry token is given only to registry and support, GITHUB_API_TOKEN only to support."]),
     ("5  Save state", ["Saves the component's database and the top-level files of the data directory as this run's state attachment state.tar.gz."]),
     ("6  Build and verify the data package", ["package builds 13 attachments, release.json and SHA256SUMS; contractcheck check-release verifies them one by one."]),
     ("7  Decide whether this run creates a Release", ["Created only when the primary data of the platform tables differs from the previous issue; with no change, an issue is still created 6 hours after the previous one."]),

@@ -9,11 +9,12 @@ import (
 )
 
 // fakeArtifacts 是假的组件程序（collect.sh 调用的那一个）：认 due 与四件事。每一次调用在 $FAKE_LOG 里记一行，
-// 写明是哪一件事、带没带制品仓的令牌与 CONAN_HOME、各个目录与设置文件是什么、due 带的是 --jobs 还是 --all。
+// 写明是哪一件事、带没带制品仓的令牌、GITHUB_API_TOKEN 与 CONAN_HOME、各个目录与设置文件是什么、due 带的是 --jobs 还是 --all。
 // $FAKE_DUE 是假的 due 写出的文件（每一件事一行「事名 run」或「事名 skip」）。其余几个 FAKE_* 让某一件事按需要出错：
 //
 //	FAKE_REGISTRY_EXIT  registry 以这个退出码结束；FAKE_FAIL_JOB 是以 1 结束的那件事；
-//	FAKE_SUPPORT_HOT_ERROR 设了时 support 的输出里带 hot_error。
+//	FAKE_SUPPORT_HOT_ERROR 设了时 support 的输出里带 hot_error；
+//	FAKE_LOG_LINES 设了时，出错的那件事先往标准错误写这么多行日志（核对 collect.sh 只写出最后 30 行）。
 const fakeArtifacts = `#!/usr/bin/env bash
 set -euo pipefail
 job=$1
@@ -30,7 +31,12 @@ while [ $# -gt 0 ]; do
 		*) echo "假的组件程序不认识参数：$1" >&2; exit 2 ;;
 	esac
 done
-echo "$job|token=${CNB_REGISTRY_TOKEN:-无}|user=${CNB_REGISTRY_USER:-无}|home=${CONAN_HOME:-无}|data=$data|run=$run|config=$config|jobs=$jobs|all=$all" >> "$FAKE_LOG"
+echo "$job|token=${CNB_REGISTRY_TOKEN:-无}|user=${CNB_REGISTRY_USER:-无}|github=${GITHUB_API_TOKEN:-无}|home=${CONAN_HOME:-无}|data=$data|run=$run|config=$config|jobs=$jobs|all=$all" >> "$FAKE_LOG"
+# noise：出错以前先写几行日志。最后三行是一个带令牌的写法、一个 450 个字符的长行、一行普通的日志。
+noise() {
+	for ((i = 1; i <= ${FAKE_LOG_LINES:-0}; i++)); do echo "日志第 $i 行" >&2; done
+	[ -z "${FAKE_LOG_LINES:-}" ] || { echo "Authorization: Bearer abc123DEF456-xyz" >&2; printf '长行%s\n' "$(head -c 450 /dev/zero | tr '\0' x)" >&2; echo "最后一条普通的日志" >&2; }
+}
 case $job in
 	due)
 		cp "$FAKE_DUE" "$write"
@@ -39,6 +45,7 @@ case $job in
 	registry)
 		echo '{"result":{"ok":true},"elapsed_seconds":0.5}'
 		if [ -n "${FAKE_REGISTRY_EXIT:-}" ]; then
+			noise
 			echo "registry 出错: 假的出错信息" >&2
 			exit "$FAKE_REGISTRY_EXIT"
 		fi
@@ -47,11 +54,19 @@ case $job in
 		hot=""
 		[ -z "${FAKE_SUPPORT_HOT_ERROR:-}" ] || hot=',"hot_error":"制品仓 pypi 的第 1 页没有取到：HTTP 401"'
 		echo "{\"result\":{\"ok\":true$hot},\"elapsed_seconds\":0.1}"
-		[ "${FAKE_FAIL_JOB:-}" != support ] || { echo "support 出错: 假的出错信息" >&2; exit 1; }
+		if [ "${FAKE_FAIL_JOB:-}" = support ]; then
+			noise
+			echo "support 出错: 假的出错信息" >&2
+			exit 1
+		fi
 		;;
 	conan | brew)
 		echo '{"result":{"ok":true},"elapsed_seconds":0.1}'
-		[ "${FAKE_FAIL_JOB:-}" != "$job" ] || { echo "$job 出错: 假的出错信息" >&2; exit 1; }
+		if [ "${FAKE_FAIL_JOB:-}" = "$job" ]; then
+			noise
+			echo "$job 出错: 假的出错信息" >&2
+			exit 1
+		fi
 		;;
 	*) echo "假的组件程序不认识：$job" >&2; exit 2 ;;
 esac
@@ -85,7 +100,7 @@ func TestCollectScript(t *testing.T) {
 	due, log := slash(filepath.Join(work, "due.txt")), slash(filepath.Join(work, "calls.log"))
 	outputsFile := slash(filepath.Join(work, "outputs"))
 
-	type call struct{ job, token, user, home, data, run, config, jobs, all string }
+	type call struct{ job, token, user, github, home, data, run, config, jobs, all string }
 	field := func(parts []string, key string) string {
 		for _, p := range parts[1:] {
 			if strings.HasPrefix(p, key+"=") {
@@ -106,7 +121,7 @@ func TestCollectScript(t *testing.T) {
 				continue
 			}
 			parts := strings.Split(line, "|")
-			out = append(out, call{parts[0], field(parts, "token"), field(parts, "user"), field(parts, "home"),
+			out = append(out, call{parts[0], field(parts, "token"), field(parts, "user"), field(parts, "github"), field(parts, "home"),
 				field(parts, "data"), field(parts, "run"), field(parts, "config"), field(parts, "jobs"), field(parts, "all")})
 		}
 		return out
@@ -137,8 +152,8 @@ func TestCollectScript(t *testing.T) {
 			t.Fatal(err)
 		}
 		env := append(os.Environ(), "PATH="+bashPath(bin, usrBin), "FAKE_LOG="+log, "FAKE_DUE="+due,
-			"CONAN_HOME="+slash(home), "CNB_REGISTRY_TOKEN=t-secret", "CNB_REGISTRY_USER=cnb")
-		for _, k := range []string{"FAKE_REGISTRY_EXIT", "FAKE_FAIL_JOB", "FAKE_SUPPORT_HOT_ERROR"} {
+			"CONAN_HOME="+slash(home), "CNB_REGISTRY_TOKEN=t-secret", "CNB_REGISTRY_USER=cnb", "GITHUB_API_TOKEN=test-gh-0123456789")
+		for _, k := range []string{"FAKE_REGISTRY_EXIT", "FAKE_FAIL_JOB", "FAKE_SUPPORT_HOT_ERROR", "FAKE_LOG_LINES"} {
 			env = append(env, k+"="+extra[k])
 		}
 		if v, ok := extra["CONAN_HOME"]; ok {
@@ -164,7 +179,7 @@ func TestCollectScript(t *testing.T) {
 	all := "registry run\nconan run\nsupport run\nbrew run\n"
 
 	// 1. 按周期判断（最后一个参数是「-」）：conan 没有到周期，不运行它；其余按 registry、support、brew 的次序运行。
-	// 令牌只交给 registry 与 support。
+	// 制品仓的令牌只交给 registry 与 support；GITHUB_API_TOKEN 只交给 support。
 	code, out, outputs := run("registry run\nconan skip\nsupport run\nbrew run\n", nil, "-")
 	if code != 0 {
 		t.Fatalf("退出码应是 0，得到 %d：\n%s", code, out)
@@ -183,6 +198,13 @@ func TestCollectScript(t *testing.T) {
 		}
 		if c.token != wantToken || c.user != wantUser {
 			t.Errorf("%s 运行时令牌应当是 %s，得到 %s / %s", c.job, wantToken, c.token, c.user)
+		}
+		wantGitHub := "无"
+		if c.job == "support" {
+			wantGitHub = "test-gh-0123456789"
+		}
+		if c.github != wantGitHub {
+			t.Errorf("%s 运行时 GITHUB_API_TOKEN 应当是 %s，得到 %s", c.job, wantGitHub, c.github)
 		}
 	}
 	if cs[0].jobs != "" || cs[0].all != "" || !strings.HasSuffix(cs[0].data, "/data") {
@@ -223,7 +245,7 @@ func TestCollectScript(t *testing.T) {
 	if got := names(calls()); got != "due,registry,conan,support,brew" {
 		t.Errorf("认证失败时其余的几件照常运行，得到 %s", got)
 	}
-	for _, want := range []string{"这一期不建 Release", "假的出错信息"} {
+	for _, want := range []string{"这一期不建 Release", "假的出错信息", "registry 日志的最后 30 行："} {
 		if !strings.Contains(out, want) {
 			t.Errorf("说明里应有「%s」：\n%s", want, out)
 		}
@@ -236,11 +258,23 @@ func TestCollectScript(t *testing.T) {
 		t.Errorf("失败后不该再运行后面的几件：%s，输出 %q", got, outputs)
 	}
 
-	// 5. support 失败：它后面的 brew 不再运行。
-	if code, _, _ = run(all, map[string]string{"FAKE_FAIL_JOB": "support"}, ""); code != 1 {
+	// 5. support 失败：它后面的 brew 不再运行。它的日志的最后 30 行写进说明与运行日志（假的组件程序写了 38 行，再加最后一行出错）：
+	//    带「Bearer 令牌」的写法被遮住，太长的行只留前 400 个字符。
+	if code, out, _ = run(all, map[string]string{"FAKE_FAIL_JOB": "support", "FAKE_LOG_LINES": "35"}, ""); code != 1 {
 		t.Errorf("support 失败时退出码应是 1，得到 %d", code)
 	} else if got := names(calls()); got != "due,registry,conan,support" {
 		t.Errorf("support 失败后不该再运行 brew：%s", got)
+	}
+	for _, want := range []string{"support 日志的最后 30 行：", "日志第 10 行", "日志第 35 行", "最后一条普通的日志",
+		"support 出错: 假的出错信息", "Bearer …", "长行" + strings.Repeat("x", 398) + "…"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("失败时写出的日志里应有「%.60s」：\n%s", want, out)
+		}
+	}
+	for _, not := range []string{"日志第 9 行", "abc123DEF456", strings.Repeat("x", 399)} {
+		if strings.Contains(out, not) {
+			t.Errorf("失败时写出的日志里不应有「%.60s」：\n%s", not, out)
+		}
 	}
 
 	// 6. 热门制品统计没有写：只记日志，这一件事不算失败，说明里写明。
