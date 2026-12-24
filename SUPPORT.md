@@ -11,6 +11,7 @@
 | 报告程序、工作流或文档的错误 | [GitHub 的问题](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/issues)，选「报告问题」 |
 | 提改进建议或新的数据来源 | [GitHub 的问题](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/issues)，选「提出建议」 |
 | 报告安全问题 | [SECURITY.md](SECURITY.md)，不要写在公开的问题里 |
+| 报告违反行为准则的行为 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，按里面的地址写给负责执行的维护者 |
 | 提交改动 | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 问题请提在 GitHub 上：[github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts)。[AtomGit](https://atomgit.com/OpenHarmonyPCDeveloper/ohpcd-artifacts) 上的仓库是从 GitHub 同步过去的同一份代码，那里的问题不会被处理。
@@ -28,6 +29,7 @@
 | Report a bug in the program, a workflow or the documentation | [Issues on GitHub](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/issues), choosing “报告问题” (bug report) |
 | Suggest an improvement or a new data source | [Issues on GitHub](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/issues), choosing “提出建议” (feature request) |
 | Report a security problem | [SECURITY.md](SECURITY.md); do not post it in a public issue |
+| Report a violation of the code of conduct | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md); write to the maintainer named there |
 | Contribute a change | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 Please open issues on GitHub: [github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts). The repository on [AtomGit](https://atomgit.com/OpenHarmonyPCDeveloper/ohpcd-artifacts) is the same code, synchronized from GitHub; issues opened there are not processed.

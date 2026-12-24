@@ -25,6 +25,7 @@ var bilingualSingleFiles = []string{
 	"SECURITY.md",
 	"SUPPORT.md",
 	"AGENTS.md",
+	"CODE_OF_CONDUCT.md",
 	"docs/README.md",
 	"tools/diagram/README.md",
 }

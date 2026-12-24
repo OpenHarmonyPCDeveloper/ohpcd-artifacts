@@ -8,7 +8,7 @@
 
 代码仓库在两个平台上，内容相同：[GitHub](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts)（主仓库，问题与合并请求请提在这里）与 [AtomGit](https://atomgit.com/OpenHarmonyPCDeveloper/ohpcd-artifacts)（从 GitHub 同步过去的同一份代码）。英文文档见 [README.en.md](README.en.md) 与 [`docs/en/`](docs/en/)。
 
-怎样提交改动见 [CONTRIBUTING.md](CONTRIBUTING.md)，报告安全问题见 [SECURITY.md](SECURITY.md)，使用上的问题见 [SUPPORT.md](SUPPORT.md)；在仓库里工作的编程助手要看 [AGENTS.md](AGENTS.md)。这几份文件都是中英文写在同一个文件里。
+怎样提交改动见 [CONTRIBUTING.md](CONTRIBUTING.md)，报告安全问题见 [SECURITY.md](SECURITY.md)，使用上的问题见 [SUPPORT.md](SUPPORT.md)；在仓库里工作的编程助手要看 [AGENTS.md](AGENTS.md)；参与时要遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。这几份文件都是中英文写在同一个文件里。
 
 ## 架构图
 

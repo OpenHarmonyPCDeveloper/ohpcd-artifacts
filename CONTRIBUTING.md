@@ -4,7 +4,7 @@
 
 ## 中文
 
-谢谢你对这个项目的兴趣。这个文件说明改动怎样提交、合并以前要过哪些检查、改动时要守什么。
+谢谢你对这个项目的兴趣。这个文件说明改动怎样提交、合并以前要过哪些检查、改动时要守什么。参与本项目的人都要遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 
 代码仓库在两个平台上，内容相同：[GitHub](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts)（主仓库：问题与合并请求都提在这里）与 [AtomGit](https://atomgit.com/OpenHarmonyPCDeveloper/ohpcd-artifacts)（从 GitHub 同步过去的同一份代码，不接收问题与合并请求）。
 
@@ -56,7 +56,7 @@ go test ./... -count=1
 
 ## English
 
-Thank you for your interest in this project. This file explains how changes are submitted, which checks have to pass before a merge, and what a change has to respect.
+Thank you for your interest in this project. This file explains how changes are submitted, which checks have to pass before a merge, and what a change has to respect. Everyone who takes part in this project follows the [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 The code repository is on two platforms with the same content: [GitHub](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts) (the primary repository: file issues and pull requests here) and [AtomGit](https://atomgit.com/OpenHarmonyPCDeveloper/ohpcd-artifacts) (the same code, synchronized from GitHub; it takes neither issues nor pull requests).
 
