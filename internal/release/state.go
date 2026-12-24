@@ -85,7 +85,7 @@ func CheckState(dir string, opts CheckOptions) StateCheck {
 	}
 	r.Bytes, r.SHA256 = len(data), sha256Hex(data)
 	switch {
-	case len(data) != want.bytes:
+	case int64(len(data)) != want.bytes:
 		r.Problems = append(r.Problems, fmt.Sprintf("%s：%d 字节，说明文件里记的是 %d 字节", want.name, len(data), want.bytes))
 	case r.SHA256 != want.sha256:
 		r.Problems = append(r.Problems, fmt.Sprintf("%s：SHA-256 与说明文件里记的不同", want.name))

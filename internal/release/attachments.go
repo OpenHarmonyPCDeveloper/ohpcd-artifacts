@@ -239,7 +239,7 @@ func (a Attachment) convert(col string, v any) (any, error) {
 		if columnKinds[a.Table][col] == kindInt32 && (n < math.MinInt32 || n > math.MaxInt32) {
 			return nil, fmt.Errorf("超出 integer 的范围：%d", n)
 		}
-		return int(n), nil
+		return n, nil
 	}
 	s := asText(v)
 	if !utf8.ValidString(s) {
