@@ -54,7 +54,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 触发的方式、权限、动作的固定方式与设计一致（《设计》第 4.1 节、第 4.3 节）：手动触发，另有每小时一次的定时触发。
+	// 触发的方式、权限、动作的固定方式与设计一致（《设计》第 4.1 节、第 4.3 节）：手动触发，另有每天多次的定时触发。
 	trigger := regexp.MustCompile(`(?ms)^on:\n(.*?^\S)`).FindStringSubmatch(string(raw))
 	if len(trigger) != 2 || !strings.Contains(trigger[1], "workflow_dispatch:") {
 		t.Fatalf("工作流应能手动触发：\n%s", string(raw))
@@ -64,12 +64,17 @@ func TestPublishWorkflowSteps(t *testing.T) {
 			t.Errorf("工作流不应有 %s", not)
 		}
 	}
-	cron := regexp.MustCompile(`(?m)^\s*-?\s*cron:\s*'(\d{1,2}) \* \* \* \*'\s*$`).FindStringSubmatch(trigger[1])
-	if len(cron) != 2 {
-		t.Fatalf("工作流应每小时定时触发一次（cron 的其余四项都是 *）：\n%s", trigger[1])
+	cron := regexp.MustCompile(`(?m)^\s*-?\s*cron:\s*'(\d{1,2}) ([^' ]+) \* \* \*'\s*$`).FindStringSubmatch(trigger[1])
+	if len(cron) != 3 {
+		t.Fatalf("工作流应定时触发（cron 的日、月、星期三项都是 *）：\n%s", trigger[1])
 	}
 	if cron[1] == "0" {
 		t.Errorf("定时的时刻不应写在整点（整点前后负载高），现在是 %s 分", cron[1])
+	}
+	// 定时的运行按天判断，所以一天里多触发几次（某一次没有触发时，后面的几次补上），四件事都已经运行过的那几次很快结束。
+	// 第一次触发不早于世界时 4 点：npm 的下载量在世界时零点以后才更新。
+	if hours := cronHours(cron[2]); len(hours) < 3 || hours[0] < 4 {
+		t.Errorf("一天里应定时触发多次，第一次不早于世界时 4 点；小时一项现在是 %s（即 %v）", cron[2], hours)
 	}
 	if wf.Permissions["contents"] != "read" {
 		t.Errorf("工作流的默认权限应是只读：%v", wf.Permissions)
@@ -102,9 +107,9 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		t.Fatalf("publish.yml 的 %s 作业里没有以「%s」开头的一步", jobName, prefix)
 		return step{}
 	}
-	// 采集那一步的最后一个参数：定时的运行写成「-」（按周期判断），手动运行是输入 jobs。
+	// 采集那一步的最后一个参数：定时的运行写成「-」（按天判断），手动运行是输入 jobs。
 	if run := byName("package", "采集").Run; !strings.Contains(run, `"${{ github.event_name == 'schedule' && '-' || inputs.jobs }}"`) {
-		t.Errorf("采集那一步在定时的运行里应把「-」交给 collect.sh（按周期判断）：\n%s", run)
+		t.Errorf("采集那一步在定时的运行里应把「-」交给 collect.sh（按天判断）：\n%s", run)
 	}
 	// 步骤的次序：恢复状态在准备环境以前，准备环境在采集以前，存状态在采集以后、生成数据包以前，存缓存在最后。
 	var order []string
@@ -517,4 +522,28 @@ func exeSuffix() string {
 		return ".exe"
 	}
 	return ""
+}
+
+// cronHours 把 cron 的小时一项（「a」、「a,b」、「a-b」或「a-b/步长」）展开成小时数，从小到大。
+func cronHours(field string) []int {
+	var out []int
+	for _, part := range strings.Split(field, ",") {
+		step := 1
+		if i := strings.Index(part, "/"); i >= 0 {
+			step, _ = strconv.Atoi(part[i+1:])
+			part = part[:i]
+		}
+		lo, hi := 0, 23
+		if i := strings.Index(part, "-"); i >= 0 {
+			lo, _ = strconv.Atoi(part[:i])
+			hi, _ = strconv.Atoi(part[i+1:])
+		} else if part != "*" {
+			lo, _ = strconv.Atoi(part)
+			hi = lo
+		}
+		for h := lo; h <= hi && step > 0; h += step {
+			out = append(out, h)
+		}
+	}
+	return out
 }

@@ -1,10 +1,12 @@
 package jobs
 
-// due：按周期判断这一次运行要运行哪几件事（《制品采集-流水线运行与发布 设计》第 10.1 节）。
+// due：判断这一次运行要运行哪几件事（《制品采集-流水线运行与发布 设计》第 10.1 节）。
 //
-// 流水线只用一个工作流，每小时触发一次；每件事有自己的周期，上一次成功的时间加周期到了才再运行。
-// 上一次成功的时间记在组件库里的运行记录里，某一步成功以后才记：所以一次运行失败或者被推迟以后，下一次运行会补上。
-// 手动运行可以指定运行哪几件（这时不看周期），没有指定时全部运行（流水线把这几件事都放进 Jobs）；定时的运行按周期判断。
+// 流水线每一天把四件事完整地运行一次。定时的运行判断的是「这件事今天成功运行过没有」：最近一次成功的运行结束在今天（世界时），
+// 就不再运行；否则运行。所以一天里第一次成功的定时运行把四件事都做完，之后的几次都什么也不运行；一次运行失败、或者
+// 定时触发被 GitHub 推迟与丢掉时，下一次触发会把没做成的事补上；一整天都没有运行时，第二天的第一次运行把四件事都运行一遍。
+// 上一次成功的时间记在组件库里的运行记录里，某一步成功以后才记。
+// 手动运行可以指定运行哪几件（这时不做判断），没有指定时全部运行（流水线把这几件事都放进 Jobs）；定时的运行按上面的办法判断。
 // 库里还没有成功的记录（冷启动）时全部运行。
 // 只读组件自己的库：不加锁、不记运行、不写状态文件。
 
@@ -23,28 +25,19 @@ import (
 // conan 与 brew 不依赖别的几件事。
 var DueJobs = []string{"registry", "conan", "support", "brew"}
 
-// DuePeriods 是每件事的周期。
-var DuePeriods = map[string]time.Duration{
-	"registry": 6 * time.Hour,
-	"conan":    6 * time.Hour,
-	"support":  24 * time.Hour,
-	"brew":     time.Hour,
-}
-
 // DueOptions 是 due 的选项。
 type DueOptions struct {
-	Jobs  []string  // 只运行这几件事：给出了就都要运行，不看周期（手动运行没有指定时是 DueJobs 里的全部）。空表示按周期判断 DueJobs 里的全部
+	Jobs  []string  // 只运行这几件事：给出了就都要运行，不做判断（手动运行没有指定时是 DueJobs 里的全部）。空表示按「今天成功运行过没有」判断 DueJobs 里的全部
 	Now   time.Time // 现在的时刻；零值时取当前时间
 	Write string    // 把每一件事运行还是不运行写进这个文件，一行一个（「事名 run」或「事名 skip」）；空表示不写
 }
 
 // DueItem 是对一件事的判断。
 type DueItem struct {
-	Job         string  `json:"job"`
-	Run         bool    `json:"run"`                  // 这一次运行不运行
-	LastOKAt    string  `json:"last_ok_at,omitempty"` // 最近一次成功的运行结束的时刻（世界时）；没有成功的运行时没有这一项
-	PeriodHours float64 `json:"period_hours"`         // 周期，单位小时
-	Reason      string  `json:"reason"`               // 运行或不运行的原因
+	Job      string `json:"job"`
+	Run      bool   `json:"run"`                  // 这一次运行不运行
+	LastOKAt string `json:"last_ok_at,omitempty"` // 最近一次成功的运行结束的时刻（世界时）；没有成功的运行时没有这一项
+	Reason   string `json:"reason"`               // 运行或不运行的原因
 }
 
 // DueReport 是 due 的结果。
@@ -57,6 +50,12 @@ type DueReport struct {
 // ErrUnknownJob 表示给出了不认识的事。
 var ErrUnknownJob = errors.New("不认识的事")
 
+// startOfUTCDay 是 t 所在这一天（世界时）的零点。
+func startOfUTCDay(t time.Time) time.Time {
+	u := t.UTC()
+	return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+}
+
 // RunDue 判断这一次运行要运行哪几件事。库里还没有运行记录（数据目录里没有库文件）时按冷启动处理：不建库，全部运行。
 func RunDue(p Paths, opts DueOptions) (DueReport, error) {
 	for _, j := range opts.Jobs {
@@ -68,6 +67,7 @@ func RunDue(p Paths, opts DueOptions) (DueReport, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	today := startOfUTCDay(now)
 	report := DueReport{Jobs: []string{}, Each: make([]DueItem, 0, len(DueJobs))}
 	lastOK := map[string]time.Time{}
 	if _, err := os.Stat(p.DBPath()); err == nil {
@@ -90,21 +90,21 @@ func RunDue(p Paths, opts DueOptions) (DueReport, error) {
 	}
 	anyKnown := false
 	for _, job := range DueJobs {
-		item := DueItem{Job: job, PeriodHours: DuePeriods[job].Hours()}
+		item := DueItem{Job: job}
 		at, known := lastOK[job]
 		anyKnown = anyKnown || known
 		switch {
 		case len(opts.Jobs) > 0 && slices.Contains(opts.Jobs, job):
 			item.Run, item.Reason = true, "手动指定"
 		case len(opts.Jobs) > 0:
-			// 手动指定了几件时就只运行这几件：别的几件即使到了周期也不运行，留给按周期的那一次运行。
+			// 手动指定了几件时就只运行这几件：别的几件即使今天还没有运行也不运行，留给按天判断的那一次运行。
 			item.Reason = "没有指定"
 		case !known:
 			item.Run, item.Reason = true, "还没有成功的记录"
-		case now.Sub(at) >= DuePeriods[job]:
-			item.Run, item.Reason = true, "到了周期"
+		case at.Before(today):
+			item.Run, item.Reason = true, "今天还没有成功运行"
 		default:
-			item.Reason = "没有到周期"
+			item.Reason = "今天已经成功运行过"
 		}
 		if known {
 			item.LastOKAt = store.UTC(at)
