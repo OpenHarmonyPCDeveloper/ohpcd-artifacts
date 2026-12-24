@@ -2,15 +2,20 @@ package jobs
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/fetch"
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/store"
 )
 
 const supportListMD = `# 适配清单
@@ -71,12 +76,26 @@ func newWebFake(t *testing.T) *webFake {
 		case p == "/data/0-9.jsonl":
 			_, _ = rw.Write([]byte("{\"name\":\"left-pad\",\"version\":\"1.3.0\"}\nnot json\n{\"name\":\"@ohos-ports/foo\",\"version\":\"0.0.1\"}\n{\"name\":\"left-pad\",\"version\":\"2.0\"}\n"))
 		case strings.HasPrefix(p, "/downloads/point/last-month/"):
-			name := strings.TrimPrefix(p, "/downloads/point/last-month/")
-			if name == "foo" {
-				_, _ = rw.Write([]byte(`{"downloads": 10}`))
-			} else {
-				rw.WriteHeader(http.StatusNotFound)
+			// 与 npm 的接口写法相同：一批只有 1 个包时回这个包自己的对象，没有数据时回 404；
+			// 一批有多个包时按包名回一个对象，没有数据的包记为 null。
+			names := strings.Split(strings.TrimPrefix(p, "/downloads/point/last-month/"), ",")
+			if len(names) == 1 {
+				if names[0] == "foo" {
+					_, _ = rw.Write([]byte(`{"downloads": 10, "start": "2026-11-24", "end": "2026-12-23", "package": "foo"}`))
+				} else {
+					rw.WriteHeader(http.StatusNotFound)
+				}
+				break
 			}
+			parts := make([]string, 0, len(names))
+			for _, n := range names {
+				if n == "foo" {
+					parts = append(parts, `"foo": {"downloads": 10, "package": "foo"}`)
+				} else {
+					parts = append(parts, strconv.Quote(n)+`: null`)
+				}
+			}
+			_, _ = rw.Write([]byte("{" + strings.Join(parts, ",") + "}"))
 		default:
 			rw.WriteHeader(http.StatusNotFound)
 		}
@@ -506,5 +525,245 @@ func TestRunSupportHotListingFailsKeepsPreviousStats(t *testing.T) {
 	var payload string
 	if err := st.DB().QueryRow(`SELECT COUNT(*), COALESCE(MAX(payload), '') FROM hot_packages_stats`).Scan(&n, &payload); err != nil || n != 1 || payload != `{"total_packages": 2}` {
 		t.Errorf("上一次的统计应当原样留着、不添新行：%v %d %s", err, n, payload)
+	}
+}
+
+// ── npm 下载量的成批查询 ──────────────────────────────────────────────
+
+// npmDownloadsFake 是 npm 下载量接口的替身：记下每次请求带了几个包名，按 answer 回答。
+type npmDownloadsFake struct {
+	srv     *httptest.Server
+	mu      sync.Mutex
+	batches []int // 每次请求带的包名个数，按请求的先后
+	calls   int
+	answer  func(call int, names []string) (int, string)
+}
+
+func newNPMDownloadsFake(t *testing.T, answer func(call int, names []string) (int, string)) *npmDownloadsFake {
+	f := &npmDownloadsFake{answer: answer}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		var names []string
+		for _, n := range strings.Split(strings.TrimPrefix(r.URL.Path, "/downloads/point/last-month/"), ",") {
+			if u, err := url.PathUnescape(n); err == nil {
+				names = append(names, u)
+			}
+		}
+		f.mu.Lock()
+		f.calls++
+		f.batches = append(f.batches, len(names))
+		status, body := f.answer(f.calls, names)
+		f.mu.Unlock()
+		if status != http.StatusOK {
+			rw.WriteHeader(status)
+		}
+		if body != "" {
+			_, _ = rw.Write([]byte(body))
+		}
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+// npmAnswer 按 pkg-编号 回答（与 npm 的接口写法相同）：编号是偶数的包有数据，下载次数是 1000 - 编号；
+// 奇数的没有数据。一批只有 1 个包时回这个包自己的对象，没有数据时回 404；一批有多个包时按包名回，没有数据的记为 null。
+func npmAnswer(names []string) (int, string) {
+	index := func(n string) int {
+		i, err := strconv.Atoi(strings.TrimPrefix(n, "pkg-"))
+		if err != nil {
+			return 1
+		}
+		return i
+	}
+	if len(names) == 1 {
+		if index(names[0])%2 == 0 {
+			return http.StatusOK, fmt.Sprintf(`{"downloads": %d, "package": %q}`, 1000-index(names[0]), names[0])
+		}
+		return http.StatusNotFound, ""
+	}
+	parts := make([]string, 0, len(names))
+	for _, n := range names {
+		if index(n)%2 == 0 {
+			parts = append(parts, fmt.Sprintf(`%q: {"downloads": %d, "package": %q}`, n, 1000-index(n), n))
+		} else {
+			parts = append(parts, fmt.Sprintf("%q: null", n))
+		}
+	}
+	return http.StatusOK, "{" + strings.Join(parts, ",") + "}"
+}
+
+// runCollectNPMDownloads 准备一个库，里面有 n 个适配包（@ohos-ports/pkg-000 起），对 f 取一次下载量。
+// 返回结果、记录下来的每一次等待。
+func runCollectNPMDownloads(t *testing.T, f *npmDownloadsFake, n int) (ordered, []time.Duration) {
+	t.Helper()
+	fx := newFixture(t)
+	st, err := OpenStore(fx.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := make([]NpmPkgRow, 0, n)
+	for i := 0; i < n; i++ {
+		rows = append(rows, NpmPkgRow{Name: npmScopePrefix + fmt.Sprintf("pkg-%03d", i), Version: "1.0.0", Type: "adapted"})
+	}
+	if err := UpsertNPMPackages(context.Background(), st, rows, store.UTC(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	c := fetch.New(30*time.Second, nil)
+	var sleeps []time.Duration
+	c.Sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+	res, err := collectNPMDownloads(context.Background(), f.srv.URL+"/downloads/point/last-month", openStore(t, fx), c, fx.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, sleeps
+}
+
+func openStore(t *testing.T, fx *fixture) *store.Store {
+	t.Helper()
+	st, err := OpenStore(fx.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+func orderedValue(o ordered, key string) any {
+	for _, kv := range o {
+		if kv.Key == key {
+			return kv.Value
+		}
+	}
+	return nil
+}
+
+// 几千个包只要几十次请求：每批最多 128 个包名，批与批之间等 1 秒；没有数据的包不计入。
+func TestCollectNPMDownloadsUsesBulkQueries(t *testing.T) {
+	f := newNPMDownloadsFake(t, func(_ int, names []string) (int, string) { return npmAnswer(names) })
+	res, sleeps := runCollectNPMDownloads(t, f, 300)
+	if got := fmt.Sprint(f.batches); got != "[128 128 44]" {
+		t.Errorf("300 个包应当分成 128、128、44 个的三批：%s", got)
+	}
+	if got := orderedValue(res, "coverage"); got != "150/300" {
+		t.Errorf("偶数编号的 150 个包有数据，coverage 应当是 150/300：%v", got)
+	}
+	want := 0
+	for i := 0; i < 300; i += 2 {
+		want += 1000 - i
+	}
+	if got := orderedValue(res, "month_total"); got != want {
+		t.Errorf("month_total 应当是 %d：%v（类型 %T）", want, got, got)
+	}
+	top, _ := orderedValue(res, "top50").([]ordered)
+	if len(top) != hotTopN {
+		t.Fatalf("top50 应当有 %d 项：%d", hotTopN, len(top))
+	}
+	if first := fmt.Sprint(top[0]); first != "[{name pkg-000} {downloads 1000}]" {
+		t.Errorf("排第一的应当是 pkg-000（下载次数 1000），名字不带范围：%s", first)
+	}
+	if last := fmt.Sprint(top[49]); last != "[{name pkg-098} {downloads 902}]" {
+		t.Errorf("排第 50 的应当是 pkg-098（下载次数 902）：%s", last)
+	}
+	if len(sleeps) != 3 {
+		t.Fatalf("三批请求以前各等一次，共 3 次：%v", sleeps)
+	}
+	for _, d := range sleeps {
+		if d != npmBulkInterval {
+			t.Errorf("没有被拒时只应当等批与批之间的 1 秒：%v", sleeps)
+		}
+	}
+}
+
+// 被拒（429）时等一会儿再试，每次等得比前一次久；取到以后数据是全的。
+func TestCollectNPMDownloadsRetriesWhenRateLimited(t *testing.T) {
+	f := newNPMDownloadsFake(t, func(call int, names []string) (int, string) {
+		if call <= 2 {
+			return http.StatusTooManyRequests, `{"error": "too many requests"}`
+		}
+		return npmAnswer(names)
+	})
+	res, sleeps := runCollectNPMDownloads(t, f, 3)
+	if got := orderedValue(res, "coverage"); got != "2/3" {
+		t.Errorf("前两次被拒、第三次取到，coverage 应当是 2/3：%v", got)
+	}
+	if f.calls != 3 {
+		t.Errorf("应当一共请求 3 次：%d", f.calls)
+	}
+	want := []time.Duration{time.Second, 30 * time.Second, 60 * time.Second}
+	if fmt.Sprint(sleeps) != fmt.Sprint(want) {
+		t.Errorf("等待应当是批前 1 秒、被拒后 30 秒、再被拒后 60 秒：%v", sleeps)
+	}
+}
+
+// 一直被拒：试满次数以后这一批这一次不记，不再往下拆（拆小了也一样被拒），也不会没完没了地等。
+func TestCollectNPMDownloadsGivesUpAfterRetries(t *testing.T) {
+	f := newNPMDownloadsFake(t, func(_ int, _ []string) (int, string) { return http.StatusTooManyRequests, "" })
+	res, sleeps := runCollectNPMDownloads(t, f, 2)
+	if got := orderedValue(res, "coverage"); got != "0/2" {
+		t.Errorf("一直被拒时没有数据，coverage 应当是 0/2：%v", got)
+	}
+	if f.calls != npmBulkAttempts || fmt.Sprint(f.batches) != "[2 2 2 2 2]" {
+		t.Errorf("应当对同一批请求 %d 次、不拆批：%d 次，各次带的包数 %v", npmBulkAttempts, f.calls, f.batches)
+	}
+	want := []time.Duration{time.Second, 30 * time.Second, 60 * time.Second, 120 * time.Second, 240 * time.Second}
+	if fmt.Sprint(sleeps) != fmt.Sprint(want) {
+		t.Errorf("每次被拒后的等待应当加倍：%v", sleeps)
+	}
+}
+
+// npm 认为请求本身不对（这里用 400 代表）：不重试，把这一批拆成两半分别再取；
+// 拆到只剩 1 个包还取不到（404）时，这个包当它没有数据，别的包照常有数据。
+func TestCollectNPMDownloadsSplitsRejectedBatch(t *testing.T) {
+	f := newNPMDownloadsFake(t, func(_ int, names []string) (int, string) {
+		hasPoison := false
+		for _, n := range names {
+			hasPoison = hasPoison || n == "poison"
+		}
+		if hasPoison && len(names) > 1 {
+			return http.StatusBadRequest, `{"error": "scoped packages are not currently supported in bulk lookups"}`
+		}
+		return npmAnswer(names)
+	})
+	fx := newFixture(t)
+	st := openStore(t, fx)
+	rows := []NpmPkgRow{
+		{Name: npmScopePrefix + "pkg-000", Type: "adapted"}, {Name: npmScopePrefix + "pkg-001", Type: "adapted"},
+		{Name: npmScopePrefix + "pkg-002", Type: "adapted"}, {Name: npmScopePrefix + "pkg-004", Type: "adapted"},
+		{Name: npmScopePrefix + "poison", Type: "adapted"},
+	}
+	if err := UpsertNPMPackages(context.Background(), st, rows, store.UTC(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	c := fetch.New(30*time.Second, nil)
+	var sleeps []time.Duration
+	c.Sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+	res, err := collectNPMDownloads(context.Background(), f.srv.URL+"/downloads/point/last-month", st, c, fx.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// pkg-000、pkg-002、pkg-004 有数据；pkg-001 是 null；poison 拆到单独一个时是 404。
+	if got := fmt.Sprint(f.batches); got != "[5 2 3 1 2 1 1]" {
+		t.Errorf("被拒的批次应当拆成两半再取，各次请求带的包数应当是 [5 2 3 1 2 1 1]：%s", got)
+	}
+	if got := orderedValue(res, "coverage"); got != "3/5" {
+		t.Errorf("coverage 应当是 3/5：%v", got)
+	}
+	if got := orderedValue(res, "month_total"); got != 1000+998+996 {
+		t.Errorf("month_total 应当是 %d：%v", 1000+998+996, got)
+	}
+	for _, d := range sleeps {
+		if d != npmBulkInterval {
+			t.Errorf("请求本身不对时不重试，只有每次请求以前的 1 秒：%v", sleeps)
+		}
+	}
+}
+
+// 只有 1 个适配包时一批只有 1 个包名，npm 回的是这个包自己的对象（不是按包名的映射）。
+func TestCollectNPMDownloadsSinglePackage(t *testing.T) {
+	f := newNPMDownloadsFake(t, func(_ int, names []string) (int, string) { return npmAnswer(names) })
+	res, _ := runCollectNPMDownloads(t, f, 1)
+	if got := orderedValue(res, "coverage"); got != "1/1" || orderedValue(res, "month_total") != 1000 {
+		t.Errorf("单个包的应答是它自己的对象，应当读出 1/1 与 1000：coverage %v，month_total %v", got, orderedValue(res, "month_total"))
 	}
 }

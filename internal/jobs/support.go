@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -492,7 +491,14 @@ func syncStateNow() string {
 const (
 	hotTopN        = 50
 	hotCNBPageSize = 100
-	hotNPMWorkers  = 3 // npm 下载量接口的并发，太高会被限流
+
+	// npm 下载量的成批查询。npm 的接口对逐个包的连续请求限流（被拒时回答 429）；成批查询一次请求可以带
+	// 最多 128 个包名（npm 官方文档写明的上限，带范围的包名不支持），所以几千个包只要几十次请求。
+	npmBulkMaxNames  = 128              // 一批最多带多少个包名
+	npmBulkMaxURL    = 4000             // 一批的包名连同分隔逗号合计最多多少字节（地址太长会被拒绝）
+	npmBulkInterval  = time.Second      // 相邻两批请求之间等多久
+	npmBulkAttempts  = 5                // 一批被拒或出错时最多请求几次，每次比前一次等得久
+	npmBulkRetryWait = 30 * time.Second // 第 2 次请求以前等多久；以后每次加倍
 )
 
 // CollectHotPackages 采集三个仓的统计并写 hot_packages_stats 的映像：pypi 与 conan 取制品仓的列包接口，
@@ -542,7 +548,7 @@ func CollectHotPackages(ctx context.Context, cfg config.Config, sec config.Secre
 	if err != nil {
 		return nil, err
 	}
-	npm, err := collectNPMDownloads(ctx, cfg.Support.NpmDownloadsBase, st, c)
+	npm, err := collectNPMDownloads(ctx, cfg.Support.NpmDownloadsBase, st, c, log)
 	if err != nil {
 		return nil, err
 	}
@@ -642,8 +648,16 @@ func writePythonJSON(b *strings.Builder, v any) {
 	}
 }
 
-// collectNPMDownloads 逐个包取 npm 上个月的下载次数。某个包取不到就当它没有数据。
-func collectNPMDownloads(ctx context.Context, base string, st *store.Store, c *fetch.Client) (ordered, error) {
+// collectNPMDownloads 取 npm 上个月的下载次数。查的是每个适配包对应的上游包（名字去掉 @ohos-ports/ 前缀），
+// 与平台原来的做法相同：适配包自己的下载次数很少，热门程度看的是上游包。
+//
+// 用 npm 的成批查询：一次请求带最多 128 个包名（上游包名不带范围，成批查询支持；带范围的包名 npm 不支持成批）。
+// 逐个包去查会被 npm 的接口限流（2026-12-24 第一次完整运行时 4,867 个包用了两个半小时）。应答里没有数据的包
+// 是 null；一批只有 1 个包时 npm 回的是单个包的写法，这个包没有数据时回 404。
+//
+// 一批被拒（429）或出错时等一会儿再试，每次等得比前一次久；等过几次仍不行，这一批这一次就没有数据。
+// npm 认为请求本身不对时（例如地址太长），把这一批拆成两半分别再取；拆到只剩 1 个包还取不到，这个包当它没有数据。
+func collectNPMDownloads(ctx context.Context, base string, st *store.Store, c *fetch.Client, log *slog.Logger) (ordered, error) {
 	rows, err := st.DB().QueryContext(ctx, `SELECT name FROM npm_packages WHERE type = 'adapted' ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -662,62 +676,65 @@ func collectNPMDownloads(ctx context.Context, base string, st *store.Store, c *f
 		return nil, err
 	}
 
-	hc := &http.Client{Timeout: 15 * time.Second}
-	type result struct {
-		name   string
-		counts int
-		ok     bool
-	}
-	queue := make(chan string)
-	results := make(chan result)
-	var mu chan struct{} = make(chan struct{}, hotNPMWorkers)
-	for range hotNPMWorkers {
-		go func() {
-			for name := range queue {
-				mu <- struct{}{}
-				c.Sleep(150 * time.Millisecond)
-				counts, ok := 0, false
-				for attempt := 1; attempt <= 2; attempt++ {
-					resp, err := hc.Get(base + "/" + url.PathEscape(name))
-					if err != nil {
-						break
-					}
-					body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-					resp.Body.Close()
-					if resp.StatusCode == http.StatusOK {
-						var data struct {
-							Downloads int `json:"downloads"`
-						}
-						if json.Unmarshal(body, &data) == nil {
-							counts, ok = data.Downloads, true
-						}
-						break
-					}
-					if resp.StatusCode == http.StatusTooManyRequests && attempt == 1 {
-						c.Sleep(30 * time.Second)
-						continue
-					}
-					break // 404 等：这个包没有下载记录
-				}
-				results <- result{name: name, counts: counts, ok: ok}
-				<-mu
-			}
-		}()
-	}
-	go func() {
-		for _, n := range names {
-			queue <- n
-		}
-		close(queue)
-	}()
 	detail := map[string]int{}
-	monthTotal := 0
-	for range names {
-		r := <-results
-		if r.ok {
-			detail[r.name] = r.counts
-			monthTotal += r.counts
+	var requests int
+	var fetch func(batch []string)
+	fetch = func(batch []string) {
+		if len(batch) == 0 {
+			return
 		}
+		escaped := make([]string, len(batch))
+		for i, n := range batch {
+			escaped[i] = url.PathEscape(n)
+		}
+		u := base + "/" + strings.Join(escaped, ",")
+		var status int
+		var body []byte
+		var err error
+		retry := false // 这一次的失败是不是等一会儿再试就有用的那一种
+		c.Sleep(npmBulkInterval)
+		for attempt := 1; ; attempt++ {
+			requests++
+			status, body, err = c.GetOnce(ctx, u)
+			if err == nil && status == http.StatusOK {
+				addNPMDownloads(body, batch, detail)
+				return
+			}
+			// 被拒或出错：等一会儿再试。别的回答（请求本身不对）不重试，去拆这一批。
+			retry = err != nil || status == http.StatusTooManyRequests || status >= 500
+			if !retry || attempt >= npmBulkAttempts {
+				break
+			}
+			log.Warn("npm 下载量这一批没有取到，等一会儿再试", "packages", len(batch), "status", status, "attempt", attempt, "err", err)
+			c.Sleep(npmBulkRetryWait << (attempt - 1))
+		}
+		if retry || len(batch) == 1 {
+			log.Warn("npm 下载量这一批没有取到，这一次不记这些包", "packages", len(batch), "status", status, "err", err)
+			return
+		}
+		log.Warn("npm 下载量这一批的请求被拒绝，拆成两半再取", "packages", len(batch), "status", status)
+		half := len(batch) / 2
+		fetch(batch[:half])
+		fetch(batch[half:])
+	}
+	// 按包名的个数与合计的长度分批。
+	var batch []string
+	size := 0
+	for _, n := range names {
+		if len(batch) >= npmBulkMaxNames || size+len(n)+1 > npmBulkMaxURL {
+			fetch(batch)
+			batch, size = nil, 0
+		}
+		batch = append(batch, n)
+		size += len(n) + 1
+	}
+	fetch(batch)
+	if log != nil {
+		log.Info("npm 下载量已取", "packages", len(names), "with_data", len(detail), "requests", requests)
+	}
+	monthTotal := 0
+	for _, d := range detail {
+		monthTotal += d
 	}
 	// 按下载次数从多到少取前 50 个；次数相同的按包名。
 	type kv struct {
@@ -747,6 +764,36 @@ func collectNPMDownloads(ctx context.Context, base string, st *store.Store, c *f
 		{"note", "下载量来自 registry.npmjs.org 官方统计（npm 不提供全时段累计，以近 30 天为口径；" +
 			"compatible 清单约 4.5 万个为纯 JS 上游包，非我方发布，不计入）"},
 	}, nil
+}
+
+// addNPMDownloads 把成批查询的应答里的下载次数记进 detail。应答里没有的包、记为 null 的包、次数不是整数的包都不记
+// （当它没有数据）。一批只有 1 个包时 npm 回的是这个包自己的对象，不是按包名的映射。
+func addNPMDownloads(body []byte, batch []string, detail map[string]int) {
+	if len(batch) == 1 {
+		var one struct {
+			Downloads *int64 `json:"downloads"`
+		}
+		if json.Unmarshal(body, &one) == nil && one.Downloads != nil {
+			detail[batch[0]] = int(*one.Downloads)
+		}
+		return
+	}
+	var all map[string]json.RawMessage
+	if json.Unmarshal(body, &all) != nil {
+		return
+	}
+	for _, n := range batch {
+		raw, ok := all[n]
+		if !ok {
+			continue
+		}
+		var one struct {
+			Downloads *int64 `json:"downloads"`
+		}
+		if json.Unmarshal(raw, &one) == nil && one.Downloads != nil {
+			detail[n] = int(*one.Downloads)
+		}
+	}
 }
 
 // ── 编排 ────────────────────────────────────────────────────────────

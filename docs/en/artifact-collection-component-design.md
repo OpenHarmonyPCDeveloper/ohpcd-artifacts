@@ -147,7 +147,7 @@ What stays in the platform backend (the parts related to artifact data):
 |---|---|---|---|
 | Upstream adaptation list `support_list.md` | One Markdown file, 61,740 lines, 6 cells per line | No | Every day |
 | npm search endpoint, the directory of the no-adaptation-needed list, and 8 category files | Public endpoints and public files | No | Every day |
-| npm download count endpoint | Fetches last month's download count package by package | No | Every day |
+| npm download count endpoint | Fetches last month's download count in bulk: at most 128 package names per request, querying the upstream package of each adapted package (the name without `@ohos-ports/`). Until 2026-12-24 it was fetched package by package, which was rate-limited by npm's API | No | Every day |
 | CNB registry: package listing, package details, version tags | Registry API (base address `api.cnb.cool`) | Yes (HTTP Basic, username and token) | 6 hours |
 | CNB registry: file listing page of each package (new) | pip index `https://pypi.cnb.cool/OpenHarmonyPCDeveloper/pypi/-/packages/simple/<包名>/`; each page lists all file names and SHA-256 hashes of that package | No | 6 hours |
 | CNB registry: version details (for file sizes, from 2026-12-23) | Registry API (base address `api.cnb.cool`), `GET /{slug}/-/packages/{type}/{name}/-/tag/{tag}`; once for each version that has a wheel file for this platform | Yes (same as for package listing and package details) | 6 hours; requested only when the push time of the version tag has changed, or when an already-fetched version has gained files |
