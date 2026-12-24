@@ -72,17 +72,17 @@ PUBLIC_SOURCES = [
 # 二、制品采集组件
 JOBS_HEADER = "采集的四件事（流水线依次运行）"
 JOBS = [
-    ("registry", "每 6 小时", [
+    ("registry", "每天一次", [
         "读制品仓接口（PyPI 仓、Conan 仓）与 PyPI 文件列表页、版本详情接口。",
         "写 registry_packages、registry_versions、registry_files，以及与平台表同列的映像 py_packages、reg_packages。",
         "列不到包时这件事记为失败；令牌缺失或接口回答 401、403 时以 4 退出。",
         "文件列表页：版本标签变了的包每一轮都取，没有变的每天取一次；取完再向版本详情接口要每个文件的大小。",
     ]),
-    ("conan", "每 6 小时", [
+    ("conan", "每天一次", [
         "运行 conan list 取 Conan 仓的配方清单，",
         "写映像 reg_packages（不删除行）。",
     ]),
-    ("support", "每天", [
+    ("support", "每天一次", [
         "读上游适配清单、npm 搜索与月下载量、",
         "以及无需适配清单。",
         "写映像 py_support、py_support_daily、",
@@ -91,7 +91,7 @@ JOBS = [
         "热门制品统计另读制品仓的两个仓（要令牌），",
         "写 hot_packages_stats。",
     ]),
-    ("brew", "每小时（定时器每 30 分钟）", [
+    ("brew", "每天一次（定时器每 30 分钟）", [
         "检出配方仓库并运行其中的脚本，写 brew-manifest.json；另数官方配方的条数。",
     ]),
 ]
@@ -99,7 +99,7 @@ OTHER_HEADER = "其余子命令与核对程序"
 OTHER = [
     ("package", ["从自己的库生成数据包：13 个附件、release.json、SHA256SUMS"]),
     ("state save / restore", ["把数据目录顶层的文件存成状态包 state.tar.gz，或取回来"]),
-    ("due", ["按周期判断这一次要运行哪几件事"]),
+    ("due", ["按天判断这一次要运行哪几件事"]),
     ("contractcheck", ["核对数据包与状态附件；判断这一期要不要建 Release"]),
     ("python-load / python-reload", ["生成装进平台 Python 两张表的 5 个文件（由人用 psql 执行）"]),
     ("serve", ["本机套接字上的控制接口（备用部署方式里由网关调用）"]),
@@ -130,7 +130,7 @@ CONF_LINES = [
 # 三、流水线
 PIPELINE_TAG = "流水线"
 STEPS = [
-    ("触发", ["手动触发，可以指定只运行哪几件事；定时触发每小时一次，按周期判断。"]),
+    ("触发", ["手动触发，可以指定只运行哪几件事；定时触发一天多次，按天判断，四件事每天完整运行一次。"]),
     ("1  取源码、编程序", ["编出 ohpcd-artifacts 与 contractcheck。"]),
     ("2  恢复状态", ["先试 Actions 缓存，再试上一期 Release 里的状态附件；都没有就按冷启动处理。"]),
     ("3  准备环境", ["按带摘要的清单装固定版本的 Conan 2；登记制品仓（不登录）；写流水线用的设置文件。"]),
@@ -145,7 +145,7 @@ STEPS = [
 # 四、发布
 REL_TAG_TITLE = "一期 Release：标签 catalog-<世界时的日期>-<时分>"
 REL_TAG_LINES = [
-    "有变化才建，正常运行每天约 4 期；保留最近 14 天，不覆盖已经发布的每一期。",
+    "每天运行一次，正常运行每天一期；保留最近 14 天，不覆盖已经发布的每一期。",
 ]
 STATE_TITLE = "state.tar.gz — 状态附件"
 STATE_LINES = [
@@ -277,4 +277,4 @@ DATA_ROWS = [
     ("（不进附件）brew 配方清单", "ohpcd-brew 仓库里的脚本生成的 brew-manifest.json", "brew", "没有附件；随状态附件保存", "网关的 brew 目录接口读它（现在由旧的 brew_sync.py 生成）"),
 ]
 DATA_NOTE = ("说明：附件里的行是完整数据，不是增量；写进平台的表时，python_packages 与 reg_packages 要等 registry 这一轮成功、说明文件里允许删除，才会删除列表里已经没有的行。"
-             "周期是流水线里的值（registry、conan 各 6 小时，support 每天，brew 每小时）；备用部署方式里定时器的周期见上方灰色的带。")
+             "流水线每天完整运行一次，四件事都是每天一次；备用部署方式里定时器的周期见上方灰色的带。")

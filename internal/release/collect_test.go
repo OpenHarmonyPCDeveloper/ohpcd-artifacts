@@ -74,7 +74,7 @@ esac
 
 // 流水线「采集」那一步调用的 collect.sh（《设计》第 4.2 节第 4 步、第 6 节）：用假的组件程序核对它的次序与取舍——
 // 运行哪几件、令牌只交给哪两件、每件事带着哪些目录、手动运行没有指定时怎样、制品仓的认证失败时怎样、别的失败时怎样。
-// 判断周期与采集本身的测试在 internal/jobs（due 与各件事），这里不联网。
+// 按天判断与采集本身的测试在 internal/jobs（due 与各件事），这里不联网。
 func TestCollectScript(t *testing.T) {
 	bash, usrBin := gitShell(t)
 	root := repoRoot(t)
@@ -134,7 +134,7 @@ func TestCollectScript(t *testing.T) {
 		return strings.Join(out, ",")
 	}
 	// run 让 due 给出 dueLines，运行 collect.sh 一次；extra 是这一回另外带上的环境变量，chosen 是最后一个参数：
-	// 手动指定的几件、「-」（按周期判断）或者空（手动运行没有指定）。
+	// 手动指定的几件、「-」（按天判断）或者空（手动运行没有指定）。
 	run := func(dueLines string, extra map[string]string, chosen string) (code int, out string, written string) {
 		t.Helper()
 		if err := os.WriteFile(due, []byte(dueLines), 0o644); err != nil {
@@ -178,7 +178,7 @@ func TestCollectScript(t *testing.T) {
 	}
 	all := "registry run\nconan run\nsupport run\nbrew run\n"
 
-	// 1. 按周期判断（最后一个参数是「-」）：conan 没有到周期，不运行它；其余按 registry、support、brew 的次序运行。
+	// 1. 按天判断（最后一个参数是「-」）：conan 今天已经成功运行过，不运行它；其余按 registry、support、brew 的次序运行。
 	// 制品仓的令牌只交给 registry 与 support；GITHUB_API_TOKEN 只交给 support。
 	code, out, outputs := run("registry run\nconan skip\nsupport run\nbrew run\n", nil, "-")
 	if code != 0 {
@@ -186,7 +186,7 @@ func TestCollectScript(t *testing.T) {
 	}
 	cs := calls()
 	if got := names(cs); got != "due,registry,support,brew" {
-		t.Errorf("应当先判断周期，再依次运行 registry、support、brew，得到 %s", got)
+		t.Errorf("应当先按天判断，再依次运行 registry、support、brew，得到 %s", got)
 	}
 	for _, c := range cs {
 		if c.home != slash(home) || c.config != config || !strings.HasSuffix(c.data, "/runner-temp/data") || !strings.HasSuffix(c.run, "/runner-temp/run") {
@@ -208,12 +208,12 @@ func TestCollectScript(t *testing.T) {
 		}
 	}
 	if cs[0].jobs != "" || cs[0].all != "" || !strings.HasSuffix(cs[0].data, "/data") {
-		t.Errorf("按周期判断时 due 不带 --jobs，也不带 --all：%+v", cs[0])
+		t.Errorf("按天判断时 due 不带 --jobs，也不带 --all：%+v", cs[0])
 	}
 	if outputs != "jobs=registry,support,brew\ntoken_failed=false\n" {
 		t.Errorf("输出文件的内容不对：%q", outputs)
 	}
-	for _, want := range []string{"没有到周期、这一次不运行的：conan", "registry：成功", "support：成功", "brew：成功"} {
+	for _, want := range []string{"今天已经成功运行过、这一次不运行的：conan", "registry：成功", "support：成功", "brew：成功"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("说明里应有「%s」：\n%s", want, out)
 		}
@@ -225,7 +225,7 @@ func TestCollectScript(t *testing.T) {
 		t.Error("conan 没有运行，不该有它的输出")
 	}
 
-	// 2. 手动指定的几件交给 due 的 --jobs；手动运行没有指定时（最后一个参数是空的）due 带 --all，不看周期。
+	// 2. 手动指定的几件交给 due 的 --jobs；手动运行没有指定时（最后一个参数是空的）due 带 --all，不做判断。
 	if code, out, _ = run(all, nil, "brew,support"); code != 0 {
 		t.Fatalf("退出码应是 0，得到 %d：\n%s", code, out)
 	} else if c := calls()[0]; c.jobs != "brew,support" || c.all != "" {
@@ -284,13 +284,13 @@ func TestCollectScript(t *testing.T) {
 		t.Errorf("说明里应写明热门制品统计没有写：\n%s", out)
 	}
 
-	// 7. 按周期判断、都没有到周期：只判断一次，什么都不运行。
+	// 7. 按天判断、今天都已经成功运行过：只判断一次，什么都不运行。
 	if code, out, outputs = run("registry skip\nconan skip\nsupport skip\nbrew skip\n", nil, "-"); code != 0 {
 		t.Errorf("退出码应是 0，得到 %d", code)
 	} else if got := names(calls()); got != "due" {
 		t.Errorf("都不运行时只应调用 due，得到 %s", got)
 	}
-	if outputs != "jobs=\ntoken_failed=false\n" || !strings.Contains(out, "这一次没有到了周期的事") {
+	if outputs != "jobs=\ntoken_failed=false\n" || !strings.Contains(out, "今天四件事都已经成功运行过，这一次没有要运行的事") {
 		t.Errorf("都不运行时的输出不对：%q\n%s", outputs, out)
 	}
 
