@@ -478,6 +478,7 @@ func TestRestoreLayoutRefusesUnexpectedFiles(t *testing.T) {
 // Release 的状态放在 $GH_FAKE_STATE 下：每个 Release 一个目录，名字是标签，里面是附件与一项 meta（draft，或者 published 加发布的时间）。
 // 设了 $GH_FAKE_CORRUPT 时，上传名字与它相同的附件时把内容换掉（模拟传到一半中断）；
 // 设了 $GH_FAKE_FAIL_DELETE 时，删除这个标签的 Release 失败。
+// view 问 isDraft 时（--json isDraft --jq .isDraft）按草稿与否回答 true、false；download 可以带几个 --pattern。
 const fakeGH = `#!/usr/bin/env bash
 set -euo pipefail
 [ "$1" = release ] || { echo "假的 gh 只认识 release，不认识：$1" >&2; exit 2; }
@@ -486,12 +487,14 @@ shift 2
 echo "$sub $*" >> "$GH_FAKE_LOG"
 pos=()
 out=""
-pat=""
+pats=()
+json=""
 while [ $# -gt 0 ]; do
 	case $1 in
 		--dir) out=$2; shift 2 ;;
-		--pattern) pat=$2; shift 2 ;;
-		--repo|--json|--limit|--target|--title|--notes-file) shift 2 ;;
+		--pattern) pats+=("$2"); shift 2 ;;
+		--json) json=$2; shift 2 ;;
+		--repo|--limit|--target|--title|--notes-file) shift 2 ;;
 		--*) shift ;;
 		*) pos+=("$1"); shift ;;
 	esac
@@ -528,7 +531,13 @@ case $sub in
 		for f in "$r"/*; do
 			name="$(basename "$f")"
 			[ "$name" = meta ] && continue
-			[ -n "$pat" ] && ! [[ $name == $pat ]] && continue
+			if [ ${#pats[@]} -gt 0 ]; then
+				keep=0
+				for pat in "${pats[@]}"; do
+					[[ $name == $pat ]] && keep=1
+				done
+				[ $keep -eq 1 ] || continue
+			fi
 			cp "$f" "$out/$name"
 		done
 		;;
@@ -541,7 +550,12 @@ case $sub in
 		;;
 	view)
 		[ -f "$d/${pos[0]}/meta" ] || exit 1
-		printf '{"tagName":"%s"}\n' "${pos[0]}"
+		# 问 isDraft 时按假的 gh --jq 的写法直接回答 true 或 false；别的只回答标签。
+		if [ "$json" = isDraft ]; then
+			[ "$(cat "$d/${pos[0]}/meta")" = draft ] && echo true || echo false
+		else
+			printf '{"tagName":"%s"}\n' "${pos[0]}"
+		fi
 		;;
 	*) echo "假的 gh 不认识：$sub" >&2; exit 2 ;;
 esac

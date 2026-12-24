@@ -4,7 +4,7 @@
 
 [![检查](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/actions/workflows/ci.yml/badge.svg)](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/actions/workflows/ci.yml) [![许可：MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-制品采集组件的仓库：采集「语言运行时制品与三方库」的信息（包、版本、文件、支持列表），存进组件自己的库，生成数据包，发布在本仓库的 Release 上。组件也可以在本机单独运行：采集、生成发布集、核对发布集与数据包。
+制品采集组件的仓库：采集「语言运行时制品与三方库」的信息（包、版本、文件、支持列表），存进组件自己的库，生成数据包，发布在本仓库的 Release 上。编译好的程序也发布在本仓库的 Release 上（标签以 `v` 开头），可以直接下载到设备上运行，见「下载现成的程序」。组件也可以在本机单独运行：采集、生成发布集、核对发布集与数据包。
 
 代码仓库在两个平台上，内容相同：[GitHub](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts)（主仓库，问题与合并请求请提在这里）与 [AtomGit](https://atomgit.com/OpenHarmonyPCDeveloper/ohpcd-artifacts)（从 GitHub 同步过去的同一份代码）。英文文档见 [README.en.md](README.en.md) 与 [`docs/en/`](docs/en/)。
 
@@ -32,7 +32,7 @@
 | `cmd/ohpcd-artifacts` | 采集组件的命令行程序 |
 | `cmd/contractcheck` | 核对发布集的命令行程序 |
 | `internal/config` | 设置文件与环境变量里的凭据 |
-| `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`、`export`、`compare`、`seed-adapted`、`python-load`、`python-reload`、`package`、`serve`；运行记录、文件锁、状态文件 |
+| `internal/jobs` | 每件事：`registry`、`support`、`conan`、`brew`，一次做完这四件事的 `collect`；`export`、`compare`、`seed-adapted`、`python-load`、`python-reload`、`package`、`serve`；运行记录、文件锁、状态文件 |
 | `internal/pyload` | `python-load`、`python-reload`：从组件自己的库生成把 Python 两张表装进平台数据库用的文件（装载、核对、撤回三个脚本，清单） |
 | `internal/release` | `package`：从组件自己的库生成流水线发布的数据包（《制品数据发布格式 约定》第 3.6、3.7 节）——平台各表的 13 个附件、说明文件 `release.json`、校验文件 `SHA256SUMS`，可以另带状态附件 `state.tar.gz`（流水线下一次运行取回状态用）；`contractcheck check-release` 核对这样的数据包，`check-state` 核对从 Release 下载下来的说明文件、校验文件与状态附件三个文件。发布数据包时用到的三个判断也在这里：这一期要不要建 Release、发布了以后删哪些旧的 Release、从 Release 下载下来的文件怎样放回数据包的目录（`contractcheck release-decide`、`release-select`、`release-restore`） |
 | `internal/state` | `state save`、`state restore`、`state info`：把数据目录最上一层的文件存成一个包（包里第一个文件是它的说明 `state.json`），逐个核对包里的文件与说明以后放回数据目录 |
@@ -48,6 +48,7 @@
 | `tools/conan_requirements.py` | 按「包名==版本」的清单，从 PyPI 的接口取出每个版本全部 wheel 的 SHA-256，写出带摘要的 pip 清单（`.github/publish/requirements-conan.txt` 就是它生成的）。更新 Conan 的版本时改参数重新生成 |
 | `.github/workflows/probe-sources.yml`、`.github/probe/probe_sources.py` | 探测用的工作流，只用手动触发：从 GitHub 的运行环境对采集的各个来源各发一次只读请求（不重试、不带凭据），另装固定版本的 Conan 2、取 Go 模块各一次。不采集、不推送、不发布、不读取任何机密；仓库的默认权限是只读。每个来源的状态码、用时、限流的应答头写在这一步的摘要和日志里 |
 | `.github/workflows/publish.yml`、`.github/publish/release.sh`、`.github/publish/state.sh`、`.github/publish/env.sh`、`.github/publish/collect.sh`、`.github/publish/requirements-conan.txt` | 发布数据包用的工作流（见「发布数据包的工作流」一节），手动触发或定时触发（世界时 4 点起每 3 小时一次）：恢复状态、准备环境、采集、存状态、生成数据包、发布 |
+| `.github/workflows/release.yml`、`.github/release/build.sh`、`.github/release/publish.sh` | 发布程序用的工作流（见「下载现成的程序」一节）：推送 `v` 开头的标签时，把组件编译成四个平台的程序包与校验文件（`build.sh`），为这个标签建一个草稿 Release 并上传（`publish.sh`），核对以后由人发布；手动触发时只编译，不建 Release |
 | `.github/workflows/ci.yml` | 门禁用的工作流：每次推送到 `main` 与每个合并请求上运行整套门禁——格式、静态检查、带竞态检测的测试、连数据库的测试、模块文件检查、脚本与工作流检查、凭据扫描、文档检查（见「测试」一节）；全部通过，合并请求才能合并 |
 | `.github/dependabot.yml` | 依赖的自动更新：Go 模块与工作流里用到的动作，每周检查一次，有新版本时开合并请求 |
 
@@ -68,6 +69,64 @@ go build -o contractcheck ./cmd/contractcheck
 
 两条命令的最后一行都是「结论：通过」，退出码是 0。采集各个来源、生成数据包并发布由工作流完成（见「发布数据包的工作流」）；在本机手动运行各个子命令的做法见「用法」与「设置与凭据」。
 
+## 下载现成的程序
+
+不想编译时，可以直接下载编译好的 `ohpcd-artifacts`。程序包发布在本仓库 GitHub 的 Release 上，每个版本一个（标签以 `v` 开头，如 `v0.1.0`）：<https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/releases>。
+
+每个版本有四个程序包（Linux 与 macOS 各两种架构）和一个校验文件 `SHA256SUMS`。每个程序包是一个压缩包，里面有程序 `ohpcd-artifacts`、`LICENSE` 与 `NOTICE`：
+
+| 文件 | 用在哪里 |
+|---|---|
+| `ohpcd-artifacts-<版本>-linux-amd64.tar.gz` | Linux，x86-64 |
+| `ohpcd-artifacts-<版本>-linux-arm64.tar.gz` | Linux，ARM64 |
+| `ohpcd-artifacts-<版本>-darwin-amd64.tar.gz` | macOS，Intel 芯片 |
+| `ohpcd-artifacts-<版本>-darwin-arm64.tar.gz` | macOS，Apple Silicon |
+
+程序不依赖系统上的其他库。下载以后先核对，再解开放进 `PATH`（下面的 `<版本>` 换成实际的版本）：
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf ohpcd-artifacts-<版本>-linux-amd64.tar.gz
+sudo install -m 755 ohpcd-artifacts-<版本>-linux-amd64/ohpcd-artifacts /usr/local/bin/ohpcd-artifacts
+ohpcd-artifacts version
+```
+
+`version` 打印程序的版本与提交号，版本与下载的相同就是对的。
+
+### 在设备上运行
+
+1. **设置文件**（可以没有）。没有设置文件时全部取默认值（见「设置与凭据」）。默认的路径是给生产机定的，在别的设备上运行时写一个设置文件，至少改 brew 的两个路径：
+
+   ```yaml
+   brew:
+     repo_dir: /var/lib/ohpcd-artifacts/brew
+     out_path: /var/lib/ohpcd-artifacts/brew-manifest.json
+   ```
+
+2. **制品仓的令牌**。同步制品仓要登录：令牌放在环境变量 `CNB_REGISTRY_TOKEN` 里（用户名默认是 `cnb`；令牌由运行程序的人放进自己的环境，不写进设置文件，也不写进命令）。没有令牌时 `registry` 这件事以 4 结束，其余三件照常运行。
+
+3. **四件事各需要什么**。`conan` 要设备上有 conan 命令（Conan 2），并设置环境变量 `CONAN_HOME`（制品仓的 remote 登记在它指到的配置目录里，名字与设置里的 `conan.remote` 相同，默认是 `ohpcd`）；需要登录制品仓时用 conan 自己的命令登录，组件不读 conan 的登录信息。`brew` 要有 `git` 与 `python3`；`registry` 与 `support` 只要能联网。
+
+4. **运行**。一条命令依次做完四件事：
+
+   ```sh
+   ohpcd-artifacts collect --config <设置文件> --data-dir <数据目录> --run-dir <运行时目录>
+   ```
+
+   某一件事没有成功不影响后面的几件事。标准输出是一份 JSON，每一件事一项：成功没有、用时、没有成功的原因与退出码。有事情没有成功时退出码不是 0。每天运行一次时把它写进 cron；运行得比每天一次勤时加 `--due`，只运行今天（世界时）还没有成功运行的几件事。
+
+5. **取结果**。采集的数据在数据目录里组件自己的库中。要得到与流水线发布的格式相同的数据包（平台各表的附件、`release.json`、`SHA256SUMS`），运行：
+
+   ```sh
+   ohpcd-artifacts package --out-dir <输出目录> --repository <组织/仓库> --config <设置文件> --data-dir <数据目录> --run-dir <运行时目录>
+   ```
+
+   `--repository` 记的是数据包的归属；自己留用时写任意一个「组织/仓库」形式的名字。
+
+### 发布新版本的做法
+
+维护者在版本号定下以后推送一个 `v` 开头的标签（如 `v0.1.0`）。工作流「发布程序」（`.github/workflows/release.yml`）把组件编译成上面四个程序包与校验文件（`build.sh`），为这个标签建一个草稿 Release 并上传（`publish.sh`）；下载回来核对、试运行以后再发布这个 Release。手动触发这个工作流只编译、不建 Release，用来先验证编译过程。数据包的 Release 以 `catalog-` 开头，由另一个工作流管理，两者互不影响。
+
 ## 用法
 
 在仓库根目录编译（Go 1.27 及以上；`go.mod` 的 `toolchain` 一行写着编程序用的版本，运行机器上自带的 Go 比它旧时，`go` 命令自己取那一个版本来用）：
@@ -85,6 +144,8 @@ go build -o contractcheck ./cmd/contractcheck
 | `support` | 上游支持列表、npm 清单、每日快照、热门制品统计。`--only python` 或 `--only npm` 只做其中一个源 | 只写组件自己的库 |
 | `conan` | 在本机调用 conan 命令行列出 Conan 制品仓里的包 | 只写组件自己的库 |
 | `brew` | 更新 brew 配方仓库的检出，运行仓库里的脚本生成配方清单，写入官方配方清单的条数 | 配方仓库的检出、配方清单文件（设置里不推送时写在数据目录里）；库里只记运行记录 |
+| `collect` | 一条命令依次做完 `registry`、`conan`、`support`、`brew` 四件事（给在本机单独运行组件的设备用，见「下载现成的程序」）。某一件事没有成功不影响后面的几件事。`--due` 只运行今天（世界时）还没有成功运行的几件事，判断的办法与流水线的定时运行相同 | 与单独运行这四件事时相同 |
+| `version` | 打印这个程序的版本与提交号（编译时写进程序）。不读设置文件 | 不写任何东西 |
 | `export` | 生成发布集：数据有变化的文件才换；`--no-push` 只生成、比较，不推送 | 组件自己的检出发往 `data` 分支（设置里允许推送时）、指纹文件（只生成、不推送时写在数据目录里） |
 | `compare` | 把组件将要写进平台表的内容与旧采集写进平台表的内容逐表比较 | 不写任何库；只读平台的表 |
 | `seed-adapted` | 切换的时候运行一次：把平台的表 `npm_packages` 里现有的适配包行（`@ohos-ports/` 下、类型是 `adapted`）抄进组件自己的库，只抄组件的库里没有的行 | 组件自己的库；只读平台的表 |
@@ -128,6 +189,7 @@ ohpcd-artifacts serve
 | 2 | 用法不对 |
 | 3 | 这件事已有运行在进行（文件锁被占用）。`serve` 不用这个退出码：同一件事已在运行时，它回 `409` |
 | 4 | 制品仓的认证失败（`registry`）：令牌没有配置，或者已经过期、不正确（接口回答 401、403）。流水线据此不生成数据包、不建 Release |
+| — | `collect` 有事情没有成功时，退出码是没有成功的那几件事里最要紧的一个：先是 1，其次 3，最后 4 |
 
 每次运行的标准输出是一份 JSON（`result`，有的带 `details`、`elapsed_seconds`；`registry` 带 `--only` 时另有 `only`，列出给出的几项；`serve` 不输出）；日志写在标准错误输出。
 
@@ -166,10 +228,10 @@ ohpcd-artifacts serve
 
 | 环境变量 | 哪些子命令用 | 内容 |
 |---|---|---|
-| `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN` | `registry`、`support`、`serve` | 制品仓的认证。令牌没有配置，或者接口回答 401、403（令牌已过期或不正确）时，`registry` 这件事以 4 退出，出错信息里写明连这是第几次 |
-| `GITHUB_API_TOKEN` | `support` | 访问 GitHub 的接口（列「无需适配清单」的目录）时带的令牌，只发给设置里 `support.gh_contents_url` 的那一个主机。流水线里由 Actions 自动提供（值取 GitHub 自动给的令牌）；不设置时匿名访问，按出口地址计限额（每小时 60 次，运行机的出口地址多人共用） |
+| `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN` | `registry`、`support`、`collect`、`serve` | 制品仓的认证。令牌没有配置，或者接口回答 401、403（令牌已过期或不正确）时，`registry` 这件事以 4 退出，出错信息里写明连这是第几次 |
+| `GITHUB_API_TOKEN` | `support`、`collect` | 访问 GitHub 的接口（列「无需适配清单」的目录）时带的令牌，只发给设置里 `support.gh_contents_url` 的那一个主机。流水线里由 Actions 自动提供（值取 GitHub 自动给的令牌）；不设置时匿名访问，按出口地址计限额（每小时 60 次，运行机的出口地址多人共用） |
 | `CNB_PURGE_REGISTRIES` | `registry`、`serve` | 逗号分隔的仓库名；写了就覆盖设置里的 `registry.purge_registries` |
-| `OHPCD_DB_URL` | `compare`、`seed-adapted`；设置里 `platform.write` 为真时的 `registry`、`support`、`conan` | 平台数据库的连接串。`compare`、`seed-adapted` 只读；`platform.write` 为真时组件用它写平台的表。没有设置时 `compare`、`seed-adapted` 出错，`platform.write` 为真时这三件事出错并说明原因。`python-load`、`python-reload` 不连数据库，不用它 |
+| `OHPCD_DB_URL` | `compare`、`seed-adapted`；设置里 `platform.write` 为真时的 `registry`、`support`、`conan`（`collect` 运行到这几件事时相同） | 平台数据库的连接串。`compare`、`seed-adapted` 只读；`platform.write` 为真时组件用它写平台的表。没有设置时 `compare`、`seed-adapted` 出错，`platform.write` 为真时这三件事出错并说明原因。`python-load`、`python-reload` 不连数据库，不用它 |
 | `OHPCD_GIT_PUSH_TOKEN` | `export` | 推送 `data` 分支的令牌；git 的凭据助手从这里取。仓库地址是 `http…` 而令牌没有配置时，这一次不推送并报错 |
 | `BREW_JWS_PRIVATE_KEY` | `export` | 生成 brew 签名文件的脚本用的私钥文件的位置。组件在运行脚本以前先检查这个文件存在并且能打开（见「每件事的细节」）。值指到现有的那一把私钥，不复制出第二份；这个文件不能删除、移动或改名——脚本找不到它时会新生成一把密钥，签名就对不上了 |
 | `DISCOVERY_FINGERPRINTS_PATH` | `export` | 网关读的指纹文件的位置。这一次导出会推送时才写它；只生成、不推送时指纹写在数据目录里的 `fingerprints.json`。没有设置时网关读的那一份不写 |
@@ -185,6 +247,7 @@ ohpcd-artifacts serve
 - `support`：两个源各自处理失败，一个失败不影响另一个，但只要有一个失败这次运行就记成失败；热门制品统计失败只记日志。热门制品统计要列制品仓的两个仓库，用到 `CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN`；列不到包时这一次不写统计（上一次的留着），报告的 `hot_error` 里写明哪一页没有取到，不把「没有取到」写成 0。读上游支持列表的表格时只取前 5 列，之后多出来的列不取。同步完成的时刻写进 `support_sync_state`，写法与旧采集相同（Python 的 `str(datetime)`，如 `2026-12-20 18:12:20.259348+00:00`）——这一列是文字，接口原样带给前端。
 - `conan`：运行 `conan list '*' -r <conan.remote> -f json`。制品仓的登录信息在 conan 自己的配置里，组件不读。conan 从环境变量 `CONAN_HOME` 找它的配置目录（制品仓登记在那里）；服务单元文件里设置了这个变量，手工运行时要把它带在环境里。组件在列包以前先检查它：`CONAN_HOME` 没有设置、或指到的目录不存在时不运行 conan，映像与平台的表都不写，这次运行记成失败并写明原因（没有设置时 conan 会在运行用户的主目录里新建一个配置目录，那里没有登记制品仓）。Conan 2 在远程出错时（地址不对、没有登录）退出码仍是 0，只在输出的 JSON 里写一个 `error`；组件把这种情况当作这件事出错，不当作仓是空的。组件调用命令行（conan、git、python3）时都在数据目录里运行，不依赖启动程序时的当前目录：Conan 2 会从当前目录往上找工作区文件，当前目录读不到时它直接出错。conan 的列表里没有说明（description）：写组件的库和写平台的表时，取到的说明是空就保留原来的值，取到了说明才改写；新插入的行说明是空。
 - `brew`：配方仓库的检出不存在时克隆，存在时取回远端、硬重置到远端跟踪分支（更新到远端的最新提交）；运行 `brew.gen_script` 生成 `brew.out_path`。取回与硬重置任何一步失败时不再往下做：有上一次的清单就沿用（结果里 `manifest` 写 `kept-old`），没有时这一次运行记成失败。报错是锁时——另一个程序正在改同一个检出，例如接管前一天还在运行的旧采集程序——等 30 秒把取回与硬重置再做一遍，只重试一次，再失败才照上面处理。设置里 `export.push` 为 `false` 时清单不写 `brew.out_path`（那是网关读的文件，并行运行期间由旧的同步写着），写进数据目录里的 `brew-manifest.json`，留着比对。组件在 `brew.repo_dir` 与 `export.checkout_dir` 两个检出里运行 git，这两个目录要属于运行组件的用户：git 不允许别的用户（root 也不行）在属主是别人的仓库里工作（报 `detected dubious ownership`）。
+- `collect`：依次运行 `registry`、`conan`、`support`、`brew`，每一件事与单独运行它时相同（各加各的文件锁、各记各的运行记录）。某一件事没有成功不影响后面的几件事；标准输出的报告里每一件事一项（运行了没有、成功没有、用时、没有成功的原因与退出码、这件事自己的报告）。`--due` 时先按天判断（与 `due` 子命令相同），今天已经成功运行过的几件事不运行，只记下原因。
 - `export`：生成四个清单（`python-status.json.gz`、`python-packages.json.gz`、`npm-packages.json.gz`、`conan-packages.json.gz`；设置 `export.include_wheels` 时加 `python-wheels.json.gz`），调用 distro 检出里的 `tools/gen_manifest.py` 生成 `manifest.json`，调用 `tools/gen_brew_jws.py` 生成 `ohpcd-brew-formula.jws.json`。每个文件与 `data` 分支上一批比较：没有变的沿用上一批的文件，有变化的才换；`manifest.json` 与 brew 签名文件的两步出错时记为「跳过」，结果里 `manifest`、`jws` 两项写 `skipped:` 与原因。运行 `tools/gen_brew_jws.py` 以前，组件先检查 `BREW_JWS_PRIVATE_KEY` 指到的密钥文件：给了位置、是普通文件、能打开才运行脚本；不满足时不运行（脚本在密钥文件不存在时会在那个位置新生成一把密钥来签名，这样的签名读的一方核对不过），`jws` 记为「跳过」并写明原因，原因里不带路径。一项被跳过时这一批照常处理：其余有变化的文件照常提交、推送；被跳过的文件这一批不生成，`data` 分支上沿用上一批的版本（`state` 记 `unchanged`），上一批里没有它时记为 `missing`，日志里告警。所以结果里有 `skipped:` 的项时这一次运行不算失败，要停下来弄清原因。清单的来源表一行都没有时（这件事还没有运行过，或者运行失败），这个文件这一批不生成：上一批有就沿用，没有就记为 `missing`，结果里的 `reason` 写明「来源表没有行」。指纹只在有变化时才变；指纹文件只在指纹变化时重写。指纹文件描述的是 `data` 分支上发布着的文件，网关按它生成发现文档，所以只在这一次导出会推送时（设置里 `export.push` 不是 `false`、也没有带 `--no-push`）才写网关读的那一份，位置由 `DISCOVERY_FINGERPRINTS_PATH` 给出；只生成、不推送时 `data` 分支还是旧的导出在推送，指纹文件也由它写，组件把指纹写进数据目录里的 `fingerprints.json`，留着比对。生成 brew 签名文件用的配方清单：设置里 `export.push` 为 `false` 时先找数据目录里的 `brew-manifest.json`（brew 这件事这时写在那里），没有时再用 `export.brew_manifest`、`export.brew_manifest_2`。推送时只提交换掉的文件。清单顶层的 `note` 只是说明文字，比较时不看它。
 - `compare`：组件这一边是库里 8 张表的映像，加上由 `registry_files` 得出的 `python_wheels`（平台标记是 `ohos_aarch64` 的 wheel）；平台那一边是对应的 9 张表。逐表比较每一行、每一列。时间列不比；平台上有而组件没有的行里，版本写作 `latest` 的行算允许的差别，这些行的键按包名列在这张表的 `allowed_latest_keys`；两边都有的行里，只有 `pull_count` 一列不同、并且组件的数不小于平台的数的行记成「计数只增」，每张表写明这一类有多少行（`counter_only_rows`），不算要解释的差别，其余的不同照旧列出；另有四类已经有解释的差别分开列在每张表的 `explained` 里，也不算要解释的差别——分类更新（组件取到的分类比平台上的新）、平台上版本写作 `latest` 的行、每日快照各留各的行（`python_support_daily`、`npm_daily`）、样例库模板带的示例行（按样例库的模板建的库里自带的行，`python_support` 的 `purepy-ref`、`pyexample`、`pyexample-tools` 与 `reg_packages` 的 `example-tools`、`libexample`、`libexample-core`），每一类写明行数、原因与几条例子；`python_wheels` 不比 `size`；随运行的时刻变化的两列只比写法、不比内容——`hot_packages_stats` 的 `payload`（比顶层的键与每个列表的项数，下载量与排名不比）与 `support_sync_state` 的 `value`（比是不是同一种时间的写法），报告里每张表的 `columns_shape_compared` 列出这样的列，写法不同（例如一边没有列到包、列表是空的）照旧算差别；平台上是空的、现在也没有别的程序写的表不算差别。对平台的库只在只读事务里查询。标准错误输出里每张表一行，最后是要解释的差别的行数。核对某几行差别时用 `--examples N` 调大每类差别列出的条数（缺省 20）。
 - 写平台的表（设置里 `platform.write` 为真时；`registry`、`support`、`conan` 三件事做）：每件事结束时，把这件事涉及的几张映像写进平台对应的表——`support` 写 `python_support`、`python_support_daily`、`support_sync_state`、`npm_packages`、`npm_daily`、`hot_packages_stats`；`registry` 写 `python_packages`、`reg_packages`；`conan` 写 `reg_packages`。写法照旧采集：一张表一个事务，先按唯一键插入或更新（`pull_count` 取到的数是 0 时留平台原来的数；`python_support` 里 `api_report` 来源的行的支持标记与成功日期不动），再按这张表的删除规则删除——`python_support` 删来源是 `registry_only`、包名不在 `python_packages` 里的行；`npm_packages` 删类型是 `adapted`、名字不是 `@ohos-ports/` 开头的行；`python_packages`、`reg_packages` 只在仓库名在删除名单里时删除，并且映像里的包名不到平台里的 60% 时不删，`reg_packages` 只删网页地址里带这个仓库名的行；Conan 采集不删除，说明是空时保留平台原来的说明。这件事自己出错时，映像里成功的部分照写；平台的表写失败时这次运行记为失败，结果里的 `platform` 一项列出每张表写了多少行、删了多少行。全部的表的方式下不写 `python_wheels`。只写 Python 两张表的方式（设置 `platform.tables: [python_packages, python_wheels]`）下 `registry` 只写这两张表，都只插入、不更新、不删除：`python_packages` 按包名与版本，平台里已有的行不动；`python_wheels` 按文件名，行由 `registry_files` 得出——为本平台编译的 wheel（平台标记是 `ohos_aarch64`）、包在制品仓的 PyPI 仓库的列表里、所属的版本标签有名字（不是空、不是 `latest`），与发布文件 `python-wheels.json.gz` 取同样的文件；每一行的 `package_id` 按包名与版本在 `python_packages` 里找，找不到的行不写；`size` 写组件库里这个文件的大小（字节，取法见上面 `registry` 一项），没有取到时写 0（表示未知）；`python_tag`、`abi_tag`、`sha256` 没有值时写空串（这三列在平台的表里不能为空）。`python_packages` 没有写成时不写 `python_wheels`。这种方式下 `registry` 不删除任何行。`compare` 始终只读。

@@ -10,6 +10,13 @@
 //	    在本机用 conan 命令行列出 Conan 制品仓里的包。只写组件自己的库。
 //	ohpcd-artifacts brew
 //	    更新 brew 配方仓库，生成配方清单，写入官方配方清单的条数。
+//	ohpcd-artifacts collect [--due]
+//	    一条命令依次做完 registry、conan、support、brew 四件事（给在本机单独运行组件的设备用）。
+//	    一件事没有成功不影响后面的几件事；最后有事情没有成功时退出码不是 0，标准输出的报告里记着每一件事的情况。
+//	    --due 只运行今天（世界时）还没有成功运行的几件事（与流水线的定时运行相同的判断）。
+//	ohpcd-artifacts version
+//	    打印这个程序的版本与提交号。版本是编译时写进来的标签（发布程序的工作流编译时写入），提交号没有写入时取编译信息里的。
+//	    不读设置文件。
 //	ohpcd-artifacts export [--no-push]
 //	    生成发布集：数据有变化的文件才换，有文件换了才推送 data 分支，指纹变了才重写指纹文件。
 //	    --no-push 只生成、比较，不推送。
@@ -75,6 +82,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/buildinfo"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/config"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/jobs"
 	"github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts/internal/redact"
@@ -112,6 +120,7 @@ func main() {
 	var stateOut, stateIn, stateRunID, expectTag string
 	var dueWrite string
 	var dueAll bool
+	var collectDue bool
 	switch job {
 	case "package":
 		fs.StringVar(&outDir, "out-dir", "", "数据包写到的目录（还不存在，或者是空目录）")
@@ -142,6 +151,8 @@ func main() {
 		fs.StringVar(&only, "jobs", "", "只运行这几件事，逗号分隔（registry、conan、support、brew）；不给时按天判断")
 		fs.BoolVar(&dueAll, "all", false, "全部运行，不做判断（手动运行没有指定要运行哪几件时用）")
 		fs.StringVar(&dueWrite, "write", "", "把这一次要运行的几件事写进这个文件，一行一个")
+	case "collect":
+		fs.BoolVar(&collectDue, "due", false, "只运行今天（世界时）还没有成功运行的几件事")
 	case "registry":
 		fs.StringVar(&only, "only", "", "只处理这些项，逗号分隔：仓库名（如 pypi）或「仓库名/包名」（如 pypi/numpy）")
 		fs.BoolVar(&skipFiles, "skip-files", false, "不取文件列表页")
@@ -154,7 +165,7 @@ func main() {
 		fs.IntVar(&examples, "examples", 20, "每类差别最多列出几条例子；核对时可以调大，把全部差别列出来")
 	case "python-load", "python-reload":
 		fs.StringVar(&outDir, "out-dir", "", "输出目录：装载、核对、撤回三个脚本，清单，wheel 文件的清单写在这里（里面已经有这些文件时不覆盖）")
-	case "conan", "brew", "serve", "seed-adapted", "help", "-h", "--help":
+	case "conan", "brew", "serve", "seed-adapted", "version", "help", "-h", "--help":
 		// 这几个子命令现在没有自己的选项。
 	default:
 		fmt.Fprintf(os.Stderr, "不认识的子命令：%s\n\n", job)
@@ -169,9 +180,9 @@ func main() {
 		return
 	}
 
-	// state 的几件事只看数据目录，不读设置文件（流水线里恢复状态在准备环境以前，那时还没有设置文件）。
+	// state 的几件事只看数据目录，不读设置文件（流水线里恢复状态在准备环境以前，那时还没有设置文件）；version 也不读。
 	var cfg config.Config
-	if job != "state" {
+	if job != "state" && job != "version" {
 		var err error
 		if cfg, err = config.Load(*configPath); err != nil {
 			fmt.Fprintln(os.Stderr, "读设置文件出错:", redact.String(err.Error()))
@@ -188,6 +199,19 @@ func main() {
 	ctx := context.Background()
 
 	switch job {
+	case "collect":
+		started := time.Now()
+		report, err := jobs.RunCollect(ctx, cfg, sec, paths, jobs.CollectOptions{Due: collectDue}, log)
+		printJSON(map[string]any{"result": report, "elapsed_seconds": roundSeconds(time.Since(started))})
+		if err != nil {
+			printErr("collect", err)
+			os.Exit(1)
+		}
+		// 没有成功的事记在报告里；退出码与单独运行没有成功的那件事时相同（几件都没有成功时取最要紧的一个）。
+		os.Exit(report.ExitCode)
+	case "version":
+		version, commit := buildinfo.Current()
+		printJSON(map[string]any{"version": version, "commit": commit})
 	case "registry":
 		opts := jobs.RegistryOptions{SkipFiles: skipFiles, RefetchFiles: refetchFiles}
 		for _, s := range strings.Split(only, ",") {
@@ -368,6 +392,8 @@ func usage() {
   support    上游适配清单、npm 清单、每日快照、热门制品（--only python 或 npm）
   conan      Conan 采集
   brew       brew 配方同步
+  collect    一条命令依次做完 registry、conan、support、brew 四件事（--due 只运行今天还没有成功运行的几件事）
+  version    打印这个程序的版本与提交号
   export     生成发布集，有变化才推送，写指纹文件
   serve      在本机套接字上接收平台的调用
   compare    并行运行期间比对组件与旧采集写出的内容（--examples N 调大例子的条数）
@@ -389,5 +415,6 @@ func usage() {
   --run-dir <目录>    运行时文件的目录（默认 /run/ohpcd-artifacts）
 
 退出码：0 成功；1 出错；2 用法不对；3 这件事已有运行在进行；4 制品仓的认证失败（registry：令牌没有配置，或者已过期、不正确）。
+collect 有事情没有成功时，退出码是没有成功的那几件事里最要紧的一个（先是 1，其次 3，最后 4）。
 `)
 }
