@@ -8,7 +8,7 @@ The repository of the artifact-collection component: it collects information abo
 
 The code repository is hosted on two platforms with identical content: [GitHub](https://github.com/OpenHarmonyPCDeveloper/ohpcd-artifacts) (the primary repository; please file issues and pull requests there) and [AtomGit](https://atomgit.com/OpenHarmonyPCDeveloper/ohpcd-artifacts) (the same code, synchronized from GitHub). The English documents are in [README.en.md](README.en.md) and [`docs/en/`](docs/en/).
 
-How to contribute is in [CONTRIBUTING.md](CONTRIBUTING.md); how to report a security problem is in [SECURITY.md](SECURITY.md); where to get help is in [SUPPORT.md](SUPPORT.md); coding agents working in the repository should read [AGENTS.md](AGENTS.md). These files each hold the Chinese and the English text together.
+How to contribute is in [CONTRIBUTING.md](CONTRIBUTING.md); how to report a security problem is in [SECURITY.md](SECURITY.md); where to get help is in [SUPPORT.md](SUPPORT.md); coding agents working in the repository should read [AGENTS.md](AGENTS.md); everyone taking part follows the [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). These files each hold the Chinese and the English text together.
 
 ## Architecture diagram
 
