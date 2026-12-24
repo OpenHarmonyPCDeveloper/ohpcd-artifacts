@@ -300,7 +300,7 @@ ohpcd-artifacts serve
 - Conan 采集用主机上现有的 `conan` 命令（生产上是 2.30.0）与它现有的配置目录：`ohpcd-collector.service` 里设 `CONAN_HOME=/var/lib/ohpcd/conan2`，与原来的采集相同。这个目录现在属于 `ohpcd` 用户，权限 0755；正式安装时把权限改成 0750（架构会话第 18 条第六节）。手工运行 Conan 采集时要把 `CONAN_HOME` 带在环境里：组件在列包以前先检查它，没有设置、或指到的目录不存在时不运行，这次运行记成失败并写明原因。其余 5 个服务单元文件里没有 `Environment=` 这一行。
 - 数据库身份：设置里 `platform.write` 为真以后组件写平台的表，它连接平台数据库用的身份要有的权限见「每件事的细节」里「写平台的表」一项（9 张表的读写、使用 public 模式、建临时表，`python_packages_id_seq`、`python_wheels_id_seq`、`reg_packages_id_seq` 三个自增序号上的查询、使用与设值；只写 Python 两张表的方式用到其中 `python_packages`、`python_wheels` 两张表与两个序号）。这个身份和 `/etc/ohpcd-artifacts/secrets.env` 里的 `OHPCD_DB_URL` 由安装的人在建单元文件以前准备好。
 - 控制套接字 `/run/ohpcd-artifacts/control.sock` 由套接字单元建立，权限 `0600`、属于 `ohpcd`；运行时目录由 `tmpfiles.d/ohpcd-artifacts.conf` 在开机时建立（`0750 ohpcd`）。
-- 定时器都带 `Persistent=true`，停机错过的那次在开机后补跑。服务是 `oneshot`，没有启动超时（支持列表同步里 npm 下载量那一段被限流时可能运行几个小时）。
+- 定时器都带 `Persistent=true`，停机错过的那次在开机后补跑。服务是 `oneshot`，没有启动超时。
 - 单元文件在本机用 systemd 249 的 `systemd-analyze verify` 核对过；测试机与生产的 systemd 版本更新，安装时再核对一遍。
 
 安装用 `deploy/install-units.sh`：不带 `--apply` 时只列出要做什么。`--prefix test-` 把每个单元名加上前缀（测试机上用，不与管理页列出的定时器重名）；目录里已有的定时器文件默认不替换（生产上已有的 4 个定时器周期不变，安装的人先核对周期；确需替换时加 `--replace-timers`）。安装定时器就是切换：要按切换步骤的次序停旧的采集、再装组件的定时器，脚本不代劳；生产上的每一步都要事先得到同意。切换的步骤里，停掉旧的采集以后、装组件的定时器以前，以 `ohpcd` 用户运行一次 `ohpcd-artifacts seed-adapted`，把平台表里现有的适配包行抄进组件的库（见「每件事的细节」里 `seed-adapted` 一项；它读 `OHPCD_DB_URL`，运行时把这个变量放进进程环境，与定时运行时读的同一个值，不经过命令的参数）。
@@ -403,7 +403,7 @@ ohpcd-artifacts serve
 - 准备环境的做法在 `.github/publish/env.sh` 里，分三段。`conan-install` 在运行机的临时目录里建一个虚拟环境，只按 `.github/publish/requirements-conan.txt` 装 Conan 2：清单里每个包（Conan 与它依赖的 14 个包）的版本和这一个版本全部 wheel 的 SHA-256 都写明，pip 带上 `--require-hashes` 逐个核对，对不上就不装；只装 wheel、只从 PyPI 取；装完核对 `conan --version` 报的版本与清单里写的相同，不同时停下。`conan-remote` 在 Conan 的配置目录（`CONAN_HOME`）里登记制品仓，不登录（`conan list` 用的搜索接口匿名可用）；已有同名、同地址的条目时不改。`config` 写出流水线用的设置文件：不写平台的数据库、不推送，Conan 的程序与 brew 配方仓库检出的位置指向运行机的临时目录，其余的项取组件的默认值。brew 配方仓库由组件的 `brew` 子命令运行时自己检出，工作流不另外克隆。
 - 采集的做法在 `.github/publish/collect.sh` 里。它先让组件判断这一次要运行哪几件事（`ohpcd-artifacts due`）：手动运行指定了几件时只运行这几件，没有指定时全部运行；定时的运行按周期判断——每一件事上一次成功的时间加它的周期到了才运行（`registry`、`conan` 各 6 小时，`support` 24 小时，`brew` 1 小时）。组件的库里还没有成功的记录时全部运行。然后依次运行 `registry`、`conan`、`support`、`brew`，每件事带着 `CONAN_HOME`、设置文件、数据目录与运行目录；制品仓的令牌只交给 `registry` 与 `support`；GitHub 自动提供的令牌只交给 `support`（环境变量 `GITHUB_API_TOKEN`；它列「无需适配清单」的目录时访问 GitHub 的接口）。某一件事失败时，它日志的最后 30 行写进运行记录的摘要与运行日志，看得出是哪一步、什么错（组件写日志时已经遮盖凭据）。`registry` 的报告存起来，生成数据包时用它判断两张表允不允许删除；这一次没有运行 `registry` 时两张表都不允许删除。
 - 制品仓的认证失败时（令牌没有配置，或者已经过期、不正确：`registry` 以 4 退出），这一件事停下并写明连这是第几次，其余几件照常运行；这一次不生成数据包、不建 Release，状态照常保存。别的事失败时这一次运行记为失败。
-- 「生成数据包」作业的时限是 360 分钟：`support` 取 npm 的下载量时可能运行几个小时。
+- 「生成数据包」作业的时限是 360 分钟，给冷启动的一次运行留出余地（冷启动时 `registry` 要取全部包的文件列表页）。`support` 取 npm 的下载次数用 npm 的成批查询（一次请求最多 128 个包名，查的是适配包对应的上游包），几千个包只要几十次请求，不会被 npm 的接口限流。
 - `release.sh` 依次做：再核对一遍数据包；列出 Release，删掉上一次留下的草稿；仓库里已经有同一标签的 Release 时停下（标签只写到分钟，同一分钟里不发布两期）；建草稿并上传 `release.json`、`SHA256SUMS` 与 `platform/` 下的全部附件（数据包里带有状态附件 `state.tar.gz` 时也上传它）；把草稿里的附件下载回来，`release-restore` 放回目录，`check-release` 逐个核对；核对通过才发布，并标成最新的一期；删除保留期（14 天）以前的 Release。
 - Release 里的附件名不带目录：`platform/` 下的附件在 Release 里叫它自己的文件名（`gh` 上传时取文件的基本名字）。下载以后按说明文件里记的名字放回目录。
 - 同一个 Release 里全部附件不带目录的名字互不相同：生成数据包以后 `check-release` 核对；发布以前把附件下载回来、放回目录时再核对（两个附件的名字相同时 `release-restore` 拒绝放回，`check-release` 也不通过）。

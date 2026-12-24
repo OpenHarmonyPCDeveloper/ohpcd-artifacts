@@ -61,6 +61,13 @@ func New(timeout time.Duration, log *slog.Logger) *Client {
 // CloseIdleConnections 释放空闲的连接。
 func (c *Client) CloseIdleConnections() { c.http.CloseIdleConnections() }
 
+// GetOnce 发一次 GET 请求，不重试：给要自己掌握节奏与重试的调用方用（例如 npm 的成批查询）。
+// 不带查询参数；带了令牌时只发给设置里的那一个主机（与 Get 相同）。
+func (c *Client) GetOnce(ctx context.Context, rawURL string) (int, []byte, error) {
+	status, body, _, err := c.once(ctx, rawURL)
+	return status, body, err
+}
+
 // SetBearer 设访问 host 这一个主机时带的令牌（HTTP 的 Bearer）。host 取自地址里的主机名，带端口时要连端口一起写。
 // 别的主机不带；跳转到别的主机以后的请求也不带。
 func (c *Client) SetBearer(host, token string) {
