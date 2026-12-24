@@ -1,0 +1,146 @@
+# 发布程序：推送 v 开头的标签（如 v0.1.0）时，把组件编译成四个平台的程序包，为这个标签建一个草稿 Release。
+# 程序包的做法在 .github/release/build.sh 里：linux 与 macOS 各两种架构的压缩包，连同校验文件 SHA256SUMS。
+# 草稿不在这里发布（.github/release/publish.sh 只建草稿并下载回来核对）：由人下载、核对、试运行以后再发布，
+# 做法见 README「下载现成的程序」一节。
+# 也可以手动触发（不给标签）：只编译，把程序包留作这一次运行的附件，用来先验证编译过程；不建 Release。
+# 仓库的默认权限是只读。只有「建草稿 Release」的那一个作业另外要写权限，用来建草稿、上传附件、删除上一次留下的草稿。
+# 数据包的 Release（标签以 catalog- 开头）由 publish.yml 创建，两个工作流互不相干。用到的动作都固定到完整的提交号。
+name: 发布程序
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 写进程序的版本（如 0.1.0-test）；不填时是 dev。只编译，不建 Release
+        type: string
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    name: 编译程序包
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: 取组件的源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 推送标签时版本就是标签（v 加三段数字，后面可以带预发布名，如 v0.1.0-beta.1）；手动触发时是输入的版本，不填时是 dev。
+      # 提交号与提交的时间也写出来：提交号编进程序，时间用来让压缩包的内容是确定的。
+      - name: 定版本与提交号
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+          VERSION_INPUT: ${{ inputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = push ]; then
+            version="$TAG"
+            if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "标签 $version 的写法不对：应是 v 加三段数字，如 v0.1.0（后面可以带 -beta.1 这样的预发布名）。" >&2
+              exit 1
+            fi
+          else
+            version="${VERSION_INPUT:-dev}"
+            if ! printf '%s' "$version" | grep -Eq '^[0-9A-Za-z.+-]+$'; then
+              echo "版本里只能有数字、字母、点、加号与连字符：$version" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(git log -1 --format=%ct "$COMMIT")" >> "$GITHUB_OUTPUT"
+      - name: 编译四个平台的程序包并写校验文件
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.epoch }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          bash .github/release/build.sh . "$RUNNER_TEMP/dist" "$VERSION" "$COMMIT" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 试运行（linux/amd64 的程序包）
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir "$RUNNER_TEMP/smoke"
+          tar -xzf "$RUNNER_TEMP/dist/ohpcd-artifacts-$VERSION-linux-amd64.tar.gz" -C "$RUNNER_TEMP/smoke"
+          bin="$RUNNER_TEMP/smoke/ohpcd-artifacts-$VERSION-linux-amd64/ohpcd-artifacts"
+          "$bin" version
+          "$bin" help > /dev/null
+      - name: 把程序包交给「建草稿 Release」的作业（推送标签时）
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program
+          path: ${{ runner.temp }}/dist
+          retention-days: 1
+          if-no-files-found: error
+      # 手动触发时不建 Release：程序包留作这一次运行的附件，保留 7 天，供下载核对。
+      - name: 把程序包留作这一次运行的附件（手动触发时）
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ohpcd-artifacts-program
+          path: ${{ runner.temp }}/dist
+          retention-days: 7
+          if-no-files-found: error
+  release:
+    name: 建草稿 Release
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: 取组件的源码（建草稿 Release 的脚本在这里；不把令牌留在检出的目录里）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 取回程序包
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program
+          path: ${{ runner.temp }}/dist
+      - name: 写 Release 的正文
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          {
+            echo "ohpcd-artifacts $TAG"
+            echo
+            echo '四个平台的程序包（每个包里是程序 `ohpcd-artifacts`、`LICENSE` 与 `NOTICE`）与校验文件 `SHA256SUMS`。'
+            echo '下载以后先核对：`sha256sum -c SHA256SUMS`。下载、设置与运行的做法见 README 的「下载现成的程序」一节。'
+            echo
+            echo 'Program packages for four platforms (each holds the program `ohpcd-artifacts`, `LICENSE` and `NOTICE`) and the checksum file `SHA256SUMS`.'
+            echo 'Verify after downloading: `sha256sum -c SHA256SUMS`. For downloading, setting up and running, see the section on downloading the prebuilt program in the README.'
+            echo
+            echo "对应的提交（commit）：$COMMIT"
+          } > "$RUNNER_TEMP/notes.md"
+      - name: 建草稿 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          code=0
+          bash .github/release/publish.sh "$RUNNER_TEMP/dist" "$TAG" "$GITHUB_REPOSITORY" "$RUNNER_TEMP/notes.md" \
+            > "$RUNNER_TEMP/publish.log" 2>&1 || code=$?
+          cat "$RUNNER_TEMP/publish.log"
+          {
+            echo "### 建草稿 Release（$TAG）"
+            echo '```'
+            cat "$RUNNER_TEMP/publish.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $code

@@ -7,7 +7,7 @@
 在这个仓库里工作的编程助手（AI 编程助手、自动程序）按下面的做。与人协作时的做法见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 1. **先说明改动范围。** 改代码、工作流或文档以前，先说明打算改哪些文件、改成什么样；得到同意再动手。
-2. **改动走合并请求。** 从 `main` 开分支，不直接推送到 `main`；不改写已经推送的历史，不强推，不建标签。Release 与标签由发布数据的工作流创建，不用来发布程序的版本。
+2. **改动走合并请求。** 从 `main` 开分支，不直接推送到 `main`；不改写已经推送的历史，不强推。标签只在两种情况下使用，都不是改代码时建的：数据包的 Release 与标签（`catalog-` 开头）由发布数据的工作流创建；程序的版本用 `v` 开头的标签（如 `v0.1.0`）发布，标签由维护者在版本号定下以后推送，发布程序的工作流据此编译并建一个草稿 Release，核对以后再发布。
 3. **提交以前运行检查。** 在仓库根目录运行，全部通过再提交：`gofmt -l ./internal ./cmd`（不列出任何文件）、`go vet ./...`、`go test ./... -count=1`。提交说明的第一行写成 `[制品采集] 一句话`。
 4. **不碰凭据。** 不读取、不复制、不输出任何带凭据的文件；令牌、密码、私钥不进命令行、不进文件、不进日志、不进消息。不向任何人索要凭据；需要时说清楚是哪一样，由本人去放在仓库的机密或环境变量里。
 5. **这是公开的仓库。** 凭据、内网地址、服务器上的路径、个人的姓名与邮箱，不写进代码、文档、提交说明和运行记录。
@@ -22,7 +22,7 @@
 Coding agents working in this repository (AI coding assistants, automated programs) follow the rules below. For how people work together, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 1. **State the scope first.** Before changing code, a workflow or documentation, state which files you intend to change and how; wait for agreement before making the change.
-2. **Changes go through pull requests.** Create a branch from `main`; do not push to `main` directly. Do not rewrite pushed history, do not force-push and do not create tags. Releases and tags are created by the workflow that publishes data; they are not used for versioning the programs.
+2. **Changes go through pull requests.** Create a branch from `main`; do not push to `main` directly. Do not rewrite pushed history and do not force-push. Tags are used only in two situations, and neither is created while changing code: the Releases and tags of data packages (starting with `catalog-`) are created by the workflow that publishes data; a version of the program is published with a tag starting with `v` (such as `v0.1.0`), which the maintainer pushes once the version number has been decided, and the workflow that publishes the program then builds it and creates a draft Release, which is published after it has been checked.
 3. **Run the checks before committing.** From the root of the repository, and commit only when all of them pass: `gofmt -l ./internal ./cmd` (lists nothing), `go vet ./...`, `go test ./... -count=1`. The first line of a commit message is `[制品采集] one line`.
 4. **Do not touch credentials.** Do not read, copy or print any file that holds a credential; tokens, passwords and private keys never go into command lines, files, logs or messages. Do not ask anybody for a credential; when one is needed, say which one, and let that person put it in the repository secrets or an environment variable.
 5. **This is a public repository.** Credentials, internal addresses, paths on servers, and personal names and e-mail addresses are never written into code, documentation, commit messages or run logs.
