@@ -156,9 +156,9 @@ func Check(dir string, opts CheckOptions) CheckResult {
 		}
 		cf := CheckedFile{Name: f.name, Bytes: len(data), Rows: -1}
 		sha := sha256Hex(data)
-		cf.OK = len(data) == f.bytes && sha == f.sha256 && sumsByName[f.name] == sha
+		cf.OK = int64(len(data)) == f.bytes && sha == f.sha256 && sumsByName[f.name] == sha
 		switch {
-		case len(data) != f.bytes:
+		case int64(len(data)) != f.bytes:
 			r.Problems = append(r.Problems, fmt.Sprintf("%s：%d 字节，说明文件里记的是 %d 字节", f.name, len(data), f.bytes))
 		case sha != f.sha256:
 			r.Problems = append(r.Problems, fmt.Sprintf("%s：SHA-256 与说明文件里记的不同", f.name))
@@ -171,10 +171,10 @@ func Check(dir string, opts CheckOptions) CheckResult {
 			for _, p := range problems {
 				r.Problems = append(r.Problems, f.name+"："+p)
 			}
-			if rows != f.rows {
+			if int64(rows) != f.rows {
 				r.Problems = append(r.Problems, fmt.Sprintf("%s：%d 行，说明文件里记的是 %d 行", f.name, rows, f.rows))
 			}
-			cf.OK = cf.OK && rows == f.rows && len(problems) == 0
+			cf.OK = cf.OK && int64(rows) == f.rows && len(problems) == 0
 		}
 		r.Files = append(r.Files, cf)
 	}
@@ -185,9 +185,9 @@ func Check(dir string, opts CheckOptions) CheckResult {
 		} else {
 			cf := CheckedFile{Name: stateFile.name, Bytes: len(data), Rows: -1}
 			sha := sha256Hex(data)
-			cf.OK = len(data) == stateFile.bytes && sha == stateFile.sha256
+			cf.OK = int64(len(data)) == stateFile.bytes && sha == stateFile.sha256
 			switch {
-			case len(data) != stateFile.bytes:
+			case int64(len(data)) != stateFile.bytes:
 				r.Problems = append(r.Problems, fmt.Sprintf("%s：%d 字节，说明文件里记的是 %d 字节", stateFile.name, len(data), stateFile.bytes))
 			case sha != stateFile.sha256:
 				r.Problems = append(r.Problems, fmt.Sprintf("%s：SHA-256 与说明文件里记的不同", stateFile.name))
@@ -201,9 +201,9 @@ func Check(dir string, opts CheckOptions) CheckResult {
 // manifestFile 是说明文件 files 里的一项，也是 state 一项的写法（这时 rows 一直是 -1）。
 type manifestFile struct {
 	name   string
-	bytes  int
+	bytes  int64 // 从说明文件里读出来的数按 int64 存放，不换成 int
 	sha256 string
-	rows   int // platform/ 下的附件的行数；其余是 -1
+	rows   int64 // platform/ 下的附件的行数；其余是 -1
 }
 
 // checkManifest 核对说明文件的写法与各项；返回读出的对象、files，以及 state 一项（说明文件里没有这一项时为空）。
@@ -335,7 +335,7 @@ func checkManifestState(so *jsonorder.Object) (manifestFile, []string) {
 	if n, ok := intField(so, "bytes"); !ok || n < 0 {
 		problems = append(problems, fmt.Sprintf("%s 里 state 的 bytes 要是不为负的整数", ManifestName))
 	} else {
-		f.bytes = int(n)
+		f.bytes = n
 	}
 	if s, ok := field[string](so, "sha256"); !ok || !hex64RE.MatchString(s) {
 		problems = append(problems, fmt.Sprintf("%s 里 state 的 sha256 要是 64 位小写的十六进制", ManifestName))
@@ -409,7 +409,7 @@ func checkManifestFile(fo *jsonorder.Object) (manifestFile, []string) {
 	if n, ok := intField(fo, "bytes"); !ok || n < 0 {
 		problems = append(problems, fmt.Sprintf("files 里 %s 一项的 bytes 要是不为负的整数", name))
 	} else {
-		f.bytes = int(n)
+		f.bytes = n
 	}
 	if s, ok := field[string](fo, "sha256"); !ok || !hex64RE.MatchString(s) {
 		problems = append(problems, fmt.Sprintf("files 里 %s 一项的 sha256 要是 64 位小写的十六进制", name))
@@ -420,7 +420,7 @@ func checkManifestFile(fo *jsonorder.Object) (manifestFile, []string) {
 		if n, ok := intField(fo, "rows"); !ok || n < 0 {
 			problems = append(problems, fmt.Sprintf("files 里 %s 一项的 rows 要是不为负的整数", name))
 		} else {
-			f.rows = int(n)
+			f.rows = n
 		}
 	} else if _, ok := fo.Get("rows"); ok {
 		problems = append(problems, fmt.Sprintf("files 里 %s 一项不该有 rows", name))

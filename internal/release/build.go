@@ -40,14 +40,14 @@ type Component struct {
 // RegistryResult 是 registry 这件事对一个仓库的同步结果里与删除有关的几项。
 type RegistryResult struct {
 	Slug   string // 仓库名
-	Pulled int    // 列包接口返回的条数
+	Pulled int64  // 列包接口返回的条数
 	Error  string // 这一次同步出错的说明；没有出错时是空
 }
 
 // RegistrySync 是 registry 这件事这一次的输出里与删除有关的几项。
 type RegistrySync struct {
 	Registries   []RegistryResult
-	TotalSkipped int      // 全部的仓合计跳过的条数（取详情失败、字段不全）；输出里没有单个仓的这项
+	TotalSkipped int64    // 全部的仓合计跳过的条数（取详情失败、字段不全）；输出里没有单个仓的这项
 	Only         []string // registry 这一次用了 --only 时给出的项；没有用时为空
 }
 
@@ -112,14 +112,15 @@ func stringField(o *jsonorder.Object, key string) (string, bool) {
 	return s, ok && isStr
 }
 
-func fieldInt(o *jsonorder.Object, key string) (int, bool) {
+// fieldInt 取一项的整数值。数是从 JSON 里读出来的，按 int64 存放，不换成 int：换成 int 在 int 比 int64 窄的机器上会丢精度。
+func fieldInt(o *jsonorder.Object, key string) (int64, bool) {
 	v, ok := o.Get(key)
 	n, isNum := v.(json.Number)
 	if !ok || !isNum {
 		return 0, false
 	}
 	i, err := strconv.ParseInt(n.String(), 10, 64)
-	return int(i), err == nil
+	return i, err == nil
 }
 
 // Options 是生成一个数据包时要给的各项。
