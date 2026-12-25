@@ -412,8 +412,8 @@ ohpcd-artifacts serve
 # 核对一个流水线发布的数据包（package 写出的目录）；给了 --tag、--repository 时，还要与说明文件里的相同才算通过
 ./contractcheck check-release --dir <目录> [--tag <标签>] [--repository <组织/仓库>]
 
-# 判断这一期要不要建 Release：这一期的说明文件与上一期的比较，只比主数据的附件；主数据有变化，或者距上一期满 6 小时（--min-age）才建
-./contractcheck release-decide --current <这一期的 release.json> [--previous <上一期的 release.json>] [--min-age 6h]
+# 判断这一期要不要建 Release：这一期的说明文件与上一期的比较，只比主数据的附件；主数据有变化才建（不看距上一期过了多久）
+./contractcheck release-decide --current <这一期的 release.json> [--previous <上一期的 release.json>]
 
 # 按 gh release list --json tagName,isDraft,publishedAt 的输出挑出标签，一行一个：
 #   不带选择项——发布了新的一期以后要删除的旧 Release（超过 14 天，最新的一期与上一期除外）；
@@ -460,7 +460,7 @@ ohpcd-artifacts serve
 | `release`（建 Release） | 取源码、编核对程序；取回这一期的数据包；运行 `.github/publish/release.sh` |
 
 - 标签是 `catalog-<世界时的日期与时分>`，与 `package` 的 `--tag` 不给时的写法相同。
-- 仓库里还没有 Release，或者这一期的主数据与上一期不同，才建 Release；主数据没有变化时，距上一期满 6 小时才再建一期（流水线每天运行一次，所以每次成功的运行都建一期）。不建时「建 Release」的作业不运行，运行记录的摘要里写明原因。
+- 仓库里还没有 Release，或者这一期的主数据与上一期不同，才建 Release；主数据没有变化时不建，不论距上一期过了多久（2026-12-25 起；一天里不采集的那几次定时运行因此不建 Release）。不建时「建 Release」的作业不运行，运行记录的摘要里写明原因。
 - 状态（组件自己的库与数据目录最上一层的那几个文件）有两个来处：Actions 的缓存（每一次成功的运行结束时都存，建没建 Release 都一样；键是 `artifacts-state-linux-<表结构的版本号>-<运行编号>`，只按表结构的版本号匹配、取最近存的一份；取缓存与存缓存写同一个路径，因为 `actions/cache` 按存的时候的绝对路径把文件放回去）与上一期 Release 里的状态附件 `state.tar.gz`（保底）。先试缓存，缓存里没有或核对不过，再试上一期 Release；两个都没有时按冷启动处理（`package` 带 `--cold-start`）。缓存里的状态核对不过时丢开它；上一期 Release 里的状态附件核对不过时这一次运行停下、不按冷启动处理（已发布的 Release 里有损坏的东西）。恢复状态与存状态的做法在 `.github/publish/state.sh` 里，实际的活在组件程序的 `state restore`、`state save` 里。
 - 上一期 Release 里的状态附件核对不过时，这一次运行在「取上一期」那一步停下：运行记录里写明是哪一期的标签、哪一道核对没有过（只有文件名与字节数，不写出文件里的内容），这一次不发布任何东西，也不更新缓存。以后每一次运行都在同一步停下，直到人把这一期损坏的 Release 删掉（连同它的标签）。删掉以后的下一次运行取它以前的那一期；缓存里有可用的状态时先用缓存里的；以前的 Release 也没有时按冷启动处理。
 - 准备环境的做法在 `.github/publish/env.sh` 里，分三段。`conan-install` 在运行机的临时目录里建一个虚拟环境，只按 `.github/publish/requirements-conan.txt` 装 Conan 2：清单里每个包（Conan 与它依赖的 14 个包）的版本和这一个版本全部 wheel 的 SHA-256 都写明，pip 带上 `--require-hashes` 逐个核对，对不上就不装；只装 wheel、只从 PyPI 取；装完核对 `conan --version` 报的版本与清单里写的相同，不同时停下。`conan-remote` 在 Conan 的配置目录（`CONAN_HOME`）里登记制品仓，不登录（`conan list` 用的搜索接口匿名可用）；已有同名、同地址的条目时不改。`config` 写出流水线用的设置文件：不写平台的数据库、不推送，Conan 的程序与 brew 配方仓库检出的位置指向运行机的临时目录，其余的项取组件的默认值。brew 配方仓库由组件的 `brew` 子命令运行时自己检出，工作流不另外克隆。
@@ -512,7 +512,7 @@ go run ./tools/mksamples  # 重新生成 testdata/samples
 - 数据分支上相邻的两批真实文件：六个文件的字节都不同，没有不兼容的改动；数据没有变的文件判为「没有变化」（`TestTwoHourlyBatchesAreCompatible`）。
 - 三份模式文件只用到解释器支持的关键字（`TestSchemasUseOnlySupportedKeywords`、`TestSchemaRefNodesHaveNoSiblingRules`）。
 - 数据包（`internal/release`）：13 个附件里每一行的键与约定第 3.6 节的表相同、顺序相同，行按唯一键排序，值的类型合乎列的类型与规定（约定第 8 节的用例 9、10、11；`TestAttachmentsMatchAgreedFormat`）；列的类型与能不能为空与平台表的建表语句相同（`TestColumnKindsMatchPlatformSchema`）；同一批行两次写出的附件字节相同（用例 12；`TestAttachmentsAreByteIdentical`）；说明文件与校验文件的写法（`TestManifestAndSumsShape`）；核对能查出改一个字节、少一个附件、多一个文件、说明文件少列或多列、校验文件少一行、行数不对、键的顺序不对（用例 13、24；`TestCheckPassesAndDetectsEveryChange`），以及附件内容不合约定的各种情形（`TestValidateAttachmentRejectsBadContent`）；校验文件能用 `sha256sum -c` 核对（`TestSumsMatchesSha256sum`）；`delete_allowed` 的各种情形（`TestDeleteDecision`）。`internal/jobs` 的 `TestRunPackageProducesCheckableRelease` 从命令这一层生成数据包并核对。
-- 发布数据包（`internal/release`）：这一期要不要建 Release——还没有 Release、主数据有变化（含上一期没有的附件）、只改了易变数据、距上一期满与不满 6 小时、说明文件读不了（`TestDecidePublishFirstRelease`、`TestDecidePublishComparesMainDataOnly`、`TestDecidePublishChangedMainData`、`TestDecidePublishReadErrors`）；用 `package` 真的生成几期数据包来比较（`TestDecidePublishWithBuiltPackages`）；发布了以后删哪些旧的 Release（`TestDecidePrune`）、草稿与上一期（`TestStaleDraftsAndPreviousRelease`）、读 `gh release list` 的输出（`TestParseReleaseList`、`TestGHTimeFormat`）、结论里时长的写法（`TestRoundDuration`）；13 个附件在 Release 里的名字各不相同（`TestAttachmentAssetNamesAreUnique`）；说明文件里列出的附件与两个小文件在 Release 里的名字互不相同，多列一个去掉目录以后同名的附件时核对报错（约定第 8 节的用例 28；`TestCheckRejectsDuplicateAssetNames`）；下载后放回目录，目录里多出或少掉文件时拒绝（`TestRestoreLayout`、`TestRestoreLayoutRefusesUnexpectedFiles`）；`release.sh` 配一个假的 `gh` 跑一遍各种情形——第一期、有草稿与旧的 Release、传上去的附件与原来的不同、删旧的失败、标签已经用过、没有令牌（`TestReleaseScript`）；把 `publish.yml` 里各个 `run` 步骤的脚本按次序跑三轮——第一期、没有变化不建、主数据变化建第二期——程序是真的编出来的，`gh` 与 `date` 是假的（`TestPublishWorkflowSteps`）。后两个测试要跑 bash 脚本，没有 bash 时跳过；Windows 上用 Git 自带的 bash。
+- 发布数据包（`internal/release`）：这一期要不要建 Release——还没有 Release、主数据有变化（含上一期没有的附件）、只改了易变数据、主数据没有变化时距上一期过了多久都不建、说明文件读不了（`TestDecidePublishFirstRelease`、`TestDecidePublishComparesMainDataOnly`、`TestDecidePublishChangedMainData`、`TestDecidePublishReadErrors`）；用 `package` 真的生成几期数据包来比较（`TestDecidePublishWithBuiltPackages`）；发布了以后删哪些旧的 Release（`TestDecidePrune`）、草稿与上一期（`TestStaleDraftsAndPreviousRelease`）、读 `gh release list` 的输出（`TestParseReleaseList`、`TestGHTimeFormat`）、结论里时长的写法（`TestRoundDuration`）；13 个附件在 Release 里的名字各不相同（`TestAttachmentAssetNamesAreUnique`）；说明文件里列出的附件与两个小文件在 Release 里的名字互不相同，多列一个去掉目录以后同名的附件时核对报错（约定第 8 节的用例 28；`TestCheckRejectsDuplicateAssetNames`）；下载后放回目录，目录里多出或少掉文件时拒绝（`TestRestoreLayout`、`TestRestoreLayoutRefusesUnexpectedFiles`）；`release.sh` 配一个假的 `gh` 跑一遍各种情形——第一期、有草稿与旧的 Release、传上去的附件与原来的不同、删旧的失败、标签已经用过、没有令牌（`TestReleaseScript`）；把 `publish.yml` 里各个 `run` 步骤的脚本按次序跑三轮——第一期、没有变化不建、主数据变化建第二期——程序是真的编出来的，`gh` 与 `date` 是假的（`TestPublishWorkflowSteps`）。后两个测试要跑 bash 脚本，没有 bash 时跳过；Windows 上用 Git 自带的 bash。
 - 准备环境（`internal/release`）：`env.sh` 配一个假的 `python3`（建虚拟环境时放假的 pip 与 conan）跑一遍——只按带摘要的清单装、装上的版本与清单不同时停下、pip 装不上时停下并写出它的输出、登记制品仓时新登记、地址相同不改、地址不同改掉、写出的设置文件组件读得懂（`TestEnvScript`）；带摘要的清单里每个包的版本写明、至少一条 SHA-256、包就是那 15 个（`TestConanRequirementsFile`）。
 - 文档（`internal/repocheck`）：每一份中文文档都有对应的英文文档，标题数与表格行数相同（`TestDocsBilingual`）；文档里提到代码仓库时 GitHub 与 AtomGit 两个地址一起写（`TestDocsRepositoryLinks`）；文档里的相对链接都指向存在的文件（`TestDocsLinks`）。
 - 工作流文件（`internal/release`）：`.github/workflows` 里每一个工作流文件用到的动作都固定到完整的提交号、默认权限是只读、没有回车符（`TestWorkflowFilesArePinnedAndReadOnly`）。

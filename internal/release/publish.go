@@ -19,12 +19,8 @@ import (
 // ReleaseTagPrefix 是流水线建的 Release 的标签的前缀。不以它开头的标签不是流水线建的，流水线不碰。
 const ReleaseTagPrefix = "catalog-"
 
-// 两段时间的默认值：没有变化时两期之间至少隔多久（《设计》第 5 节「什么时候建」），以及一个 Release 保留多久
-// （《设计》第 5 节「保留几个」）。
-const (
-	DefaultMinPublishAge = 6 * time.Hour
-	DefaultReleaseMaxAge = 14 * 24 * time.Hour
-)
+// 一个 Release 保留多久（《设计》第 5 节「保留几个」）。
+const DefaultReleaseMaxAge = 14 * 24 * time.Hour
 
 // PublishDecision 是「这一期要不要建 Release」的判断结果。
 type PublishDecision struct {
@@ -103,11 +99,12 @@ func mainDataFiles() []string {
 //
 // 没有上一期时建。有上一期时：这一期的主数据附件与上一期说明文件里的相比，任何一个 SHA-256 不同、
 // 或者上一期少了其中一项，就建（易变数据的附件每一期都会变，不算变化——架构会话第 67 条）。
-// 没有不同时，上一期生成的时间距 now 满 minAge 也建一期：带上新的易变数据，同时说明流水线还在运行；
-// 不满就不建。
+// 没有不同就不建，不论距上一期过了多久：只有采集过的那一次运行可能带来变化，流水线一天触发多次，其余几次什么都不采集
+// （2026-12-25 按用户的要求去掉了原来「距上一期满 6 小时也建一期」的一条）。
 //
 // previous 是最新一个 Release 的说明文件；还没有 Release 时给 nil。current 是这一期的说明文件。
-func DecidePublish(previous, current []byte, now time.Time, minAge time.Duration) (PublishDecision, error) {
+// now 只用来在原因里写出距上一期过了多久。
+func DecidePublish(previous, current []byte, now time.Time) (PublishDecision, error) {
 	d := PublishDecision{}
 	cur, err := readManifest(current)
 	if err != nil {
@@ -138,14 +135,10 @@ func DecidePublish(previous, current []byte, now time.Time, minAge time.Duration
 	case len(d.Changed)+len(d.Removed) > 0:
 		d.Publish = true
 		d.Reason = fmt.Sprintf("主数据有变化：%d 个附件与上一期不同，%d 个附件这一期没有", len(d.Changed), len(d.Removed))
-	case d.Since >= minAge:
-		d.Publish = true
-		d.Reason = fmt.Sprintf("主数据没有变化；上一期生成于 %s，距今 %s，已满 %s，建一期",
-			prev.generatedAt.Format(timeFormat), roundDuration(d.Since), roundDuration(minAge))
 	default:
 		d.Publish = false
-		d.Reason = fmt.Sprintf("主数据没有变化；上一期生成于 %s，距今 %s，不满 %s，这一期不建 Release",
-			prev.generatedAt.Format(timeFormat), roundDuration(d.Since), roundDuration(minAge))
+		d.Reason = fmt.Sprintf("主数据没有变化；上一期生成于 %s，距今 %s，这一期不建 Release",
+			prev.generatedAt.Format(timeFormat), roundDuration(d.Since))
 	}
 	return d, nil
 }

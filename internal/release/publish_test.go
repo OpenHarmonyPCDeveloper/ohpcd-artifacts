@@ -56,7 +56,7 @@ func attachmentsWith(main, volatile string) map[string]string {
 var decidedAt = time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 
 func TestDecidePublishFirstRelease(t *testing.T) {
-	d, err := DecidePublish(nil, manifestFor(decidedAt, attachmentsWith(sha(1), sha(2))), decidedAt, DefaultMinPublishAge)
+	d, err := DecidePublish(nil, manifestFor(decidedAt, attachmentsWith(sha(1), sha(2))), decidedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,8 +69,8 @@ func TestDecidePublishComparesMainDataOnly(t *testing.T) {
 	prevAt := decidedAt.Add(-2 * time.Hour)
 	previous := manifestFor(prevAt, attachmentsWith(sha(1), sha(2)))
 	current := manifestFor(decidedAt, attachmentsWith(sha(1), sha(9)))
-	// 主数据相同、易变数据不同、距上一期不满 6 小时：不建。
-	d, err := DecidePublish(previous, current, decidedAt, DefaultMinPublishAge)
+	// 主数据相同、易变数据不同：不建。
+	d, err := DecidePublish(previous, current, decidedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,13 +83,13 @@ func TestDecidePublishComparesMainDataOnly(t *testing.T) {
 	if !strings.Contains(d.Reason, "主数据没有变化") || !strings.Contains(d.Reason, "2 小时") {
 		t.Fatalf("原因里要写明没有变化与距今多久：%s", d.Reason)
 	}
-	// 满 6 小时：建一期，带上新的易变数据。
-	d, err = DecidePublish(previous, current, prevAt.Add(DefaultMinPublishAge), DefaultMinPublishAge)
+	// 距上一期过了很久也一样：只有主数据有变化才建（2026-12-25 起不再按时间建）。
+	d, err = DecidePublish(previous, current, prevAt.Add(30*24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !d.Publish || len(d.Changed)+len(d.Removed) != 0 || !strings.Contains(d.Reason, "已满") {
-		t.Fatalf("距上一期满 6 小时时要建：%+v", d)
+	if d.Publish || len(d.Changed)+len(d.Removed) != 0 || !strings.Contains(d.Reason, "不建 Release") || !strings.Contains(d.Reason, "720 小时") {
+		t.Fatalf("主数据没有变化时，距上一期再久也不建：%+v", d)
 	}
 }
 
@@ -99,7 +99,7 @@ func TestDecidePublishChangedMainData(t *testing.T) {
 	// 一个主数据附件的 SHA-256 不同：建，并列出它。
 	changed := attachmentsWith(sha(1), sha(9))
 	changed[PlatformDir+"python_packages.jsonl.gz"] = sha(3)
-	d, err := DecidePublish(previous, manifestFor(decidedAt, changed), decidedAt, DefaultMinPublishAge)
+	d, err := DecidePublish(previous, manifestFor(decidedAt, changed), decidedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,8 +110,7 @@ func TestDecidePublishChangedMainData(t *testing.T) {
 	older := attachmentsWith(sha(1), sha(2))
 	delete(older, PlatformDir+"python_wheels.jsonl.gz")
 	older[PlatformDir+"以后不认识的附件.jsonl.gz"] = sha(7)
-	d, err = DecidePublish(manifestFor(prevAt, older), manifestFor(decidedAt, attachmentsWith(sha(1), sha(2))), decidedAt,
-		DefaultMinPublishAge)
+	d, err = DecidePublish(manifestFor(prevAt, older), manifestFor(decidedAt, attachmentsWith(sha(1), sha(2))), decidedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +120,7 @@ func TestDecidePublishChangedMainData(t *testing.T) {
 	// 这一期没有其中一项：算变化。
 	this := attachmentsWith(sha(1), sha(2))
 	delete(this, PlatformDir+"python_wheels.jsonl.gz")
-	d, err = DecidePublish(previous, manifestFor(decidedAt, this), decidedAt, DefaultMinPublishAge)
+	d, err = DecidePublish(previous, manifestFor(decidedAt, this), decidedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,8 +135,7 @@ func TestDecidePublishChangedMainData(t *testing.T) {
 			upper[name] = " " + strings.ToUpper(s) + " "
 		}
 	}
-	d, err = DecidePublish(manifestFor(prevAt, upper), manifestFor(decidedAt, attachmentsWith(sha(1), sha(2))), decidedAt,
-		DefaultMinPublishAge)
+	d, err = DecidePublish(manifestFor(prevAt, upper), manifestFor(decidedAt, attachmentsWith(sha(1), sha(2))), decidedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +157,7 @@ func TestDecidePublishReadErrors(t *testing.T) {
 		{"上一期 files 里有重复的名字", `{"generated_at":"2026-12-23T11:00:00Z","files":[{"name":"a","sha256":"x"},{"name":"a","sha256":"y"}]}`,
 			ok},
 	} {
-		_, err := DecidePublish([]byte(tc.previous), []byte(tc.current), decidedAt, DefaultMinPublishAge)
+		_, err := DecidePublish([]byte(tc.previous), []byte(tc.current), decidedAt)
 		if err == nil {
 			t.Errorf("%s：应报错", tc.name)
 			continue
@@ -210,19 +208,27 @@ func TestDecidePublishWithBuiltPackages(t *testing.T) {
 	if !bytes.Equal(file(first, PlatformDir+"python_packages.jsonl.gz"), file(second, PlatformDir+"python_packages.jsonl.gz")) {
 		t.Fatal("只改易变数据时，主数据的附件不应该变")
 	}
-	d, err := DecidePublish(first.Manifest, second.Manifest, generatedAt.Add(3*time.Hour), DefaultMinPublishAge)
+	d, err := DecidePublish(first.Manifest, second.Manifest, generatedAt.Add(3*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d.Publish || d.Since != 3*time.Hour {
-		t.Fatalf("只有易变数据变了、不满 6 小时：不建（%s）", d.Reason)
+		t.Fatalf("只有易变数据变了：不建（%s）", d.Reason)
+	}
+	// 距上一期过了 8 小时：易变数据变了也不建。
+	d, err = DecidePublish(first.Manifest, second.Manifest, generatedAt.Add(8*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Publish {
+		t.Fatalf("只有易变数据变了，距上一期过了 8 小时也不建：%s", d.Reason)
 	}
 	// 改一个包的说明（主数据）。
 	if _, err := db.Exec(`UPDATE py_packages SET summary = '改了' WHERE name = 'numpy'`); err != nil {
 		t.Fatal(err)
 	}
 	third := build(generatedAt.Add(2 * time.Hour))
-	d, err = DecidePublish(second.Manifest, third.Manifest, generatedAt.Add(3*time.Hour), DefaultMinPublishAge)
+	d, err = DecidePublish(second.Manifest, third.Manifest, generatedAt.Add(3*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,8 +8,8 @@
 //	check-release   --dir <目录> [--tag <标签>] [--repository <组织/仓库>]
 //	                                             核对流水线发布的数据包（平台各表的附件、release.json、SHA256SUMS），
 //	                                             见 internal/release 的 Check；给了 --tag、--repository 时还与说明文件里的相同才算通过
-//	release-decide  --current <release.json> [--previous <上一期的 release.json>] [--min-age 6h] [--now <时间>]
-//	                                             判断这一期要不要建 Release：主数据与上一期不同，或者距上一期满 --min-age 才建
+//	release-decide  --current <release.json> [--previous <上一期的 release.json>] [--now <时间>]
+//	                                             判断这一期要不要建 Release：主数据与上一期不同才建，不看距上一期过了多久
 //	release-select  --list <文件> [--previous|--drafts] [--max-age 336h] [--now <时间>]
 //	                                             按 gh release list --json tagName,isDraft,publishedAt 的输出挑出标签，一行一个：
 //	                                             不带选择项时是发布了新的一期以后要删除的旧 Release，
@@ -91,7 +91,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  compare         --baseline <目录> --candidate <目录> [--json]")
 	fmt.Fprintln(os.Stderr, "  readers         --dir <目录>")
 	fmt.Fprintln(os.Stderr, "  check-release   --dir <目录> [--tag <标签>] [--repository <组织/仓库>]")
-	fmt.Fprintln(os.Stderr, "  release-decide  --current <release.json> [--previous <上一期的 release.json>] [--min-age 6h] [--now <时间>]")
+	fmt.Fprintln(os.Stderr, "  release-decide  --current <release.json> [--previous <上一期的 release.json>] [--now <时间>]")
 	fmt.Fprintln(os.Stderr, "  release-select  --list <文件> [--previous|--drafts] [--max-age 336h] [--now <时间>]")
 	fmt.Fprintln(os.Stderr, "  release-restore --dir <目录>")
 	fmt.Fprintln(os.Stderr, "  check-state     --dir <目录> [--tag <标签>]   核对从 Release 取回的状态附件（目录里是 release.json、SHA256SUMS、state.tar.gz）")
@@ -131,13 +131,12 @@ func checkRelease(args []string) bool {
 	return ok && r.Passed()
 }
 
-// releaseDecide 判断这一期要不要建 Release：要建时退出码 0，不建时是 3；出错是 1，用法不对是 2。
-// --now 给了时按它判断距今多久（年-月-日T时:分:秒Z，或者带时区的写法）；不给就是现在。
+// releaseDecide 判断这一期要不要建 Release：主数据与上一期不同才建。要建时退出码 0，不建时是 3；出错是 1，用法不对是 2。
+// --now 给了时按它计算距上一期多久、写进结论（年-月-日T时:分:秒Z，或者带时区的写法）；不给就是现在。
 func releaseDecide(args []string) int {
 	fs := flag.NewFlagSet("release-decide", flag.ContinueOnError)
 	current := fs.String("current", "", "这一期的说明文件 release.json")
 	previous := fs.String("previous", "", "最新一个 Release 里的说明文件；还没有 Release 时不给")
-	minAge := fs.Duration("min-age", release.DefaultMinPublishAge, "主数据没有变化时，两期之间至少隔多久才再建一期")
 	now := fs.String("now", "", "按什么时间判断距上一期多久；不给就是现在")
 	if fs.Parse(args) != nil || *current == "" {
 		usage()
@@ -160,7 +159,7 @@ func releaseDecide(args []string) int {
 		fmt.Println("读不了这一期的说明文件：", err)
 		return 1
 	}
-	d, err := release.DecidePublish(prev, cur, at, *minAge)
+	d, err := release.DecidePublish(prev, cur, at)
 	if err != nil {
 		fmt.Println("判断不了这一期要不要建 Release：", err)
 		return 1

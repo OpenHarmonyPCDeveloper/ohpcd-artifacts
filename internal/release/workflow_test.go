@@ -419,7 +419,7 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		t.Fatalf("第一轮成功以后缓存里应有状态包：%v", err)
 	}
 
-	// 第二轮：数据没有变、距上一期不满 6 小时，不建；状态取自缓存，不是冷启动。
+	// 第二轮：数据没有变，不建；状态取自缓存，不是冷启动。
 	if tag, publish := round("第二轮", start.Add(10*time.Minute), true, false); publish || tags() != tag1 {
 		t.Fatalf("第二轮数据没有变化，不应建 Release（%s）；仓库里的 Release：%s", tag, tags())
 	}
@@ -463,6 +463,16 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	}
 	if m := manifestOf(); !strings.Contains(m, `"cold_start": false`) {
 		t.Errorf("第三轮取回了状态，说明文件里应不是冷启动：%s", m)
+	}
+
+	// 第三轮之一：再运行一轮（定时的运行里什么都不采集时就是这样的运行），数据仍然没有变——不建，只保存状态。
+	// 只看主数据有没有变化、不看距上一期过了多久，是 2026-12-25 起的规则；这里判断用的是真实的时间，
+	// 「过了很久也不建」由 TestDecidePublishComparesMainDataOnly 与 TestDecidePublishWithBuiltPackages 核对。
+	if tag, publish := round("第三轮之一", start.Add(7*time.Hour), true, false); publish || tags() != fmt.Sprintf("%s %s", tag1, tag3) {
+		t.Fatalf("数据没有变化时，距上一期过了 7 小时也不应建 Release（%s）；仓库里的 Release：%s", tag, tags())
+	}
+	if s := summaryText(); !strings.Contains(s, "这一期不建 Release——主数据没有变化") {
+		t.Errorf("运行记录的摘要里要写明因为主数据没有变化而不建：\n%s", s)
 	}
 
 	// 令牌不可用的一轮：制品仓的认证失败（令牌没有配置、已过期或不正确）。采集那一步输出 token_failed=true：不生成数据包、
