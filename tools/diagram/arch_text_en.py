@@ -137,7 +137,7 @@ STEPS = [
     ("4  Collect", ["collect.sh first uses due to decide which jobs to run, then runs the four jobs on the left one after another; the artifact-registry token is given only to registry and support, GITHUB_API_TOKEN only to support."]),
     ("5  Save state", ["Saves the component's database and the top-level files of the data directory as this run's state attachment state.tar.gz."]),
     ("6  Build and verify the data package", ["package builds 13 attachments, release.json and SHA256SUMS; contractcheck check-release verifies them one by one."]),
-    ("7  Decide whether this run creates a Release", ["Created only when the primary data of the platform tables differs from the previous issue; with no change, an issue is still created 6 hours after the previous one."]),
+    ("7  Decide whether this run creates a Release", ["Created only when the primary data of the platform tables differs from the previous issue; with no change, no Release is created, however much time has passed."]),
     ("8  Create the Release (a separate job with write permission)", ["Creates a draft and uploads, downloads the attachments back and verifies each one; publishes only when they pass."]),
     ("9  Save the state in the cache", ["Reached only when the whole run succeeded: the state is saved whether or not a Release was created, for the next run."]),
 ]
