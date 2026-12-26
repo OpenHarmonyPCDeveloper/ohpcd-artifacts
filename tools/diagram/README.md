@@ -11,7 +11,7 @@
 | `make_arch.py` | 排版与核对；`--lang zh-CN` 或 `--lang en` 只生成一种，`--check` 只核对不写文件 |
 | `arch_text_zh_cn.py`、`arch_text_en.py` | 中文、英文两版图的全部文字，逐项对应 |
 | `svgkit.py` | 画方框、箭头、表格、数据库的小工具，输出 SVG |
-| `render.sh` | 用火狐把 SVG 渲染成 PNG，并压成 256 色 |
+| `render.sh` | 用火狐把 SVG 渲染成 PNG，并压成 256 色；火狐没有生成新的截图时以 1 退出并写明原因，原来的 PNG 不动 |
 
 ```sh
 python3 tools/diagram/make_arch.py                                   # 两种语言的 SVG
@@ -40,7 +40,7 @@ Generates `docs/images/architecture.zh-CN.svg` and `docs/images/architecture.en.
 | `make_arch.py` | Layout and checks; `--lang zh-CN` or `--lang en` builds one language, `--check` only checks and writes nothing |
 | `arch_text_zh_cn.py`, `arch_text_en.py` | All the text of the Chinese and the English diagram, item by item |
 | `svgkit.py` | Small helpers for boxes, arrows, tables and databases, writing SVG |
-| `render.sh` | Renders an SVG to PNG with Firefox and reduces it to 256 colours |
+| `render.sh` | Renders an SVG to PNG with Firefox and reduces it to 256 colours; when Firefox does not produce a new screenshot it exits with 1 and states the reason, leaving the old PNG unchanged |
 
 ```sh
 python3 tools/diagram/make_arch.py                                   # both languages, SVG
