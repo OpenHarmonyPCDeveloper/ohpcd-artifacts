@@ -21,7 +21,7 @@
 |---|---|---|---|---|
 | S1 | `https://api.cnb.cool/OpenHarmonyPCDeveloper/<仓>/-/packages?type=…&page=…&page_size=…`，以及 `…/-/packages/<类型>/<包>/-/tags` | 列出 Conan、PyPI 两个仓的全部包，逐个取详情与标签（`registry`、`support` 的热门制品统计、`serve`） | 要。HTTP Basic 认证，用户名 `cnb`，密码是访问令牌：`CNB_REGISTRY_USER`、`CNB_REGISTRY_TOKEN`。令牌没配置时 `registry` 这件事失败 | 遇到 429、5xx 或连不上最多试 5 次，间隔 1、2、4、8 秒，按 `Retry-After` 等时最多 60 秒 |
 | S2 | `https://pypi.cnb.cool/OpenHarmonyPCDeveloper/pypi/-/packages/simple/<包>/` | PyPI 每个包的文件列表页（`registry`） | 不要（代码不带认证头） | 重试规则与 S1 相同 |
-| S3 | conan 里配置的 remote `ohpcd`。主机是 `conan.cnb.cool`，地址不在程序里，在 conan 自己的配置里 | `conan list '*' -r ohpcd -f json`（`conan`） | 要。登录信息在 conan 的配置目录（`CONAN_HOME`），不是环境变量。流水线里要自己登记 remote 并登录 | 地址不对或没有登录时 conan 退出码仍是 0，组件按出错处理 |
+| S3 | conan 里配置的 remote `ohpcd`。主机是 `conan.cnb.cool`，地址不在程序里，在 conan 自己的配置里 | `conan list '*' -r ohpcd -f json`（`conan`） | 不要。`conan list` 用的搜索接口匿名可用；流水线登记 remote 时不登录（2026-12-23 探测以后的做法）。官方文档另有登录的示例，记在第 2.1 节的表里 | 地址不对时 conan 退出码仍是 0，组件按出错处理 |
 | S4 | `https://registry.npmjs.org/-/v1/search?text=…&size=250&from=…` | `@ohos-ports` 下的适配包（`support`） | 不要 | 每页 250 条，最多 100 页，页间等 0.8 秒 |
 | S5 | `https://api.npmjs.org/downloads/point/last-month/<包>` | npm 包的月下载量（`support`） | 不要 | 取不到只记日志，不算失败 |
 | S6 | `https://api.github.com/repos/ohos-ports/ohos-compatible-packages/contents/data` | 无需适配清单的目录列表（`support`） | 不要。流水线里代码带上 GitHub 自动提供的令牌（环境变量 `GITHUB_API_TOKEN`，2026-12-24 起）；没有设这个变量时按匿名请求计 | 1 个请求 |
@@ -51,7 +51,7 @@
 | S1 认证的写法 | 同上 | 用户名固定为 `cnb`，密码是访问令牌 | 令牌有到期时间 | `https://docs.cnb.cool/zh/guide/access-token.html`：「访问代码仓库和制品库时，用户名固定为 cnb，密码填访问令牌。」「到期时间：过期后无法使用」 | 官方文档写明 |
 | S1 令牌失效的后果 | 同上 | | | `https://docs.cnb.cool/zh/artifact/intro.html`：「携带错误的访问令牌（令牌登录之后过期也会被视为非正常令牌），即使是拉取公开制品库的制品，也会被拒绝。」 | 官方文档写明 |
 | S2 `pypi.cnb.cool` | 文件列表页 | 不要（文档的安装示例都带令牌，但没有一句话说公开库必须带令牌） | 文档没有写 | 同上页：「公开制品库制品拉取任何人都可以拉取，无需登录鉴权」；`https://docs.cnb.cool/zh/artifact/pypi.html` 的示例地址以 `/-/packages/simple` 结尾 | 官方文档写明（匿名可拉取）；文件列表页匿名返回 200 是本机探测 |
-| S3 `conan.cnb.cool` | conan remote | 要：`conan remote login -p <令牌> <remote> cnb` | 文档没有写 | `https://docs.cnb.cool/zh/artifact/conan.html`：示例 `conan remote add cnb-conan-repo https://conan.cnb.cool/cnb/conan-repo/-/packages/`，登录命令 `conan remote login -p <YOUR_TOKEN> <REMOTE_NAME> cnb` | 官方文档写明（地址形式与登录方式）；`ohpcd` 这个 remote 的实际地址在服务器的 conan 配置里，本次没有看 |
+| S3 `conan.cnb.cool` | conan remote | 要：`conan remote login -p <令牌> <remote> cnb` | 文档没有写 | `https://docs.cnb.cool/zh/artifact/conan.html`：示例 `conan remote add cnb-conan-repo https://conan.cnb.cool/cnb/conan-repo/-/packages/`，登录命令 `conan remote login -p <YOUR_TOKEN> <REMOTE_NAME> cnb` | 官方文档写明（地址形式与登录方式）；`ohpcd` 这个 remote 的实际地址在服务器的 conan 配置里，本次没有看。现行做法：流水线登记 remote 时不登录，`conan list` 用的搜索接口匿名可用（2026-12-23 从运行环境探测返回 200，第 5.1 节） |
 | CNB 整体 | 托管位置与额度 | | 免费额度只有存储一项，没有流量和调用次数的限制 | `https://docs.cnb.cool/zh/pricing.html`：「对象存储：制品、LFS 对象、图片及附件占用的存储空间，免费额度 100GiB。」「社区版数据托管于 CNB 公有云，开箱即用」 | 官方文档写明；「托管在 CNB 公有云」不是地域说明 |
 | CNB 海外访问 | | | | 查了 `https://docs.cnb.cool/` 的首页（中、英）、访问令牌、制品库介绍、PyPI、Conan、定价、常见问题共 8 页，没有一句关于海外访问、加速、地域或限流 | 未能取到：没有官方表述 |
 
@@ -149,7 +149,7 @@
 没有核实到的事：
 
 1. CNB、GitCode、AtomGit、npm 有没有地域限制或海外访问的特殊处理。各家的官方文档里都没有找到表述，不能据此认为没有限制。
-2. 从 GitHub 的运行环境到这些主机的实际连通情况、速度和被限流的情况。本机探测只说明本机能连。2026-12-23 已从运行环境不带凭据地实测一次（第 5 节）：不带凭据的来源都连得上。带令牌的制品仓接口与登录后的 conan，此后在流水线的采集里多次成功（2026-12-24 起；2026-12-25 北京时间 00:29 的一次记在第 5.4 节）。逐个来源的状态码、用时和限流应答头只在白天量过一次，夜里的一次探测还没有做，白天与夜里有没有差别不知道。
+2. 从 GitHub 的运行环境到这些主机的实际连通情况、速度和被限流的情况。本机探测只说明本机能连。2026-12-23 已从运行环境不带凭据地实测一次（第 5 节）：不带凭据的来源都连得上。带令牌的制品仓接口（S1）此后在流水线的采集里多次成功（2026-12-24 起；2026-12-25 北京时间 00:29 的一次记在第 5.4 节）；Conan 仓的搜索接口（S3）匿名可用，第一次探测里已经测过（第 5.1 节）。逐个来源的状态码、用时和限流应答头只在白天量过一次，夜里的一次探测还没有做，白天与夜里有没有差别不知道。
 3. npm 现行的匿名限额数字。取到的只有 2017 年和 2019 年的博客。
 4. GitCode 推送令牌的权限范围、有效期，以及 git 克隆和推送是否按接口的限额计数。
 5. GitHub 原始文件主机（`raw.githubusercontent.com`）有没有文档以外的限额。
@@ -228,7 +228,7 @@ S1 是在来源表之外加的一次：设计稿第 11.1 节把制品仓的接�
 没有说明：
 
 - 夜里的探测没有跑：逐个来源的状态码与用时在夜里没有量过，白天与夜里的差别不知道。夜里有过一次完整的采集（第 5.4 节），它只说明那个时刻各来源从运行环境取到了数据。
-- 带令牌的制品仓接口、登录后的 conan 没有用探测工作流量过（流水线的采集里成功，第 5.4 节）；git 推送没有测。
+- 带令牌的制品仓接口没有用探测工作流量过（流水线的采集里成功，第 5.4 节）；git 推送没有测。Conan 仓这一处（S3）流水线里不登录，匿名可用，第一次探测里已经测过（第 5.1 节）。
 - 每个来源只请求了一次；完整采集时每个来源的请求次数与用时没有量（各件事整件的用时有数：第 5.4 节）。
 - 限流应答头的口径：S2、S3 的 `x-ratelimit-limit` 与 `x-ratelimit-remaining` 不是同一个数量级（200 与 999、100 与 499），各自按什么时间窗计没有核实。
 
@@ -238,8 +238,8 @@ S1 是在来源表之外加的一次：设计稿第 11.1 节把制品仓的接�
 
 | 事情 | 用到的来源 | 开始（北京时间） | 用时 | 结果 |
 |---|---|---|---|---|
-| `registry` | S1（带令牌）、S2 | 00:30:01 | 603 秒（10 分 3 秒） | 成功：列出 Conan 仓 9,799 个包、PyPI 仓 7,384 个包 |
-| `conan` | S3（登录后） | 00:40:04 | 5 秒 | 成功：取到 11,287 条 |
+| `registry` | S1（带令牌）、S2（不带凭据） | 00:30:01 | 603 秒（10 分 3 秒） | 成功：列出 Conan 仓 9,799 个包、PyPI 仓 7,384 个包 |
+| `conan` | S3（匿名，不登录） | 00:40:04 | 5 秒 | 成功：取到 11,287 条 |
 | `support` | S4 到 S9 | 00:40:09 | 212 秒（3 分 32 秒） | 成功：npm 搜索取到 4,881 个适配包；无需适配清单 79,443 条；上游适配清单 59,761 行；4,918 个适配包里 2,317 个取到下载量 |
 | `brew` | S10、S11 | 00:43:41 | 11 秒 | 成功：克隆了配方仓库；官方配方清单的条数已写入（4,678 个） |
 
@@ -247,8 +247,8 @@ S1 是在来源表之外加的一次：设计稿第 11.1 节把制品仓的接�
 
 说明了：
 
-- 在这个时刻，带令牌的 S1、S2、登录后的 S3、S4 到 S11，以及两件隐含的来源，都从运行环境取到了数据。
-- 带令牌的制品仓接口与登录后的 conan 在采集里可用：令牌放进组件仓库的机密是 2026-12-24，此后带令牌的运行多次成功，这是其中一次。
+- 在这个时刻，带令牌的 S1、不带凭据的 S2 到 S11，以及两件隐含的来源，都从运行环境取到了数据。
+- 带令牌的制品仓接口（S1）在采集里可用：令牌放进组件仓库的机密是 2026-12-24，此后带令牌的运行多次成功，这是其中一次。Conan 仓的搜索接口（S3）匿名可用：流水线登记 remote 时不登录。
 
 没有说明：
 
