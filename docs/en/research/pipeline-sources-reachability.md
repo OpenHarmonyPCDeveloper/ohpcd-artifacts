@@ -149,7 +149,7 @@ All sources are the GitHub documentation site (the docs subdomain of `github.com
 What has not been verified:
 
 1. Whether CNB, GitCode, AtomGit, and npm have regional restrictions or special handling for access from overseas. No statement was found in the official documentation of any of them, and this cannot be taken to mean that there are no restrictions.
-2. The actual connectivity, speed, and rate-limiting situation from the GitHub runner environment to these hosts. The local probes show only that the local machine can connect. On 2026-12-23 a live test without credentials was already run from the runner environment (Section 5): all the sources that need no credentials are reachable; the run at night and the one place that carries a token have not been tested yet.
+2. The actual connectivity, speed, and rate-limiting situation from the GitHub runner environment to these hosts. The local probes show only that the local machine can connect. On 2026-12-23 a live test without credentials was already run from the runner environment (Section 5): all the sources that need no credentials are reachable. The registry API with the token and conan after login have succeeded many times in the pipeline's collection runs since then (since 2026-12-24; the run at 00:29 Beijing time on 2026-12-25 is recorded in Section 5.4). The status code, elapsed time, and rate-limiting response headers of each source were measured once in the daytime only; the probe at night has not been run, so whether day and night differ is unknown.
 3. npm's current anonymous rate-limit figures. Only blog posts from 2017 and 2019 were retrieved.
 4. The permission scope and validity period of the GitCode push token, and whether git clone and push are counted against the API limit.
 5. Whether GitHub's raw file host (`raw.githubusercontent.com`) has limits not mentioned in the documentation.
@@ -176,7 +176,7 @@ Suggested live tests (to be done after the design has been reviewed and presente
 
 Method: the probe workflow in the component repository (`.github/workflows/probe-sources.yml`, script `.github/probe/probe_sources.py`, component repository commit `f27e6447`) was run manually once. The run number is 51306466984; it started at 18:12 Beijing time, and the job took 36 seconds (30 seconds for the script). The runner environment was `ubuntu-24.04` (image 20261129.29.1) on Azure in `westus2`; the preinstalled Go was 1.26.11 and Python was 3.12.
 
-Only one request was sent to each source, with no retry and no credentials; git used `git ls-remote --heads`. The rate-limiting response headers are recorded verbatim, and how each vendor defines them has not been verified; the peer addresses of the requests are recorded in the job log and are not copied here. Of the suggestions above, the credential-free part of suggestion 1 was done, and suggestion 4 was done; suggestion 2 (running once more at night) and suggestion 3 (one complete collection) have not been done yet.
+Only one request was sent to each source, with no retry and no credentials; git used `git ls-remote --heads`. The rate-limiting response headers are recorded verbatim, and how each vendor defines them has not been verified; the peer addresses of the requests are recorded in the job log and are not copied here. Of the suggestions above, the credential-free part of suggestion 1 was done, and suggestion 4 was done. The part of suggestion 1 that carries the token and suggestion 3 (one complete collection) were not done with the probe workflow: after the token was placed in the component repository's secrets (2026-12-24), the pipeline's complete collection runs succeeded many times; the elapsed time of each job is recorded in section 11.3 of *Artifact Collection Pipeline and Release Design*, and the run at night (2026-12-25) in Section 5.4. The actual number of requests of each job was not measured. Suggestion 2 (running the probe once more at night) has not been done.
 
 ### 5.1 The 14 Items in the Source Table
 
@@ -220,14 +220,38 @@ The versions of the dependencies installed this time (`pip freeze --path`): cert
 What it shows:
 
 - The sources that need no credentials (S2 to S13) are all reachable from the runner environment, with a single request taking 0.13 to 4.24 seconds. The official formula manifest, 12 MB, took 4.24 seconds, and the upstream adaptation list, 3.5 MB, took 0.25 seconds.
-- The registry API returns 401 anonymously: it is reachable from the runner environment. Its behavior with the token will be tested after the token has been put into the component repository's secrets (Section 11.1 of the design document, second step).
+- The registry API returns 401 anonymously: it is reachable from the runner environment. With the token: after the token was placed in the component repository's secrets (2026-12-24), the `registry` job of the pipeline succeeded many times (Section 5.4 is one of them); the status code, elapsed time, and rate-limiting response headers of each source that the second step in Section 11.1 of the design document asks for have not been measured.
 - The anonymous rate limit of `api.github.com` is counted per outbound address. The response headers this time showed a limit of 60 and 17 used: other people's requests from the same outbound address are included in that number. Each round, the component sends 1 request to it (one directory listing) and fetches the remaining files from `raw.githubusercontent.com`.
 - Conan 2.30.0 can be retrieved from PyPI and installed, and conan's own wheel has the same digest as the one published by PyPI. On Conan's official release page, `2.30.0-SHA-256.txt` lists only the installers and not the PyPI wheel, so the digest of the wheel can only be taken from what the PyPI API publishes. The 14 dependency packages have no pinned digests, so the versions retrieved on two occasions may differ (the table above records this run's versions).
 - Go modules can be retrieved (41 modules, a cache of 683 MB). The Go preinstalled in the runner environment is lower than the version specified in go.mod, so `go1.27.0` was downloaded automatically when the modules were fetched; the development machine uses 1.27.4.
 
 What it does not show:
 
-- The run at night was not made, so the difference between day and night is unknown.
-- The registry API with a token, conan after login, and git push were not tested.
-- Each source was requested only once; the number of requests and the total elapsed time per source during a complete collection were not measured.
+- The probe at night was not run: the status code and elapsed time of each source were not measured at night, so the difference between day and night is unknown. One complete collection run did take place at night (Section 5.4); it only shows that the sources delivered data from the runner environment at that moment.
+- The registry API with a token and conan after login were not measured with the probe workflow (they succeed in the pipeline's collection runs, Section 5.4); git push was not tested.
+- Each source was requested only once; the number of requests and the elapsed time per source during a complete collection were not measured (the elapsed time of each whole job is known: Section 5.4).
 - The meaning of the rate-limiting response headers: for S2 and S3, `x-ratelimit-limit` and `x-ratelimit-remaining` are not of the same order of magnitude (200 and 999, 100 and 499), and which time window each of them is counted over has not been verified.
+
+### 5.4 A Collection Run at Night (2026-12-25, 00:29 to 00:45 Beijing Time)
+
+This section records not the probe workflow but one complete collection run of the pipeline, made to see whether the sources deliver data from the runner environment at night. It was triggered manually; the run number is 51625000427, the component repository commit `9348a1c`, with tokens: the artifact registry token is in the component repository's secrets, and GitHub's token is provided automatically by the runner environment. It started at 00:29:10 Beijing time and ended at 00:45:01; all four jobs succeeded. The start time, elapsed time, and result of each job were read from the state saved by this run (the state attachment of Release `catalog-20261224-1643`).
+
+| Job | Sources used | Start (Beijing time) | Elapsed | Result |
+|---|---|---|---|---|
+| `registry` | S1 (with the token), S2 | 00:30:01 | 603 seconds (10 min 3 s) | Succeeded: listed 9,799 packages of the Conan repository and 7,384 of the PyPI repository |
+| `conan` | S3 (after login) | 00:40:04 | 5 seconds | Succeeded: 11,287 entries retrieved |
+| `support` | S4 to S9 | 00:40:09 | 212 seconds (3 min 32 s) | Succeeded: the npm search retrieved 4,881 adapted packages; the no-adaptation-needed list, 79,443 entries; the upstream adaptation list, 59,761 rows; download counts were obtained for 2,317 of the 4,918 adapted packages |
+| `brew` | S10, S11 | 00:43:41 | 11 seconds | Succeeded: the formula repository was cloned; the count of the official formula manifest was written (4,678) |
+
+The two implicit sources succeeded as well: in this run conan was installed, the Go modules were fetched, and the program was built (section 5.2).
+
+What it shows:
+
+- At that moment, S1 with the token, S2, S3 after login, S4 to S11, and the two implicit sources all delivered data from the runner environment.
+- The registry API with the token and conan after login work in the collection runs: the token was placed in the component repository's secrets on 2026-12-24, runs with the token have succeeded many times since, and this is one of them.
+
+What it does not show:
+
+- It is a collection run, not a probe: there are no status codes, elapsed times, or rate-limiting response headers for each source. The elapsed times in the table are those of whole jobs, which include processing the data; they are not network times.
+- There is only one night and one moment (00:29 to 00:45 Beijing time). Whether day and night differ still has to wait for the probe at night (section 11.1 of the design document, "Timing").
+- S12 (pushing, which the pipeline does not do now) and S13 (which the program itself does not access) were not used in this run.
