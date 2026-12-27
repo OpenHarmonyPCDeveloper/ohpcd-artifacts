@@ -149,7 +149,7 @@ All sources are the GitHub documentation site (the docs subdomain of `github.com
 What has not been verified:
 
 1. Whether CNB, GitCode, AtomGit, and npm have regional restrictions or special handling for access from overseas. No statement was found in the official documentation of any of them, and this cannot be taken to mean that there are no restrictions.
-2. The actual connectivity, speed, and rate-limiting situation from the GitHub runner environment to these hosts. The local probes show only that the local machine can connect. On 2026-12-23 a live test without credentials was already run from the runner environment (Section 5): all the sources that need no credentials are reachable. The registry API with the token (S1) has succeeded many times in the pipeline's collection runs since then (since 2026-12-24; the run at 00:29 Beijing time on 2026-12-25 is recorded in Section 5.4); the search endpoint of the Conan repository (S3) is available anonymously and was already measured in the first probe (Section 5.1). The status code, elapsed time, and rate-limiting response headers of each source were measured once in the daytime only; the probe at night has not been run, so whether day and night differ is unknown.
+2. The actual connectivity, speed, and rate-limiting situation from the GitHub runner environment to these hosts. The local probes show only that the local machine can connect. On 2026-12-23 a live test without credentials was already run from the runner environment (Section 5): all the sources that need no credentials are reachable. The registry API with the token (S1) has succeeded many times in the pipeline's collection runs since then (since 2026-12-24; the run at 00:29 Beijing time on 2026-12-25 is recorded in Section 5.4); the search endpoint of the Conan repository (S3) is available anonymously and was already measured in the first probe (Section 5.1). The status code, elapsed time, and rate-limiting response headers of each source were measured twice, once in the daytime (2026-12-23, Section 5.1) and once at night (2026-12-28, Section 5.5): the statuses were the same both times, the largest difference in elapsed time for a single item was 0.47 seconds, and no difference between day and night was measured. Only one request was sent to each source at each of these moments.
 3. npm's current anonymous rate-limit figures. Only blog posts from 2017 and 2019 were retrieved.
 4. The permission scope and validity period of the GitCode push token, and whether git clone and push are counted against the API limit.
 5. Whether GitHub's raw file host (`raw.githubusercontent.com`) has limits not mentioned in the documentation.
@@ -172,11 +172,11 @@ Suggested live tests (to be done after the design has been reviewed and presente
 3. After the probe passes, run a complete collection with `--no-push` and settings that do not write to the platform database, check the actual number of requests and the total elapsed time of each job, and then verify the 6-hour job time limit.
 4. During the live test, also record which cloud provider the outbound address seen by the runner environment belongs to; this is for reference only and is not to be written into the allowlist.
 
-## 5 Live Test: One Request to Each Source from the GitHub Runner Environment (2026-12-23)
+## 5 Live Test: One Request to Each Source from the GitHub Runner Environment (2026-12-23 in the Daytime, 2026-12-28 at Night)
 
-Method: the probe workflow in the component repository (`.github/workflows/probe-sources.yml`, script `.github/probe/probe_sources.py`, component repository commit `f27e6447`) was run manually once. The run number is 51306466984; it started at 18:12 Beijing time, and the job took 36 seconds (30 seconds for the script). The runner environment was `ubuntu-24.04` (image 20261129.29.1) on Azure in `westus2`; the preinstalled Go was 1.26.11 and Python was 3.12.
+Method: the probe workflow in the component repository (`.github/workflows/probe-sources.yml`, script `.github/probe/probe_sources.py`, component repository commit `f27e6447`) was run manually once. The run number is 51306466984; it started at 18:12 Beijing time, and the job took 36 seconds (30 seconds for the script). The runner environment was `ubuntu-24.04` (image 20261129.29.1) on Azure in `westus2`; the preinstalled Go was 1.26.11 and Python was 3.12. Sections 5.1 to 5.3 record this run; the run at night (2026-12-28) is recorded in Section 5.5.
 
-Only one request was sent to each source, with no retry and no credentials; git used `git ls-remote --heads`. The rate-limiting response headers are recorded verbatim, and how each vendor defines them has not been verified; the peer addresses of the requests are recorded in the job log and are not copied here. Of the suggestions above, the credential-free part of suggestion 1 was done, and suggestion 4 was done. The part of suggestion 1 that carries the token and suggestion 3 (one complete collection) were not done with the probe workflow: after the token was placed in the component repository's secrets (2026-12-24), the pipeline's complete collection runs succeeded many times; the elapsed time of each job is recorded in section 11.3 of *Artifact Collection Pipeline and Release Design*, and the run at night (2026-12-25) in Section 5.4. The actual number of requests of each job was not measured. Suggestion 2 (running the probe once more at night) has not been done.
+Only one request was sent to each source, with no retry and no credentials; git used `git ls-remote --heads`. The rate-limiting response headers are recorded verbatim, and how each vendor defines them has not been verified; the peer addresses of the requests are recorded in the job log and are not copied here. Of the suggestions above, the credential-free part of suggestion 1 was done, and suggestion 4 was done. The part of suggestion 1 that carries the token and suggestion 3 (one complete collection) were not done with the probe workflow: after the token was placed in the component repository's secrets (2026-12-24), the pipeline's complete collection runs succeeded many times; the elapsed time of each job is recorded in section 11.3 of *Artifact Collection Pipeline and Release Design*, and the run at night (2026-12-25) in Section 5.4. The actual number of requests of each job was not measured. Suggestion 2 (running the probe once more at night) was done on 2026-12-28 and is recorded in Section 5.5.
 
 ### 5.1 The 14 Items in the Source Table
 
@@ -227,7 +227,7 @@ What it shows:
 
 What it does not show:
 
-- The probe at night was not run: the status code and elapsed time of each source were not measured at night, so the difference between day and night is unknown. One complete collection run did take place at night (Section 5.4); it only shows that the sources delivered data from the runner environment at that moment.
+- This run was in the daytime. The run at night (2026-12-28, Section 5.5) had the same statuses as this one, with a largest difference in elapsed time of 0.47 seconds for a single item, and no difference between day and night was measured; only one request was sent to each source at each moment, so it only shows these two moments.
 - The registry API with a token was not measured with the probe workflow (it succeeds in the pipeline's collection runs, Section 5.4); git push was not tested. The Conan repository (S3) is used without logging in the pipeline and is available anonymously; it was already measured in the first probe (Section 5.1).
 - Each source was requested only once; the number of requests and the elapsed time per source during a complete collection were not measured (the elapsed time of each whole job is known: Section 5.4).
 - The meaning of the rate-limiting response headers: for S2 and S3, `x-ratelimit-limit` and `x-ratelimit-remaining` are not of the same order of magnitude (200 and 999, 100 and 499), and which time window each of them is counted over has not been verified.
@@ -253,5 +253,52 @@ What it shows:
 What it does not show:
 
 - It is a collection run, not a probe: there are no status codes, elapsed times, or rate-limiting response headers for each source. The elapsed times in the table are those of whole jobs, which include processing the data; they are not network times.
-- There is only one night and one moment (00:29 to 00:45 Beijing time). Whether day and night differ still has to wait for the probe at night (section 11.1 of the design document, "Timing").
+- There is only one night and one moment (00:29 to 00:45 Beijing time). Whether day and night differ cannot be seen from this collection run itself; the probe at night is recorded in Section 5.5.
 - S12 (pushing, which the pipeline does not do now) and S13 (which the program itself does not access) were not used in this run.
+
+### 5.5 The Probe at Night (2026-12-28, 00:07 Beijing Time) Compared with the Daytime Run
+
+Method: the same as in sections 5.1 and 5.2: the same probe workflow and script (these two files were not changed between the two runs), run manually once. The run number is 52135029045, the component repository commit `ad3285d`; it started at 00:07:00 Beijing time, and the job took 34 seconds (28 seconds for the script). The runner environment was the same as in the daytime run: `ubuntu-24.04` (image 20261129.29.1) on Azure in `westus2`. The results were read from the step summary and the complete log of this run, and the two agree. Only one request was sent to each source, without credentials.
+
+| ID | What was requested | Status | Elapsed time (seconds) | Bytes | Rate-limiting response headers |
+|---|---|---|---|---|---|
+| S1 | Registry API, anonymous (401 expected) | 401 | 0.69 | 83 | None |
+| S2 | File listing page of the artifact registry (`pyyaml`) | 200 | 0.83 | 4,263 | `x-ratelimit-limit=200 x-ratelimit-remaining=999 x-ratelimit-reset=4.999995ms` |
+| S3 | Search API of the Conan repository, anonymous | 200 | 3.85 | 206,715 | `x-ratelimit-limit=100 x-ratelimit-remaining=499 x-ratelimit-reset=9.99999ms` |
+| S4 | npm search API (first page) | 200 | 0.17 | 413,853 | None |
+| S5 | npm download count API (`@ohos-ports/mwp-core`) | 200 | 0.31 | 91 | None |
+| S6 | GitHub directory listing API, anonymous | 200 | 0.17 | 49,227 | `x-ratelimit-limit=60 x-ratelimit-remaining=59 x-ratelimit-reset=1798391235 x-ratelimit-resource=core x-ratelimit-used=1` |
+| S7 | GitHub raw file (the first file in the directory, `0-9.jsonl`) | 200 | 0.16 | 7,121 | None |
+| S8 | Upstream adaptation list (GitHub Pages) | 200 | 0.25 | 3,517,219 | None |
+| S9 | Category file of the upstream adaptation list (`ai-ml.json`) | 200 | 0.71 | 573,281 | None |
+| S10 | Remote branches of the formula repository (GitCode) | 5 branches listed | 1.37 | — | — |
+| S11 | Official formula manifest | 200 | 4.36 | 12,183,638 | None |
+| S12 | Remote branches of the distro repository (GitCode) | 3 branches listed (the same as in the daytime run) | 1.12 | — | — |
+| S13 | `raw.atomgit.com` (sample address, 404 expected) | 404 | 0.93 | 98 | None |
+| A1 | Remote branches of the distro repository (AtomGit) | 3 branches listed (same as S12) | 1.29 | — | — |
+
+The two implicit sources:
+
+| Step | Result | Elapsed time (seconds) | Notes |
+|---|---|---|---|
+| Fetch conan 2.30.0 and the packages it depends on from PyPI (`pip download`) | Succeeded | 3.3 | 15 files were retrieved |
+| Verify the SHA-256 of the conan wheel | Identical | 0.0 | `conan-2.30.0-py3-none-any.whl` |
+| Install (`pip install --no-index --find-links`, into a separate directory) | Succeeded | 1.5 | Installed only from the files retrieved in the previous step |
+| `conan --version` | Succeeded | 0.3 | `Conan version 2.30.0` |
+| Go in the runner environment | Succeeded | 0.6 | `go1.26.11 linux/amd64` |
+| `GOPROXY`, `GOSUMDB`, and `GOTOOLCHAIN` in the runner environment | Succeeded | 0.0 | Same as in the daytime run |
+| Fetch Go modules (`go mod download`) | Succeeded | 5.2 | `go1.27.4` was downloaded automatically first (`go1.27.0` in the daytime run) |
+| Number of modules (`go list -m all`) | Succeeded | 0.1 | 44 lines |
+| Size of the module cache | Succeeded | 0.1 | 685 MB |
+
+The versions of the dependencies installed this time are the same as in the daytime run (`pip freeze --path`, 14 packages).
+
+Compared with the daytime run (2026-12-23, 18:12 Beijing time; sections 5.1 and 5.2):
+
+- Status: all 14 items are the same. 12 returned 200 or listed branches (with the same number of branches), S1 returned 401 both times, and S13 returned 404 both times. The two implicit sources succeeded both times.
+- Elapsed time: the largest difference for a single item is 0.47 seconds (S9, 0.24 seconds against 0.71 seconds), and all the others are within 0.3 seconds. For the two largest responses (S3, about 207 KB, and S11, about 12 MB) the times are 4.07 against 3.85 seconds and 4.24 against 4.36 seconds. Eight items were somewhat faster at night, four somewhat faster in the daytime, and two were the same; the differences do not point in one direction.
+- Bytes: S2, S3, S5 to S9, and S13 are the same; S4 (414,036 against 413,853) and S11 (12,181,168 against 12,183,638) differ, so the content retrieved was not the same; what differed was not examined.
+- Rate-limiting response headers: S2 and S3 are the same both times. The limit of S6 is 60 both times; "used" was 17 in the daytime and 1 at night. This number is counted per outbound address (section 5.3): it is the number of requests already used from that outbound address in the current rate limit window, it changes with the outbound address and with other people's requests at the time, and it is not a rate-limiting behaviour of the source.
+- Go modules: the number of modules (41 against 44) and the Go version downloaded automatically (`go1.27.0` against `go1.27.4`) differ because the two runs used different commits of the component repository and go.mod changed in between; this has nothing to do with day and night.
+
+At these two moments, the sources that need no credentials were reachable at night as well, with the same statuses as in the daytime; the elapsed times fluctuate but differ by at most 0.47 seconds: no difference between day and night was seen. Only one request was sent to each source at each moment, and the elapsed time of a single request naturally fluctuates, so this comparison only shows that no difference was measured at these two moments; it does not show that other nights or other moments would be the same. The registry API with the token (S1) was not measured by the probe either time; the situation is as described in section 5.3.
