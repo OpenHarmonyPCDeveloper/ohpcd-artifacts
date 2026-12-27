@@ -23,7 +23,7 @@
 | S2 | `https://pypi.cnb.cool/OpenHarmonyPCDeveloper/pypi/-/packages/simple/<包>/` | PyPI 每个包的文件列表页（`registry`） | 不要（代码不带认证头） | 重试规则与 S1 相同 |
 | S3 | conan 里配置的 remote `ohpcd`。主机是 `conan.cnb.cool`，地址不在程序里，在 conan 自己的配置里 | `conan list '*' -r ohpcd -f json`（`conan`） | 不要。`conan list` 用的搜索接口匿名可用；流水线登记 remote 时不登录（2026-12-23 探测以后的做法）。官方文档另有登录的示例，记在第 2.1 节的表里 | 地址不对时 conan 退出码仍是 0，组件按出错处理 |
 | S4 | `https://registry.npmjs.org/-/v1/search?text=…&size=250&from=…` | `@ohos-ports` 下的适配包（`support`） | 不要 | 每页 250 条，最多 100 页，页间等 0.8 秒 |
-| S5 | `https://api.npmjs.org/downloads/point/last-month/<包>` | npm 包的月下载量（`support`） | 不要 | 取不到只记日志，不算失败 |
+| S5 | `https://api.npmjs.org/downloads/point/last-month/<包名 1>,<包名 2>,…`（成批查询，2026-12-24 起；以前是 `…/last-month/<包>`，每个包 1 次请求） | 每个适配包对应的上游包（名字去掉 `@ohos-ports/`）上个月的下载次数（`support`） | 不要 | 一批最多 128 个包名，包名连同逗号合计不超过 4,000 字节，相邻两批间隔 1 秒。取不到只记日志，不算失败 |
 | S6 | `https://api.github.com/repos/ohos-ports/ohos-compatible-packages/contents/data` | 无需适配清单的目录列表（`support`） | 不要。流水线里代码带上 GitHub 自动提供的令牌（环境变量 `GITHUB_API_TOKEN`，2026-12-24 起）；没有设这个变量时按匿名请求计 | 1 个请求 |
 | S7 | `https://raw.githubusercontent.com/ohos-ports/ohos-compatible-packages/main/data/<文件>.jsonl` | 无需适配清单的文件（`support`） | 不要 | 文件个数本机取不到 |
 | S8 | `https://ohos-python.github.io/ohos-python-support-list/support_list.md` | 上游适配清单，约 3.5 MB（`support`） | 不要 | |
@@ -69,11 +69,11 @@
 | S4 `registry.npmjs.org/-/v1/search` | 搜索接口 | 不要 | 登录用户的请求频率比匿名高，具体数字没有写 | `https://blog.npmjs.org/post/164799520460/api-rate-limiting-rolling-out.html`（2017-08-30）：「We're therefore rolling out more explicit rate-limiting for all registry apis.」「We will be allowing logged-in users to make requests at a higher rate than anonymous users.」「Your tools should be ready to handle responses with http status code 429」 | 官方博客写明有限流；没有数字 |
 | S4 查询条件 | 同上 | | 查询词至少 3 个字符 | 同上：「we limit package search requests to queries that are at least three characters long.」 | 官方博客写明 |
 | S4、S5 整体 | 可接受用量 | | 每月 500 万次请求以内算可接受 | `https://blog.npmjs.org/post/187698412060/acceptible-use.html`（2019-09-13）：「Up to five million requests to the registry per month are considered acceptable at this time.」「A request rate above that threshold is considered excessive, unacceptable use.」 | 官方博客写明。2019 年的数字，现在是否仍是这个数未能取到 |
-| S5 `api.npmjs.org` | 下载量接口 | 不要 | 单个包一次最多取 18 个月的数据 | 同第一篇：「You may now request at most 18 months of data at a time for single-package queries.」「We reserve the right to further limit API usage without warning」 | 官方博客写明 |
+| S5 `api.npmjs.org` | 下载量接口 | 不要 | 单个包一次最多取 18 个月的数据 | 同第一篇：「You may now request at most 18 months of data at a time for single-package queries.」「We reserve the right to further limit API usage without warning」 | 官方博客写明。现行做法：组件从 2026-12-24 起用成批查询，见本表下面一段 |
 | S4、S5 现行限额 | | | | npm 仓库里的接口文档放在 `github.com` 的 npm 组织下，本机连接超时 | 未能取到 |
 | 地域 | | | | 查过的官方页面里没有关于地域或海外访问的表述 | 未能取到 |
 
-程序对 npm 的用量很小：搜索最多 100 页（实际页数由结果总数决定），下载量是每个适配包 1 次。
+程序对 npm 的用量很小：搜索最多 100 页（实际页数由结果总数决定），下载量用 npm 的成批查询，一次请求最多带 128 个上游包名（2026-12-24 起是这个做法，以前是每个适配包 1 次请求）。
 
 本机探测：搜索接口返回 200（3.1 秒），下载量接口返回 200（1.0 秒）。
 
