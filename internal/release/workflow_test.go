@@ -111,7 +111,8 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	if run := byName("package", "采集").Run; !strings.Contains(run, `"${{ github.event_name == 'schedule' && '-' || inputs.jobs }}"`) {
 		t.Errorf("采集那一步在定时的运行里应把「-」交给 collect.sh（按天判断）：\n%s", run)
 	}
-	// 步骤的次序：恢复状态在准备环境以前，准备环境在采集以前，存状态在采集以后、生成数据包以前，存缓存在最后。
+	// 步骤的次序：恢复状态在准备环境以前，准备环境在采集以前，存状态在采集以后、生成数据包以前，存缓存在倒数第二，
+	// 最后是「令牌失效时这一次运行以失败结束」——它要在状态存进缓存以后才让这一次运行失败。
 	var order []string
 	for _, s := range wf.Jobs["package"].Steps {
 		order = append(order, s.Name)
@@ -127,8 +128,12 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	}
 	if !(at("取缓存里的状态") < at("恢复状态") && at("恢复状态") < at("准备环境") && at("准备环境") < at("采集") &&
 		at("采集") < at("存状态") && at("存状态") < at("生成数据包") && at("生成数据包") < at("判断") &&
-		at("把状态存进缓存") == len(order)-1) {
+		at("判断") < at("把状态存进缓存") && at("把状态存进缓存") == len(order)-2 && at("令牌失效时") == len(order)-1) {
 		t.Errorf("步骤的次序不对：%v", order)
+	}
+	// 「令牌失效时这一次运行以失败结束」只在制品仓的认证失败的那一次运行里运行（看采集那一步的输出 token_failed）。
+	if s := byName("package", "令牌失效时"); s.Run == "" || s.If != "steps.collect.outputs.token_failed == 'true'" {
+		t.Errorf("「%s」这一步应只在 token_failed 为 true 时运行：条件 %q", s.Name, s.If)
 	}
 	// 取缓存与存缓存写的是同一个路径：actions/cache 按存的时候的绝对路径把文件放回去，两边不同时取回来的文件
 	// 不在「恢复状态」那一步找的目录里，每一次运行都会按冷启动处理（2026-12-24 实际运行时遇到）。
@@ -259,7 +264,8 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	cached := filepath.Join(cacheStore, "state.tar.gz")
 	// round 跑一轮（相当于一次新的运行，运行机临时的目录是新的）。cacheHit：这一轮取缓存里的状态时取到了没有
 	// （Actions 的缓存可能已经被清掉）。采集那一步不跑：走到它时把带固定数据的库放进数据目录，并照 collect.sh 的做法写出
-	// 它的输出结果；tokenFailed 为真时写成制品仓的认证失败（collect.sh 那时输出 token_failed=true）。
+	// 它的输出结果；tokenFailed 为真时写成制品仓的认证失败（collect.sh 那时输出 token_failed=true），这一轮在存进缓存以后
+	// 由「令牌失效时这一次运行以失败结束」那一步以 1 退出，这一次运行记为失败。
 	round := func(name string, at time.Time, cacheHit, tokenFailed bool) (tag string, publish bool) {
 		t.Helper()
 		nowEpoch = strconv.FormatInt(at.Unix(), 10)
@@ -336,6 +342,15 @@ func TestPublishWorkflowSteps(t *testing.T) {
 				if err := os.WriteFile(cached, b, 0o644); err != nil {
 					t.Fatal(err)
 				}
+			case strings.HasPrefix(s.Name, "令牌失效时"):
+				// 这一步只在制品仓的认证失败的那一轮运行（条件在 if 里，上面核对过）：它往运行的摘要里写明原因，以 1 退出，
+				// 这一次运行记为失败。别的轮次里它不运行。
+				if !tokenFailed {
+					continue
+				}
+				if code, out := runStep(s, tag); code != 1 {
+					t.Errorf("%s：「%s」这一步应以 1 退出（这一次运行记为失败），实际以 %d 退出：\n%s", name, s.Name, code, out)
+				}
 			case s.Run == "":
 			default:
 				// 步骤上写着「制品仓的认证失败时不运行」的那一步，在 tokenFailed 的那一轮跳过。
@@ -351,6 +366,12 @@ func TestPublishWorkflowSteps(t *testing.T) {
 		// 制品仓的认证失败时生成数据包的那一步不运行，也就没有定这一期的标签。
 		if !tokenFailed && !regexp.MustCompile(`^catalog-\d{8}-\d{4}$`).MatchString(tag) {
 			t.Fatalf("%s：这一期的标签不对：%q", name, tag)
+		}
+		// 制品仓的认证没有失败的轮次里，「令牌失效时…」那一步不运行，运行的摘要里没有它写的那一句。
+		if !tokenFailed {
+			if b, _ := os.ReadFile(summary); strings.Contains(string(b), "这一次运行以失败结束") {
+				t.Errorf("%s：制品仓的认证没有失败，运行的摘要里不应写「这一次运行以失败结束」：%s", name, b)
+			}
 		}
 		if !publish {
 			return tag, false
@@ -476,13 +497,19 @@ func TestPublishWorkflowSteps(t *testing.T) {
 	}
 
 	// 令牌不可用的一轮：制品仓的认证失败（令牌没有配置、已过期或不正确）。采集那一步输出 token_failed=true：不生成数据包、
-	// 不建 Release；状态照常保存、存进缓存，仓库里的 Release 不变（《设计》第 6 节）。
+	// 不建 Release；状态照常保存、存进缓存，仓库里的 Release 不变（《设计》第 6 节）。存进缓存以后，这个作业的最后一步
+	// 往运行的摘要里写明原因并以 1 退出：这一次运行记为失败——网站按「最近一次成功的运行距今多久」判断流水线停了没有
+	// （《网站取用任务 约定》第 5 版第 7 节），这一次运行显示为成功时令牌失效就发现不了。
 	before, _ := os.ReadFile(cached)
 	if _, publish := round("令牌不可用的一轮", start.Add(22*time.Minute), true, true); publish || tags() != fmt.Sprintf("%s %s", tag1, tag3) {
 		t.Fatalf("制品仓的认证失败时不应建 Release；仓库里的 Release：%s", tags())
 	}
 	if s := summaryText(); !strings.Contains(s, "这一期不建 Release：制品仓的包清单没有取到") || strings.Contains(s, "数据包（") {
 		t.Errorf("运行记录的摘要里应写明因为制品仓的认证失败不建 Release，并且没有生成数据包：\n%s", s)
+	}
+	if s := summaryText(); !strings.Contains(s, "这一次运行以失败结束：制品仓的认证失败") || !strings.Contains(s, "没有生成数据包，这一期不建 Release") ||
+		!strings.Contains(s, "状态已经保存并存进缓存") || !strings.Contains(s, "更换令牌以后的下一次运行照常") {
+		t.Errorf("运行记录的摘要里应写明这一次运行以失败结束的原因（制品仓的包清单没有取到、没有生成数据包、不建 Release、状态已经存进缓存）：\n%s", s)
 	}
 	if _, err := os.Stat(filepath.Join(work, "runner-temp", "out", "package")); err == nil {
 		t.Error("制品仓的认证失败时不应生成数据包")
