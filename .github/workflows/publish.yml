@@ -46,7 +46,7 @@ jobs:
           go build -trimpath -o "$RUNNER_TEMP/bin/ohpcd-artifacts" ./cmd/ohpcd-artifacts
           go build -trimpath -o "$RUNNER_TEMP/bin/contractcheck" ./cmd/contractcheck
       # 状态（组件自己的库与数据目录最上一层的那几个文件）有两个来处，都取不到就按冷启动处理：
-      # Actions 的缓存（每一次成功的运行都存，快）与上一期 Release 里的状态附件（备用的那一份）。
+      # Actions 的缓存（走到「把状态存进缓存」那一步的运行都存，令牌失效的那一次也存；快）与上一期 Release 里的状态附件（备用的那一份）。
       # 缓存键带上表结构的版本号与这一次的运行编号；只按表结构版本号与运行编号匹配，不取别的版本留下的状态。
       - name: 定状态缓存的键
         id: state-key
@@ -188,7 +188,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-      # 制品仓的认证失败时这一期不建 Release（《设计》第 6 节）：状态已经在前面存好、存进缓存，下一次运行照常。
+      # 制品仓的认证失败时这一期不建 Release（《设计》第 6 节）：状态已经在前面存好，后面照常存进缓存，下一次运行照常。
       - name: 判断这一期要不要建 Release
         id: decide
         run: |
