@@ -305,8 +305,13 @@ def token_get(url, token, keep_body):
                     note.append("超过 %d 秒，没有读完" % TOKEN_MAX_TIME)
                     return {"state": "超时", "secs": time.monotonic() - t0, "size": size, "heads": heads, "note": "；".join(note),
                             "ok": False, "body": None}
-        except Exception as e:  # 应答读到一半断开：状态码照常记下，这一次不算成功
+        except Exception as e:  # 读应答时出错（连接被重置、分块传输没有传完等）：状态码照常记下，这一次不算成功
             note.append("读应答时出错：%s" % str(e)[:160])
+            ok = False
+        # 应答头写了 Content-Length、正文却没有传完就断开时，http.client 不报错，只是把没读到的字节数留在 resp.length 里。
+        # 读到头以后它不是 0，就是应答没有读完（停下来时还没有读完的也一样），同样不算成功。
+        if resp.length:
+            note.append("应答没有读完：应答头说正文有 %d 字节，收到 %d 字节" % (size + resp.length, size))
             ok = False
     if not ok and not note:
         note.append(explain(code))
@@ -365,15 +370,18 @@ ANNOTATION = "探测（带令牌）"
 
 def probe_with_token(api_base):
     token = os.environ.get(CNB_AUTH_ENV, "")
+    # 先看机密里有没有令牌，再登记令牌的几种写法：机密只有空白时，空白本身不能当成令牌的值去核对，
+    # 否则每一段带空格或换行的说明都会被换成「没有输出」。
+    if not token.strip():
+        text = "机密里没有令牌，这一步没有做（仓库的机密 %s 是空的；不带凭据的那一步不受影响）。" % CNB_AUTH_ENV
+        out = Output("")
+        out.write("## " + TITLE + "\n\n" + text)
+        out.annotate("error", ANNOTATION + "：结论", text)
+        return 1
     out = Output(token)
     t0 = time.time()
     try:
         rows, name, base = [], None, (api_base or CNB_API_BASE).rstrip("/") + "/" + CNB_GROUP
-        if not token.strip():
-            text = "机密里没有令牌，这一步没有做（仓库的机密 %s 是空的；不带凭据的那一步不受影响）。" % CNB_AUTH_ENV
-            out.write("## " + TITLE + "\n\n" + text)
-            out.annotate("error", ANNOTATION + "：结论", text)
-            return 1
         plans = [("列出 PyPI 仓的包", "/pypi/-/packages?type=pypi&page=1&page_size=1", True),
                  ("列出 Conan 仓的包", "/Conan/-/packages?type=conan&page=1&page_size=1", False)]
         for title, path, keep in plans:
