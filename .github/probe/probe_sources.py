@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
-"""探测用：从 GitHub 的运行环境对采集的各个来源各发一次只读请求，不重试，不带任何凭据。
+"""探测用：从 GitHub 的运行环境对采集的各个来源各发一次只读请求，不重试。
 
-只做《制品采集-流水线运行与发布 设计》第 11.1 节第一步的探测：不采集、不推送、不发布、不读取任何机密。
+不带凭据的模式（默认）做《制品采集-流水线运行与发布 设计》第 11.1 节第一步的探测：不采集、不推送、不发布、不读取任何机密。
 对每个来源记下状态码、用时、字节数与限流的应答头（x-ratelimit-*、retry-after）；
 另做两件隐含来源各一次：装固定版本的 Conan 2（从 PyPI 取包），取 Go 模块。
 结果写成表，输出到标准输出；环境变量 GITHUB_STEP_SUMMARY 指向一个文件时，同一份表也写进去。
 
+带令牌的模式（--with-token）做第 11.1 节第二步的探测：只对制品仓的接口 api.cnb.cool 发三个只读请求，各一次——
+列出 PyPI 仓的包、列出 Conan 仓的包、取第一个包的详情。认证与组件相同：HTTP Basic，用户名固定是 cnb（不是机密），
+密码是令牌，从环境变量 CNB_REGISTRY_TOKEN 读（仓库已有的机密，工作流只在这一步把它交给本程序，不新增机密）。
+令牌只放在请求头里：不进命令行参数，不写进任何文件，不跟跳转（请求只发给这一个地址）。
+应答的内容不打印、不保存，只记字节数，并从列包的应答里取第一个包名。
+写到标准输出、运行摘要与注解里的每一段文字，写出以前先核对里面没有令牌的值与它的 Base64 写法；有的话这一段不输出，这一步以失败结束。
+结果除表以外，每个请求另写成一条注解，末尾一条写结论：仓库是公开的，不登录也能经接口读到一次运行的注解（日志和摘要要登录才能看）。
+
 用法：python3 probe_sources.py [--only 编号,编号] [--skip-install] [--install-only]
+      python3 probe_sources.py --with-token [--api-base 地址]
+      --api-base 只与 --with-token 一起用，只接受本机回环地址上的 http 或 https（在本机对一个假服务器核对这个模式时用）；
+      不写时是组件用的 api.cnb.cool。
 """
+import base64
 import hashlib
 import json
 import os
@@ -17,7 +29,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 
 USER_AGENT = "ohpcd-support-sync/1.0"  # 与组件取这些来源时用的相同
 CONNECT_TIMEOUT = "30"
@@ -28,6 +43,15 @@ CONAN_VERSION = "2.30.0"
 # PyPI 上 conan 2.30.0 的 wheel 的 SHA-256（pypi.org 的接口 pypi.org/pypi/conan/2.30.0/json，2026-12-23 查到）。
 # 下载到的文件与它不同就不装。
 CONAN_WHEEL_SHA256 = "67a2e9a6fdc338c9bb464a247057a9c259cff3b6cd53d38cd5a3a7ee7c3e4bb6"
+
+# 带令牌的模式（--with-token）：地址、组名与用户名与组件的默认设置相同（internal/config、internal/cnb/client.go）。
+CNB_API_BASE = "https://api.cnb.cool"
+CNB_GROUP = "OpenHarmonyPCDeveloper"
+CNB_USER = "cnb"
+CNB_AUTH_ENV = "CNB_REGISTRY_TOKEN"  # 令牌放在这个环境变量里
+TOKEN_MAX_TIME = 90  # 带令牌的每个请求最多用多少秒
+TOKEN_MAX_BYTES = 64 << 20  # 带令牌的每个请求最多读多少字节（与组件相同）
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 
 NPM_DOWNLOADS = "https://api.npmjs.org/downloads/point/last-month/"
 NPM_SEARCH = "https://registry.npmjs.org/-/v1/search?text=%22%40ohos-ports%22&size=250&from=0"
@@ -205,8 +229,196 @@ def table(head, body):
                      + ["| " + " | ".join(cell(c) for c in r) + " |" for r in body])
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # 不跟跳转：带令牌的请求只发给这一个地址，3xx 的应答照常交给调用方记下
+
+
+def token_forms(token):
+    """令牌可能以哪几种写法出现在文字里：原值，以及它与「cnb:令牌」（认证头里的写法）各自的 Base64。"""
+    forms = []
+    for raw in (token, CNB_USER + ":" + token):
+        b64 = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+        forms += [raw, b64, b64.rstrip("=")]
+    return forms
+
+
+class Output:
+    """带令牌的模式写到外面的文字都经过这里。每一段先核对里面没有令牌的值与它的 Base64 写法，有就不输出这一段，记一次。"""
+
+    def __init__(self, token):
+        self.forms = token_forms(token) if token else []
+        self.summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        self.leaks = 0
+
+    def clean(self, text):
+        if any(f in text for f in self.forms):
+            self.leaks += 1
+            return "（这一段文字里有令牌或它的 Base64 写法，没有输出）"
+        return text
+
+    def write(self, text):
+        text = self.clean(text)
+        print(text)
+        if self.summary:
+            with open(self.summary, "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+
+    def annotate(self, level, title, body):
+        def esc(s, props=False):
+            s = s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            return s.replace(":", "%3A").replace(",", "%2C") if props else s
+
+        print("::%s title=%s::%s" % (level, esc(self.clean(title), True), esc(self.clean(body))))
+
+
+def token_get(url, token, keep_body):
+    """带令牌发一个 GET 请求。令牌只放进请求头；正文只数有多少字节，keep_body 时留在内存里给调用方取包名，不写进任何文件。
+    返回 {state, secs, size, heads, note, ok, body}：state 是状态码，或者「失败」「超时」；ok 表示得到了完整的 2xx 应答。"""
+    t0 = time.monotonic()
+    auth = base64.b64encode((CNB_USER + ":" + token).encode("utf-8")).decode("ascii")
+    req = urllib.request.Request(url, headers={"Authorization": "Basic " + auth, "User-Agent": USER_AGENT}, method="GET")
+    try:
+        resp = urllib.request.build_opener(NoRedirect()).open(req, timeout=int(CONNECT_TIMEOUT))
+    except urllib.error.HTTPError as e:  # 不是 2xx 的应答也有状态码、应答头与正文
+        resp = e
+    except Exception as e:  # 连不上、超时、TLS 出错等
+        return {"state": "失败", "secs": time.monotonic() - t0, "size": 0, "heads": {}, "note": "没有拿到应答：%s" % str(e)[:160],
+                "ok": False, "body": None}
+    with resp:
+        code = getattr(resp, "status", None) or getattr(resp, "code", 0)
+        heads = {k.lower(): v for k, v in resp.headers.items()
+                 if k.lower().startswith("x-ratelimit") or k.lower() == "retry-after"}
+        body, size, note, ok = (bytearray() if keep_body else None), 0, [], 200 <= code < 300
+        try:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if body is not None and len(body) <= 4 << 20:
+                    body += chunk
+                if size >= TOKEN_MAX_BYTES:
+                    note.append("读到 %d 字节就停了" % size)
+                    break
+                if time.monotonic() - t0 > TOKEN_MAX_TIME:
+                    note.append("超过 %d 秒，没有读完" % TOKEN_MAX_TIME)
+                    return {"state": "超时", "secs": time.monotonic() - t0, "size": size, "heads": heads, "note": "；".join(note),
+                            "ok": False, "body": None}
+        except Exception as e:  # 应答读到一半断开：状态码照常记下，这一次不算成功
+            note.append("读应答时出错：%s" % str(e)[:160])
+            ok = False
+    if not ok and not note:
+        note.append(explain(code))
+    return {"state": str(code), "secs": time.monotonic() - t0, "size": size, "heads": heads, "note": "；".join(note),
+            "ok": ok, "body": bytes(body) if body is not None else None}
+
+
+def explain(code):
+    if code == 401:
+        return "没有通过认证：令牌已过期或不正确（401）"
+    if code == 403:
+        return "没有通过认证：令牌已过期或不正确，或者这枚令牌没有权限（403）"
+    if code == 429:
+        return "请求太多，被限流（429）"
+    if 300 <= code < 400:
+        return "接口要求跳转到别的地址，没有跟（令牌只发给这一个地址）"
+    if code >= 500:
+        return "接口出错（%d）" % code
+    return "不是 2xx（%d）" % code
+
+
+def first_package_name(body):
+    """从列包应答的正文里取第一个包名。应答的形式与组件读取的相同：一个列表，或者带 results、data、items 之一的对象。"""
+    try:
+        v = json.loads(body)
+    except ValueError:
+        return None
+    items = v if isinstance(v, list) else None
+    if isinstance(v, dict):
+        for key in ("results", "data", "items"):
+            if isinstance(v.get(key), list):
+                items = v[key]
+                break
+    for it in items or []:
+        if isinstance(it, dict) and isinstance(it.get("name"), str) and it["name"]:
+            return it["name"]
+    return None
+
+
+def check_api_base(api_base):
+    u = urllib.parse.urlsplit(api_base)
+    if u.scheme not in ("http", "https") or (u.hostname or "").lower() not in LOOPBACK_HOSTS:
+        return "--api-base 只接受本机回环地址上的 http 或 https 地址（%s），令牌不发给别的地址" % "、".join(LOOPBACK_HOSTS)
+    return None
+
+
+def describe(r):
+    """一个请求的结果写成一句话（注解用）。"""
+    text = "状态码 %s；用时 %.2f 秒；字节数 %d；限流的应答头 %s" % (r["state"], r["secs"], r["size"], header_cell(r["heads"]))
+    return text + ("；" + r["note"] if r["note"] else "")
+
+
+TITLE = "制品仓的接口：带令牌的只读请求（各一次、不重试）"
+ANNOTATION = "探测（带令牌）"
+
+
+def probe_with_token(api_base):
+    token = os.environ.get(CNB_AUTH_ENV, "")
+    out = Output(token)
+    t0 = time.time()
+    try:
+        rows, name, base = [], None, (api_base or CNB_API_BASE).rstrip("/") + "/" + CNB_GROUP
+        if not token.strip():
+            text = "机密里没有令牌，这一步没有做（仓库的机密 %s 是空的；不带凭据的那一步不受影响）。" % CNB_AUTH_ENV
+            out.write("## " + TITLE + "\n\n" + text)
+            out.annotate("error", ANNOTATION + "：结论", text)
+            return 1
+        plans = [("列出 PyPI 仓的包", "/pypi/-/packages?type=pypi&page=1&page_size=1", True),
+                 ("列出 Conan 仓的包", "/Conan/-/packages?type=conan&page=1&page_size=1", False)]
+        for title, path, keep in plans:
+            r = token_get(base + path, token, keep)
+            r["title"] = title
+            rows.append(r)
+            out.annotate("notice", ANNOTATION + "：" + title, describe(r))
+            if keep and r["ok"]:
+                name = first_package_name(r["body"])
+        if name:
+            r = token_get(base + "/pypi/-/packages/pypi/" + urllib.parse.quote(name, safe=""), token, False)
+            r["title"] = "取一个包的详情：" + name
+        else:
+            r = {"state": "没有做", "secs": 0, "size": 0, "heads": {}, "ok": False, "note": "列包的请求没有得到 2xx，或者应答里没有包名"}
+            r["title"] = "取一个包的详情"
+        rows.append(r)
+        out.annotate("notice", ANNOTATION + "：" + r["title"], describe(r))
+    except Exception:
+        # 出错时的回溯也先核对：里面有令牌或它的 Base64 写法就不输出。
+        text = traceback.format_exc()
+        if any(f in text for f in out.forms):
+            out.leaks += 1
+            text = "（回溯里有令牌或它的 Base64 写法，没有输出）"
+        out.write("## " + TITLE + "\n\n出错了，这一步没有做完：\n\n```\n" + text + "\n```")
+        out.annotate("error", ANNOTATION + "：结论", "出错了，这一步没有做完，见这一步的日志与摘要。")
+        return 1
+    ok = sum(1 for r in rows if r["ok"])
+    sent = [r for r in rows if r["state"] != "没有做"]
+    reasons = []
+    if ok < len(rows):
+        reasons.append("%d 个请求没有得到 2xx 或者没有做（%s）" % (len(rows) - ok, "、".join("%s 是 %s" % (r["title"], r["state"]) for r in rows if not r["ok"])))
+    if out.leaks:
+        reasons.append("有 %d 段文字里疑似有令牌，没有输出" % out.leaks)
+    total = "合计：带令牌的请求 %d 个，得到 2xx 的 %d 个" % (len(sent), ok)
+    total += ("；另有 %d 个没有做" % (len(rows) - len(sent)) if len(sent) < len(rows) else "") + "；这一步用时 %.1f 秒。" % (time.time() - t0)
+    out.write("\n".join(["## " + TITLE, "",
+                          table(["请求", "状态码", "用时（秒）", "字节数", "限流的应答头", "说明"],
+                                [[r["title"], r["state"], "%.2f" % r["secs"], r["size"], header_cell(r["heads"]), r["note"]] for r in rows]),
+                          "", total + "".join(" " + x + "。" for x in reasons)]))
+    out.annotate("notice" if not reasons else "error", ANNOTATION + "：结论", total + "".join(" " + x + "。" for x in reasons))
+    return 0 if not reasons else 1
+
+
 def main():
-    only, skip_install, install_only, args = set(), False, False, sys.argv[1:]
+    only, skip_install, install_only, with_token, api_base, args = set(), False, False, False, None, sys.argv[1:]
     while args:
         a = args.pop(0)
         if a == "--only":
@@ -215,6 +427,22 @@ def main():
             skip_install = True
         elif a == "--install-only":
             install_only = True
+        elif a == "--with-token":
+            with_token = True
+        elif a == "--api-base":
+            api_base = args.pop(0)
+    if with_token or api_base is not None:
+        problem = None
+        if not with_token:
+            problem = "--api-base 只与 --with-token 一起用"
+        elif only or skip_install or install_only:
+            problem = "--with-token 不与 --only、--skip-install、--install-only 一起用"
+        elif api_base is not None:
+            problem = check_api_base(api_base)
+        if problem:
+            print("用法：" + problem, file=sys.stderr)
+            return 2
+        return probe_with_token(api_base)
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="probe-"))
     first = {}
     for sid, title, url, mode in ([] if install_only else SOURCES):
@@ -260,4 +488,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
