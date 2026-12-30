@@ -46,7 +46,7 @@ jobs:
           go build -trimpath -o "$RUNNER_TEMP/bin/ohpcd-artifacts" ./cmd/ohpcd-artifacts
           go build -trimpath -o "$RUNNER_TEMP/bin/contractcheck" ./cmd/contractcheck
       # 状态（组件自己的库与数据目录最上一层的那几个文件）有两个来处，都取不到就按冷启动处理：
-      # Actions 的缓存（每一次成功的运行都存，快）与上一期 Release 里的状态附件（备用的那一份）。
+      # Actions 的缓存（走到「把状态存进缓存」那一步的运行都存，令牌失效的那一次也存；快）与上一期 Release 里的状态附件（备用的那一份）。
       # 缓存键带上表结构的版本号与这一次的运行编号；只按表结构版本号与运行编号匹配，不取别的版本留下的状态。
       - name: 定状态缓存的键
         id: state-key
@@ -136,8 +136,9 @@ jobs:
       # 运行组件时带着 CONAN_HOME（组件列包以前先检查这个变量）。制品仓的令牌只交给这一步，并且只交给用它的两件事。
       # GitHub 自动提供的令牌（这里叫 GITHUB_API_TOKEN，组件认这个名字）也交给这一步，只交给 support：它列「无需适配清单」的目录
       # 要访问 GitHub 的接口，不带令牌时按运行机的出口地址计限额（每小时 60 次，出口地址多人共用），带令牌时按仓库计（每小时 1,000 次）。
-      # 制品仓的认证失败时（令牌没有配置、已过期或不正确）这一步不算失败，输出 token_failed=true：后面的步骤照常保存状态，
-      # 但不生成数据包、这一期不建 Release（《设计》第 6 节）。别的事失败时这一步以出错结束，这一次运行记为失败。
+      # 制品仓的认证失败时（令牌没有配置、已过期或不正确）这一步本身不算失败，输出 token_failed=true：后面的步骤照常保存状态、
+      # 把状态存进缓存，但不生成数据包、这一期不建 Release；存进缓存以后，这个作业的最后一步让这一次运行以失败结束
+      # （《设计》第 4.2 节第 4 步、第 6 节）。别的事失败时这一步以出错结束，这一次运行记为失败。
       - name: 采集（依次运行组件的各个子命令）
         id: collect
         env:
@@ -154,7 +155,7 @@ jobs:
           tag="$(date -u +catalog-%Y%m%d-%H%M)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       # 采集结束以后、生成数据包以前存状态：这一次建了 Release 时，数据包里带上它作为这一期的状态附件；
-      # 这一次的运行都成功以后再存进缓存（这个作业的最后一步）。
+      # 之后存进缓存（「把状态存进缓存」那一步）。制品仓的认证失败的那一次运行也走到这两步，状态照常保存。
       - name: 存状态
         run: |
           bash .github/publish/state.sh save "$RUNNER_TEMP/data" "$RUNNER_TEMP/bin/ohpcd-artifacts" \
@@ -187,7 +188,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-      # 制品仓的认证失败时这一期不建 Release（《设计》第 6 节）：状态已经在前面存好、存进缓存，下一次运行照常。
+      # 制品仓的认证失败时这一期不建 Release（《设计》第 6 节）：状态已经在前面存好，后面照常存进缓存，下一次运行照常。
       - name: 判断这一期要不要建 Release
         id: decide
         run: |
@@ -227,12 +228,24 @@ jobs:
             ${{ runner.temp }}/out/decision.txt
           retention-days: 1
           if-no-files-found: error
-      # 这一个作业里前面的步骤都成功时才走到这里：建没建 Release 都把状态存进缓存，给下一次运行用。
+      # 前面的步骤都没有以出错结束才走到这里：建没建 Release 都把状态存进缓存，给下一次运行用。
+      # 制品仓的认证失败的那一次运行也走到这里——状态照常保存、存进缓存，这一次运行的失败放在下一步。
       - name: 把状态存进缓存
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/out/state.tar.gz
           key: ${{ steps.state-key.outputs.key }}
+      # 令牌失效的那一次运行以失败结束（《设计》第 4.2 节第 4 步、第 6 节）：状态已经保存并存进缓存，没有生成数据包，这一期不建 Release。
+      # 网站按「最近一次成功的运行距今多久」判断流水线停了没有（《网站取用任务 约定》第 5 版第 7 节）；这一次运行如果显示为成功，
+      # 令牌失效就没有别的地方会报告。不是令牌失效时这一步不运行。
+      - name: 令牌失效时这一次运行以失败结束
+        if: steps.collect.outputs.token_failed == 'true'
+        run: |
+          {
+            echo "### 这一次运行以失败结束：制品仓的认证失败"
+            echo "制品仓的包清单没有取到（令牌没有配置、已过期或不正确）。没有生成数据包，这一期不建 Release；状态已经保存并存进缓存。更换令牌以后的下一次运行照常。"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
   release:
     name: 建 Release
     needs: package
